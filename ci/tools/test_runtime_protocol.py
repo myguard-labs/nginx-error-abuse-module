@@ -19,6 +19,7 @@ import re
 import select
 import signal
 import socket
+import sys
 import threading
 import time
 from unittest import mock
@@ -1588,7 +1589,7 @@ def coalesced_callbacks(log):
     return rows
 
 
-def coalesced_drain(log, expected, require_partial=False):
+def coalesced_drain(log, expected, require_partial=False, require_first=False):
     """Require the complete ordered callbacks inside one actual read handler."""
     for match in re.finditer(
         r"EA_DRAIN begin id=(\d+) fd=(\d+) command=(\S+) timer=([01]) due=(\d+) reconnect=(\S+) retry=([01])",
@@ -1631,10 +1632,14 @@ def coalesced_drain(log, expected, require_partial=False):
                 or iterations[0]
                 or readers[0]["length"] <= readers[0]["pos"]
                 or readers[0]["pending"] != 1
+                or readers[0]["tokens"] != sum(row[0] == "get" for row in expected)
+                or readers[0]["parked"] != sum(row[0] == "get" for row in expected)
                 or expected not in iterations[1:]
             ):
                 continue
-        elif expected not in iterations:
+        elif (
+            require_first and iterations[0] != expected
+        ) or expected not in iterations:
             continue
         return {
             "id": int(match[1]),
@@ -1670,6 +1675,7 @@ def coalesced_final_idle(log, drain_id):
         latest is None
         or pending is not None
         or latest["script"]["ready"] != 1
+        or latest["script"]["reconnect"] != 0
         or any(latest["get"][key] for key in ("pending", "tokens", "parked", "timer"))
     ):
         return None
@@ -1722,7 +1728,12 @@ def coalesced_release(proc, inode, batch, peer):
             0.6,
         )
     finally:
-        os.kill(pid, signal.SIGCONT)
+        prior_failure = sys.exc_info()[0] is not None
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except ProcessLookupError as exc:
+            if not prior_failure:
+                raise AssertionError("COALESCE worker exited before resume") from exc
 
 
 def coalesced_fds(actual, baseline, pending):
@@ -1875,6 +1886,14 @@ def coalesced_http(client, frame):
         raise AssertionError("COALESCE GET FIFO HTTP outcome/framing") from error
     finally:
         client.close()
+
+
+def coalesced_check_sanitizers(*paths):
+    for path in paths:
+        if path.exists():
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if re.search(r"AddressSanitizer|runtime error:|LeakSanitizer", line):
+                    raise AssertionError(f"unexpected COALESCE sanitizer log: {line}")
 
 
 def test_coalesced(binary, module, root, port, case, split=0):
@@ -2123,6 +2142,7 @@ http {{
                         log()[offset:],
                         expected,
                         require_partial=case == "drain" and len(evidence) == 1,
+                        require_first=not (case == "drain" and len(evidence) == 1),
                     ),
                     "COALESCE single-drain FIFO progress missing",
                     peer,
@@ -2271,6 +2291,7 @@ http {{
             nginx.stop()
         finally:
             peer.stop()
+            coalesced_check_sanitizers(nginx.output_path, root / "logs/error.log")
     print(f"OK: COALESCE {case} split={split}", flush=True)
 
 

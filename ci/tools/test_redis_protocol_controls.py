@@ -35,6 +35,7 @@ from test_runtime_protocol import (
     capture_error_snapshot,
     clean_logs,
     coalesced_callbacks,
+    coalesced_check_sanitizers,
     coalesced_drain,
     coalesced_drain_order,
     coalesced_fds,
@@ -1026,6 +1027,11 @@ class CoalescedControls(unittest.TestCase):
         self.assertEqual(final["get"]["where"], "timeout")
         self.assertEqual(final["script"]["where"], "timeout")
         self.assertIsNone(
+            coalesced_final_idle(
+                end + get + script.replace("reconnect=0", "reconnect=1"), 9
+            )
+        )
+        self.assertIsNone(
             coalesced_final_idle(end + get + script.replace("ready=1", "ready=0"), 9)
         )
 
@@ -1037,16 +1043,35 @@ class CoalescedControls(unittest.TestCase):
         first = "EA_COALESCE get id=1 kind=1 failures=0\n"
         second = "EA_COALESCE get id=2 kind=4 failures=0\n"
         complete = reader_row("read", pending=0, tokens=0, parked=0)
-        partial = reader_row("read", length=16384, pos=1, pending=1)
+        partial = reader_row("read", length=16384, pos=1, pending=1, tokens=2, parked=2)
         expected = [("get", "1", 1, 0), ("get", "2", 4, 0)]
         whole = begin + first + second + complete + end
-        self.assertIsNotNone(coalesced_drain(whole, expected))
+        self.assertIsNotNone(coalesced_drain(whole, expected, require_first=True))
+        self.assertIsNone(
+            coalesced_drain(
+                begin + partial + first + second + complete + end,
+                expected,
+                require_first=True,
+            )
+        )
         self.assertIsNone(
             coalesced_drain(begin + first + partial + second + complete + end, expected)
         )
         large = begin + partial + first + second + complete + end
         self.assertIsNotNone(coalesced_drain(large, expected, require_partial=True))
         for bad in (
+            begin
+            + partial.replace("tokens=2", "tokens=1")
+            + first
+            + second
+            + complete
+            + end,
+            begin
+            + partial.replace("parked=2", "parked=1")
+            + first
+            + second
+            + complete
+            + end,
             whole,
             begin + partial + end + whole,
             begin + first + partial + second + complete + end,
@@ -1217,6 +1242,51 @@ class CoalescedControls(unittest.TestCase):
                         signal.SIGCONT,
                     ],
                 )
+
+    def test_receive_gate_worker_exit_precedence(self):
+        batch = CoalescedBatch([CoalescedFrame("get", "x", b"$-1\r\n")], 0)
+        for gate_fails in (False, True):
+            calls = []
+
+            def kill(pid, sig, calls=calls):
+                calls.append(sig)
+                if sig == signal.SIGCONT:
+                    raise ProcessLookupError()
+
+            with (
+                self.subTest(gate_fails=gate_fails),
+                mock.patch("test_runtime_protocol.os.kill", side_effect=kill),
+                mock.patch(
+                    "pathlib.Path.read_text", return_value="State:\tT (stopped)\n"
+                ),
+                mock.patch(
+                    "test_runtime_protocol.wait_until",
+                    side_effect=[
+                        True,
+                        AssertionError("gate failed") if gate_fails else {"queued": 5},
+                    ],
+                ),
+                self.assertRaisesRegex(
+                    AssertionError, "gate failed" if gate_fails else "worker exited"
+                ),
+            ):
+                coalesced_release(
+                    pathlib.Path("/proc/123"), "socket:[42]", batch, mock.Mock()
+                )
+            self.assertEqual(calls, [signal.SIGSTOP, signal.SIGCONT])
+
+    def test_coalesced_sanitizer_streams(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / "output"
+            error = pathlib.Path(directory) / "error"
+            for path in (output, error):
+                path.write_text("[warn] Redis check returned unexpected reply\n")
+            coalesced_check_sanitizers(output, error)
+            for path in (output, error):
+                path.write_text("recoverable runtime error: injected\n")
+                with self.assertRaisesRegex(AssertionError, "sanitizer log"):
+                    coalesced_check_sanitizers(output, error)
+                path.write_text("")
 
     def test_receive_gate_rejects_invalid_pid_without_signal(self):
         for pid in ("0", "1", "-1", "2147483648"):
