@@ -45,6 +45,7 @@ from test_runtime_protocol import (
     coalesced_prefix,
     coalesced_receive_queue,
     coalesced_release,
+    coalesced_teardown,
     error_snapshot_evidence,
     integer_reply,
     read_record_command,
@@ -1061,6 +1062,12 @@ class CoalescedControls(unittest.TestCase):
         self.assertIsNotNone(coalesced_drain(large, expected, require_partial=True))
         for bad in (
             begin
+            + partial.replace("timer=1", "timer=0")
+            + first
+            + second
+            + complete
+            + end,
+            begin
             + partial.replace("tokens=2", "tokens=1")
             + first
             + second
@@ -1117,6 +1124,10 @@ class CoalescedControls(unittest.TestCase):
                 b"Content-Length: 3", b"Content-Length: 3\r\nContent-Length: 3"
             ),
             valid.replace(b"Content-Length: 3", b"Transfer-Encoding: chunked"),
+            valid.replace(
+                b"Content-Length: 3",
+                b"Content-Length: 3\r\nTransfer-Encoding : chunked",
+            ),
             b"HTTP/1.1 200 OK\r\n",
             b"",
         ):
@@ -1203,15 +1214,25 @@ class CoalescedControls(unittest.TestCase):
                 events.append("full" if result else "partial")
                 return result
 
+            def status(batch=batch, events=events):
+                self.assertFalse(batch.release.is_set())
+                events.append("status")
+                return (
+                    "State:\tR (running)\n"
+                    if events.count("status") == 1
+                    else "State:\tT (stopped)\n"
+                )
+
+            peer.wait.side_effect = lambda *args, batch=batch: self.assertTrue(
+                batch.release.is_set()
+            )
             with (
                 self.subTest(split=split, success=success),
                 mock.patch(
                     "test_runtime_protocol.os.kill",
                     side_effect=lambda pid, sig, events=events: events.append(sig),
                 ),
-                mock.patch(
-                    "pathlib.Path.read_text", return_value="State:\tT (stopped)\n"
-                ),
+                mock.patch("pathlib.Path.read_text", side_effect=status),
                 mock.patch("test_runtime_protocol.wait_until", side_effect=wait),
                 mock.patch(
                     "test_runtime_protocol.coalesced_receive_queue", side_effect=poll
@@ -1236,6 +1257,8 @@ class CoalescedControls(unittest.TestCase):
                     events,
                     [
                         signal.SIGSTOP,
+                        "status",
+                        "status",
                         "partial",
                         "full" if success else "partial",
                         *([] if success else ["wait-failed"]),
@@ -1274,6 +1297,36 @@ class CoalescedControls(unittest.TestCase):
                     pathlib.Path("/proc/123"), "socket:[42]", batch, mock.Mock()
                 )
             self.assertEqual(calls, [signal.SIGSTOP, signal.SIGCONT])
+
+    def test_teardown_reports_late_peer_failure_and_preserves_prior(self):
+        nginx, peer = mock.Mock(), mock.Mock()
+        peer.wait_closed.side_effect = AssertionError("late extra command")
+        with self.assertRaisesRegex(AssertionError, "late extra command"):
+            coalesced_teardown(nginx, peer)
+        peer.stop.assert_called_once()
+        peer.reset_mock()
+        peer.stop.side_effect = RuntimeError("cleanup error")
+        with self.assertRaisesRegex(ValueError, "earlier error"):
+            try:
+                raise ValueError("earlier error")
+            finally:
+                coalesced_teardown(nginx, peer)
+        peer.wait_closed.assert_not_called()
+        peer.stop.assert_called_once()
+
+    def test_wait_closed_reports_handler_error_and_timeout(self):
+        peer = CoalescedPeer(b"check", b"record", [])
+        peer.wait_closed()
+        peer.connections.add(object())
+        with self.assertRaisesRegex(AssertionError, "handler did not finish"):
+            peer.wait_closed(timeout=0)
+        peer.connections.clear()
+        peer.error = AssertionError("unexpected COALESCE extra command")
+        with self.assertRaisesRegex(AssertionError, "GET peer failed") as caught:
+            peer.wait_closed()
+        self.assertEqual(
+            str(caught.exception.__cause__), "unexpected COALESCE extra command"
+        )
 
     def test_coalesced_sanitizer_streams(self):
         with tempfile.TemporaryDirectory() as directory:

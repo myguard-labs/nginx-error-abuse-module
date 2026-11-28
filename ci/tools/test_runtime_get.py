@@ -124,6 +124,17 @@ class GetPeer:
         self.stopping = threading.Event()
         self.connections: set[socket.socket] = set()
 
+    def wait_closed(self, timeout: float = 2.0) -> None:
+        """Wait for the handler to finish before suppressing teardown errors."""
+        until = time.monotonic() + timeout
+        with self.condition:
+            while self.connections:
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError("GET peer handler did not finish")
+                self.condition.wait(remaining)
+            self.check()
+
     def prepare(self, reply: Reply) -> None:
         with self.condition:
             self.check()
@@ -226,6 +237,7 @@ class GetPeer:
                 finally:
                     with parent.condition:
                         parent.connections.discard(self.request)
+                        parent.condition.notify_all()
 
         self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = False

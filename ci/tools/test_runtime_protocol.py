@@ -6,7 +6,8 @@ SCRIPT replies are released one at a time after the previous live callback is
 acknowledged. Error cases close the peer only after the post-branch witness,
 settling the remaining callbacks via hiredis's actual NULL-failure drain.
 Record commands use a separate bounded ten-element decoder and hold their
-callbacks until the counted HTTP response has completed.
+callbacks until the counted HTTP response has completed. Build the coalesced
+fixture with TEST_GET_TRACE=1 ci/tools/ci-build.sh nginx (version) debug.
 """
 
 import argparse
@@ -1634,6 +1635,7 @@ def coalesced_drain(log, expected, require_partial=False, require_first=False):
                 or iterations[0]
                 or readers[0]["length"] <= readers[0]["pos"]
                 or readers[0]["pending"] != 1
+                or readers[0]["timer"] != 1
                 or readers[0]["tokens"] != sum(row[0] == "get" for row in expected)
                 or readers[0]["parked"] != sum(row[0] == "get" for row in expected)
                 or expected not in iterations[1:]
@@ -1888,6 +1890,12 @@ def coalesced_http(client, frame):
         header, body = response.split(b"\r\n\r\n", 1)
         lines = header.split(b"\r\n")
         status = lines[0].split(b" ", 2)
+        if any(
+            not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", line.split(b":", 1)[0])
+            or b":" not in line
+            for line in lines[1:]
+        ):
+            raise ValueError("invalid header field name")
         lengths = [
             line.split(b":", 1)[1].strip()
             for line in lines[1:]
@@ -1915,6 +1923,27 @@ def coalesced_check_sanitizers(*paths):
             for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
                 if re.search(r"AddressSanitizer|runtime error:|LeakSanitizer", line):
                     raise AssertionError(f"unexpected COALESCE sanitizer log: {line}")
+
+
+def coalesced_teardown(nginx, peer, *paths):
+    """Drain the peer after nginx closes its socket, preserving earlier errors."""
+    prior_failure = sys.exc_info()[0] is not None
+    try:
+        try:
+            nginx.stop()
+            if not prior_failure:
+                peer.wait_closed()
+        finally:
+            cleanup_failure = sys.exc_info()[0] is not None or prior_failure
+            try:
+                peer.stop()
+                coalesced_check_sanitizers(*paths)
+            except Exception:
+                if not cleanup_failure:
+                    raise
+    except Exception:
+        if not prior_failure:
+            raise
 
 
 def test_coalesced(binary, module, root, port, case, split=0):
@@ -2308,11 +2337,7 @@ http {{
     finally:
         for client in clients:
             client.close()
-        try:
-            nginx.stop()
-        finally:
-            peer.stop()
-            coalesced_check_sanitizers(nginx.output_path, root / "logs/error.log")
+        coalesced_teardown(nginx, peer, nginx.output_path, root / "logs/error.log")
     print(f"OK: COALESCE {case} split={split}", flush=True)
 
 
