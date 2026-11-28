@@ -22,6 +22,7 @@ import socket
 import sys
 import threading
 import time
+import unittest
 from unittest import mock
 
 from test_runtime import Nginx, fetch, http_call
@@ -1608,7 +1609,8 @@ def coalesced_drain(log, expected, require_partial=False, require_first=False):
         end_timer, end_due = int(end[2]), int(end[3])
         if (
             (match[3], match[6]) != (end[1], end[4])
-            or begin_timer != end_timer
+            or begin_timer != 1
+            or end_timer != 1
             or begin_due > end_due
             or match[7] != end[5]
             or end[5] != "0"
@@ -1651,6 +1653,7 @@ def coalesced_drain(log, expected, require_partial=False, require_first=False):
             "due": end_due,
             "reconnect": match[6],
             "readers": readers,
+            "readers_after_callbacks": states_after_callbacks(body),
         }
     return None
 
@@ -1758,12 +1761,21 @@ def coalesced_position(wire, split):
     raise AssertionError("unsupported COALESCE prefix frame")
 
 
+def states_after_callbacks(log):
+    lines = log.splitlines(keepends=True)
+    callback_end = max(
+        (i + 1 for i, line in enumerate(lines) if coalesced_callbacks(line)),
+        default=0,
+    )
+    return states("".join(lines[callback_end:]))
+
+
 def coalesced_prefix(log, base, first, last, split, expected, remaining_gets):
     if coalesced_callbacks(log) != expected:
         raise AssertionError("COALESCE prefix callback ownership/count")
     position, task = coalesced_position(last, split)
     prefix = first + last[:split]
-    for row in states(log):
+    for row in states_after_callbacks(log):
         if row["where"] == "read" and (
             row["length"] - base["length"],
             row["pos"] - base["pos"],
@@ -1856,14 +1868,23 @@ def coalesced_scenarios(check, record, case, split=0):
 
 
 def coalesced_http(client, frame):
-    client.settimeout(0.6)
+    deadline = time.monotonic() + 0.6
     response = b""
-    while True:
-        chunk = client.recv(4096)
-        if not chunk:
-            break
-        response += chunk
     try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError("COALESCE GET response deadline expired")
+            client.settimeout(remaining)
+            try:
+                chunk = client.recv(4096)
+            except TimeoutError as error:
+                raise AssertionError(
+                    "COALESCE GET response deadline expired"
+                ) from error
+            if not chunk:
+                break
+            response += chunk
         header, body = response.split(b"\r\n\r\n", 1)
         lines = header.split(b"\r\n")
         status = lines[0].split(b" ", 2)
@@ -2091,7 +2112,7 @@ http {{
                     peer,
                     0.6,
                 )
-                if prefix not in prefix_drain["readers"]:
+                if prefix not in prefix_drain["readers_after_callbacks"]:
                     raise AssertionError(
                         "COALESCE prefix reader outside callback drain"
                     )
@@ -2293,6 +2314,60 @@ http {{
             peer.stop()
             coalesced_check_sanitizers(nginx.output_path, root / "logs/error.log")
     print(f"OK: COALESCE {case} split={split}", flush=True)
+
+
+class CoalescedBoundaryControls(unittest.TestCase):
+    def test_timer_boundaries(self):
+        begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        body = "EA_COALESCE get id=3 kind=4 failures=0\nEA_GET state=read len=1 pos=1 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=\n"
+        expected = [("get", "3", 4, 0)]
+        self.assertIsNotNone(coalesced_drain(begin + body + end, expected))
+        for bad_begin, bad_end in (
+            (begin.replace("timer=1", "timer=0"), end),
+            (begin, end.replace("timer=1", "timer=0")),
+            (begin.replace("timer=1", "timer=0"), end.replace("timer=1", "timer=0")),
+        ):
+            with (
+                self.subTest(begin=bad_begin, end=bad_end),
+                self.assertRaisesRegex(AssertionError, "timer/due transition"),
+            ):
+                coalesced_drain(bad_begin + body + bad_end, expected)
+
+    def test_prefix_follows_callback(self):
+        first = b"$-1\r\n"
+        last = integer_reply(1, 10, 1234567890, 1)
+        split = len(last) - 1
+        base = {"length": 94, "pos": 94, "bytes": (b"b" * 32).hex()}
+        prefix = first + last[:split]
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        reader = f"EA_GET state=read len={94 + len(prefix)} pos={94 + len(first) + 27} task=1 pending=1 tokens=0 parked=0 timer=1 bytes={(b'b' * 32 + prefix)[-32:].hex()}\n"
+        args = (base, first, last, split, [("get", "3", 4, 0)], 0)
+        self.assertIsNotNone(coalesced_prefix(callback + reader, *args))
+        self.assertIsNone(coalesced_prefix(reader + callback, *args))
+
+    def test_response_deadline_and_close(self):
+        frame = CoalescedFrame("get", "x", b"$-1\r\n")
+        client = mock.Mock()
+        client.recv.side_effect = [b"x", b""]
+        with (
+            mock.patch.object(time, "monotonic", side_effect=[0.0, 0.1, 0.6]),
+            self.assertRaisesRegex(AssertionError, "response deadline expired"),
+        ):
+            coalesced_http(client, frame)
+        client.close.assert_called_once()
+        client = mock.Mock()
+        client.recv.side_effect = TimeoutError("late")
+        with self.assertRaisesRegex(AssertionError, "response deadline expired"):
+            coalesced_http(client, frame)
+        client.close.assert_called_once()
+        client = mock.Mock()
+        client.recv.side_effect = OSError("broken")
+        with self.assertRaisesRegex(OSError, "broken"):
+            coalesced_http(client, frame)
+        client.close.assert_called_once()
 
 
 def main() -> None:
