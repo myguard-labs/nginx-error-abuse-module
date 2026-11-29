@@ -1777,8 +1777,9 @@ def coalesced_prefix(log, base, first, last, split, expected, remaining_gets):
         raise AssertionError("COALESCE prefix callback ownership/count")
     position, task = coalesced_position(last, split)
     prefix = first + last[:split]
-    for row in states_after_callbacks(log):
-        if row["where"] == "read" and (
+    readers = [row for row in states_after_callbacks(log) if row["where"] == "read"]
+    for row in readers[:1]:
+        if (
             row["length"] - base["length"],
             row["pos"] - base["pos"],
             row["task"],
@@ -1897,7 +1898,7 @@ def coalesced_http(client, frame):
         ):
             raise ValueError("invalid header field name")
         lengths = [
-            line.split(b":", 1)[1].strip()
+            line.split(b":", 1)[1].strip(b" \t")
             for line in lines[1:]
             if line.lower().startswith(b"content-length:")
         ]

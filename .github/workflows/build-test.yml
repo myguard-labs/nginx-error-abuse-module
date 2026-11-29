@@ -1,4 +1,4 @@
-# sync-sha: 41888c3257fa349e71bc65f1ab2e6fc2e5ea76550b0e009b47d6b7a182f417c9
+# sync-sha: 836328c06349941f24a7469902c9ddb432ec9d9ccb6cf604cf4d6cd59e5ea32c
 name: Build and Test
 
 env:
@@ -83,6 +83,7 @@ jobs:
           python3 ci/tools/test_ci_fuzz.py
           python3 ci/tools/test_ci_review_policy.py
           python3 ci/tools/test_runtime_lifecycle.py
+          python3 ci/tools/test_redis_protocol_controls.py
           CC=clang python3 ci/tools/test_redis_initial.py --negative-controls
           CC=clang python3 ci/tools/test_snapshot_open.py --negative-controls
           CC=clang python3 ci/tools/test_snapshot_temp.py --negative-controls

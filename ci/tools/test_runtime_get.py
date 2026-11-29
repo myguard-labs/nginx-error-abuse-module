@@ -127,6 +127,12 @@ class GetPeer:
     def wait_closed(self, timeout: float = 2.0) -> None:
         """Wait for the handler to finish before suppressing teardown errors."""
         until = time.monotonic() + timeout
+        self.server.shutdown()
+        self.thread.join()
+        # Nginx is already stopped: collect connections left in the listen backlog.
+        self.server.timeout = 0
+        while select.select([self.server], [], [], 0)[0]:
+            self.server.handle_request()
         with self.condition:
             while self.connections:
                 remaining = until - time.monotonic()
@@ -222,12 +228,7 @@ class GetPeer:
                 self.wfile = self.rfile
 
             def handle(self) -> None:
-                with parent.condition:
-                    parent.sessions += 1
-                    parent.connections.add(self.request)
                 try:
-                    if parent.sessions != 1:
-                        raise AssertionError("unexpected Redis reconnect")
                     parent.serve(self.rfile)
                 except Exception as error:  # noqa: BLE001 - fail foreground on any peer error
                     if not parent.stopping.is_set():
@@ -239,7 +240,28 @@ class GetPeer:
                         parent.connections.discard(self.request)
                         parent.condition.notify_all()
 
-        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        class Server(socketserver.ThreadingTCPServer):
+            def verify_request(self, request, client_address):
+                with parent.condition:
+                    parent.sessions += 1
+                    if parent.sessions != 1:
+                        if parent.error is None:
+                            parent.error = AssertionError("unexpected Redis reconnect")
+                        parent.condition.notify_all()
+                        return False
+                    parent.connections.add(request)
+                    return True
+
+            def process_request(self, request, client_address):
+                try:
+                    super().process_request(request, client_address)
+                except Exception:
+                    with parent.condition:
+                        parent.connections.discard(request)
+                        parent.condition.notify_all()
+                    raise
+
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = False
         self.thread = threading.Thread(target=self.server.serve_forever)
         self.thread.start()

@@ -21,6 +21,7 @@ from test_runtime_protocol import (
     FIELDS,
     RECORD_FIELDS,
     CoalescedBatch,
+    CoalescedBoundaryControls,  # noqa: F401 - unittest discovers imported cases
     CoalescedFrame,
     CoalescedPeer,
     ErrorContext,
@@ -985,6 +986,17 @@ class CoalescedControls(unittest.TestCase):
         self.assertIsNotNone(
             coalesced_prefix(callback + reader, base, first, last, split, expected, 0)
         )
+        self.assertIsNone(
+            coalesced_prefix(
+                callback + reader_row("read") + reader,
+                base,
+                first,
+                last,
+                split,
+                expected,
+                0,
+            )
+        )
         for bad in (
             reader.replace("pending=1", "pending=0"),
             reader.replace("timer=1", "timer=0"),
@@ -1109,7 +1121,11 @@ class CoalescedControls(unittest.TestCase):
     def test_one_complete_http_response_only(self):
         frame = CoalescedFrame("get", "x", b"$-1\r\n")
         valid = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ngif"
-        for response in (valid, valid.replace(b"HTTP/1.1", b"HTTP/1.0")):
+        for response in (
+            valid,
+            valid.replace(b"HTTP/1.1", b"HTTP/1.0"),
+            valid.replace(b"Content-Length: 3", b"Content-Length:\t3 "),
+        ):
             client = mock.Mock()
             client.recv.side_effect = [response[:17], response[17:], b""]
             coalesced_http(client, frame)
@@ -1120,6 +1136,8 @@ class CoalescedControls(unittest.TestCase):
             valid[:-1],
             valid.replace(b"200", b"429"),
             valid.replace(b"Content-Length: 3", b"Content-Length: bad"),
+            valid.replace(b"Content-Length: 3", b"Content-Length: \x0b3"),
+            valid.replace(b"Content-Length: 3", b"Content-Length: 3\x0c"),
             valid.replace(
                 b"Content-Length: 3", b"Content-Length: 3\r\nContent-Length: 3"
             ),
@@ -1316,6 +1334,12 @@ class CoalescedControls(unittest.TestCase):
 
     def test_wait_closed_reports_handler_error_and_timeout(self):
         peer = CoalescedPeer(b"check", b"record", [])
+        peer.server = mock.Mock()
+        peer.thread = mock.Mock()
+        with mock.patch("test_runtime_get.select.select", return_value=([], [], [])):
+            self._check_wait_closed(peer)
+
+    def _check_wait_closed(self, peer):
         peer.wait_closed()
         peer.connections.add(object())
         with self.assertRaisesRegex(AssertionError, "handler did not finish"):
@@ -1326,6 +1350,59 @@ class CoalescedControls(unittest.TestCase):
             peer.wait_closed()
         self.assertEqual(
             str(caught.exception.__cause__), "unexpected COALESCE extra command"
+        )
+
+    def test_wait_closed_counts_accepted_and_drains_backlog(self):
+        class FakeServer:
+            timeout = None
+
+            def __init__(self, address, handler):
+                self.request = object()
+
+            def serve_forever(self):
+                pass
+
+            def shutdown(self):
+                pass
+
+            def handle_request(self):
+                self.verify_request(object(), None)
+
+        peer = CoalescedPeer(b"check", b"record", [])
+        with (
+            mock.patch("test_runtime_get.socketserver.ThreadingTCPServer", FakeServer),
+            mock.patch("test_runtime_get.threading.Thread"),
+        ):
+            peer.start()
+        first = peer.server.request
+        self.assertTrue(peer.server.verify_request(first, None))
+        with (
+            mock.patch("test_runtime_get.select.select", return_value=([], [], [])),
+            self.assertRaisesRegex(AssertionError, "handler did not finish"),
+        ):
+            peer.wait_closed(timeout=0)
+        self.assertEqual(peer.server.timeout, 0)
+        peer.connections.remove(first)
+        with (
+            mock.patch(
+                "test_runtime_get.select.select",
+                side_effect=[([peer.server], [], []), ([], [], [])],
+            ),
+            self.assertRaisesRegex(AssertionError, "GET peer failed") as caught,
+        ):
+            peer.wait_closed()
+        self.assertEqual(str(caught.exception.__cause__), "unexpected Redis reconnect")
+
+    def test_boundary_controls_are_discovered(self):
+        suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+        names = {case.id().rsplit(".", 1)[-1] for group in suite for case in group}
+        self.assertTrue(
+            {
+                "test_timer_boundaries",
+                "test_prefix_follows_callback",
+                "test_response_deadline_and_close",
+            }
+            <= names
         )
 
     def test_coalesced_sanitizer_streams(self):
