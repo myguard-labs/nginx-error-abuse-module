@@ -286,6 +286,7 @@ class GetPeer:
         self.stopping.set()
         if self.current is not None:
             self.current.release.set()
+        self.server.shutdown()
         with self.condition:
             connections = tuple(self.connections)
         for connection in connections:
@@ -294,7 +295,6 @@ class GetPeer:
             except OSError:
                 # A concurrent peer close already completed this stop step.
                 continue
-        self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=3)
         if self.thread.is_alive():

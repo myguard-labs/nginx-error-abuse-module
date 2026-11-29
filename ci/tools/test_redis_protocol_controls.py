@@ -8,6 +8,7 @@ import math
 import pathlib
 import re
 import signal
+import socket
 import sys
 import tempfile
 import threading
@@ -1026,7 +1027,9 @@ class CoalescedControls(unittest.TestCase):
         )
 
     def test_final_idle_must_follow_final_drain(self):
-        get = reader_row("timeout", pending=0, tokens=0, parked=0, timer=0)
+        get = reader_row("timeout", pending=0, tokens=0, parked=0, timer=0).replace(
+            "\n", " now=100\n"
+        )
         script = (
             "EA_SCRIPT state=timeout gen=1 slot=0 queued=2 called=2 "
             "outstanding=0 ready=1 connected=1 timer=0 disconnecting=0 "
@@ -1047,6 +1050,74 @@ class CoalescedControls(unittest.TestCase):
         self.assertIsNone(
             coalesced_final_idle(end + get + script.replace("ready=1", "ready=0"), 9)
         )
+
+    def test_final_idle_rejects_early_native_wakeup(self):
+        end = (
+            "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
+        get = reader_row("timeout", pending=0, tokens=0, parked=0, timer=0)
+        script = row("timeout", timer=0)
+        for now in (1000, 1001):
+            with self.subTest(now=now):
+                final = coalesced_final_idle(
+                    end + get.replace("\n", f" now={now}\n") + script, 9
+                )
+                self.assertEqual(final["get"]["now"], now)
+        for stamp in ("", " now=950", " now=999"):
+            with self.subTest(stamp=stamp):
+                bad = get.replace("\n", stamp + "\n") + script
+                self.assertIsNone(coalesced_final_idle(end + bad, 9))
+                # The latest early/missing clock cannot borrow an earlier clean pair.
+                clean = get.replace("\n", " now=1000\n") + script
+                self.assertIsNone(coalesced_final_idle(end + clean + bad, 9))
+
+    def test_callback_group_terminal_reader_settles_before_later_reads(self):
+        begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        first = "EA_COALESCE get id=1 kind=1 failures=0\n"
+        second = "EA_COALESCE get id=2 kind=4 failures=0\n"
+        complete = reader_row("read", pending=0, tokens=0, parked=0)
+        partial = reader_row("read", length=16384, pos=1, tokens=2, parked=2)
+        expected = [("get", "1", 1, 0), ("get", "2", 4, 0)]
+        for case, prefix, callbacks, selected, kwargs in (
+            ("whole", "", first + second, expected, {"require_first": True}),
+            ("suffix", "", second, expected[-1:], {}),
+            ("oversized", partial, first + second, expected, {"require_partial": True}),
+        ):
+            with self.subTest(case=case):
+                drain = coalesced_drain(
+                    begin + prefix + callbacks + complete + complete + end,
+                    selected,
+                    require_settled=True,
+                    **kwargs,
+                )
+                self.assertEqual(drain["terminal_reader"], drain["readers"][-2])
+                self.assertIs(drain["terminal_reader"], drain["readers"][-2])
+                for key, value in (
+                    ("parked", 1),
+                    ("tokens", 1),
+                    ("pending", 1),
+                    ("task", 1),
+                    ("pos", 93),
+                ):
+                    with self.subTest(key=key):
+                        stale = complete.replace(
+                            f"{key}={94 if key == 'pos' else 0}", f"{key}={value}"
+                        )
+                        log = begin + prefix + callbacks + stale + complete + end
+                        # A later clean read cannot repair the callback group's witness.
+                        self.assertIsNone(
+                            coalesced_drain(
+                                log,
+                                selected,
+                                require_settled=True,
+                                **kwargs,
+                            )
+                        )
+                        observed = coalesced_drain(log, selected, **kwargs)
+                        self.assertEqual(observed["terminal_reader"][key], value)
 
     def test_native_read_boundary_and_oversized_partial_handler(self):
         begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
@@ -1144,16 +1215,16 @@ class CoalescedControls(unittest.TestCase):
                 self.assertIsNone(coalesced_drain(bad, expected, require_partial=True))
 
     def test_latest_timeout_pair_cannot_borrow_clean_get(self):
-        get = reader_row("timeout", pending=0, tokens=0, parked=0, timer=0)
+        get = reader_row("timeout", pending=0, tokens=0, parked=0, timer=0).replace(
+            "\n", " now=100\n"
+        )
         script = row("timeout", timer=0)
         end = (
             "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
         )
         for bad in (
-            reader_row(
-                "timeout", length=95, pos=94, pending=0, tokens=0, parked=0, timer=0
-            ),
-            reader_row("timeout", task=1, pending=0, tokens=0, parked=0, timer=0),
+            get.replace("len=94", "len=95"),
+            get.replace("task=0", "task=1"),
         ):
             self.assertIsNone(coalesced_final_idle(end + bad + script, 9))
         for key in ("pending", "tokens", "parked", "timer"):
@@ -1213,6 +1284,7 @@ class CoalescedControls(unittest.TestCase):
         previous = None
         for current in (7, 9, 20, 21):
             previous = coalesced_drain_order(previous, current)
+            self.assertEqual(previous, current)
         for previous, current in ((7, 7), (9, 7), (20, 20), (21, 20)):
             with (
                 self.subTest(previous=previous, current=current),
@@ -1292,9 +1364,12 @@ class CoalescedControls(unittest.TestCase):
                     else "State:\tT (stopped)\n"
                 )
 
-            peer.wait.side_effect = lambda *args, batch=batch: self.assertTrue(
-                batch.release.is_set()
-            )
+            def peer_wait(event, label, batch=batch, events=events):
+                self.assertIs(event, batch.sent)
+                self.assertTrue(batch.release.is_set())
+                events.append("sent")
+
+            peer.wait.side_effect = peer_wait
             with (
                 self.subTest(split=split, success=success),
                 mock.patch(
@@ -1328,6 +1403,7 @@ class CoalescedControls(unittest.TestCase):
                         signal.SIGSTOP,
                         "status",
                         "status",
+                        "sent",
                         "partial",
                         "full" if success else "partial",
                         *([] if success else ["wait-failed"]),
@@ -1417,7 +1493,7 @@ class CoalescedControls(unittest.TestCase):
                 pass
 
             def handle_request(self):
-                self.verify_request(object(), None)
+                self.reconnect_accepted = self.verify_request(object(), None)
 
         peer = CoalescedPeer(b"check", b"record", [])
         with (
@@ -1443,6 +1519,32 @@ class CoalescedControls(unittest.TestCase):
         ):
             peer.wait_closed()
         self.assertEqual(str(caught.exception.__cause__), "unexpected Redis reconnect")
+        self.assertIs(peer.server.reconnect_accepted, False)
+
+    def test_stop_closes_connections_admitted_during_shutdown(self):
+        for closed in (False, True):
+            with self.subTest(already_closed=closed):
+                peer = CoalescedPeer(b"check", b"record", [])
+                peer.server = mock.Mock()
+                peer.thread = mock.Mock()
+                peer.thread.is_alive.return_value = False
+                connection = mock.Mock()
+                if closed:
+                    connection.shutdown.side_effect = OSError("already closed")
+                peer.server.shutdown.side_effect = (
+                    lambda peer=peer, connection=connection: peer.connections.add(
+                        connection
+                    )
+                )
+
+                def server_close(connection=connection):
+                    connection.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+
+                peer.server.server_close.side_effect = server_close
+                peer.stop()
+                peer.server.shutdown.assert_called_once()
+                peer.server.server_close.assert_called_once()
+                peer.thread.join.assert_called_once_with(timeout=3)
 
     def test_setup_failure_releases_accepted_socket_and_surfaces_error(self):
         class FakeServer:
@@ -1524,6 +1626,7 @@ class CoalescedControls(unittest.TestCase):
             for name in ("release", "suffix", "ack"):
                 if name != missing:
                     getattr(batch, name).set()
+            stream = io.BytesIO()
             with mock.patch(
                 "test_runtime_protocol.read_command",
                 side_effect=[[b"SCRIPT", b"LOAD", s] for s in scripts_],
@@ -1535,11 +1638,21 @@ class CoalescedControls(unittest.TestCase):
                     with self.assertRaisesRegex(
                         AssertionError, f"missing COALESCE {label} acknowledgement"
                     ):
-                        peer.serve(io.BytesIO())
+                        peer.serve(stream)
                 else:
-                    peer.serve(io.BytesIO())
+                    peer.serve(stream)
                     self.assertTrue(batch.queued.is_set())
                     self.assertTrue(batch.sent.is_set())
+            wire = b"".join(frame.wire for frame in batch.frames)
+            cut = len(wire) - len(batch.frames[-1].wire) + batch.split
+            self.assertEqual(
+                stream.getvalue(),
+                b""
+                if missing == "release"
+                else wire[:cut]
+                if missing == "suffix"
+                else wire,
+            )
         for malformed, error, message in (
             (b"*10\r\n", ValueError, "malformed RESP command array"),
             (

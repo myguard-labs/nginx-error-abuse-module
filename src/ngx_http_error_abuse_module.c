@@ -548,13 +548,13 @@ ngx_http_error_abuse_test_get_snapshot(
     *last = '\0';
     ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
                   "EA_GET state=%s len=%uz pos=%uz task=%d pending=%d "
-                  "tokens=%ui parked=%ui timer=%d bytes=%s", where,
+                  "tokens=%ui parked=%ui timer=%d bytes=%s now=%M", where,
                   ev->context->c.reader->len, ev->context->c.reader->pos,
                   ev->context->c.reader->ridx,
                   ev->context->replies.head != NULL,
                   ngx_http_error_abuse_test_get_tokens,
                   ngx_http_error_abuse_test_get_parked,
-                  ev->timeout.timer_set, bytes);
+                  ev->timeout.timer_set, bytes, ngx_current_msec);
     ngx_http_error_abuse_test_script_snapshot(where, 0, NULL);
 }
 #endif

@@ -1592,7 +1592,12 @@ def coalesced_callbacks(log):
 
 
 def coalesced_drain(
-    log, expected, require_partial=False, require_first=False, base_length=0
+    log,
+    expected,
+    require_partial=False,
+    require_first=False,
+    base_length=0,
+    require_settled=False,
 ):
     """Require the complete ordered callbacks inside one actual read handler."""
     for match in re.finditer(
@@ -1657,6 +1662,16 @@ def coalesced_drain(
             for callbacks, reader in zip(iterations, readers, strict=True)
         ):
             continue
+        terminal = next(
+            reader
+            for callbacks, reader in zip(iterations, readers, strict=True)
+            if callbacks == expected and reader["timer"] == 1
+        )
+        if require_settled and (
+            terminal["length"] != terminal["pos"]
+            or any(terminal[key] for key in ("pending", "tokens", "parked", "task"))
+        ):
+            continue
         return {
             "id": int(match[1]),
             "fd": int(match[2]),
@@ -1667,6 +1682,7 @@ def coalesced_drain(
             "due": end_due,
             "reconnect": match[6],
             "readers": readers,
+            "terminal_reader": terminal,
             "readers_after_callbacks": states_after_callbacks(body),
         }
     return None
@@ -1674,7 +1690,9 @@ def coalesced_drain(
 
 def coalesced_final_idle(log, drain_id):
     """Return paired GET/SCRIPT timeout state after the final drain only."""
-    marker = re.search(rf"EA_DRAIN end id={drain_id} fd=-1 .*", log)
+    marker = re.search(
+        rf"EA_DRAIN end id={drain_id} fd=-1 command=\S+ timer=1 due=(\d+) .*", log
+    )
     if marker is None:
         return None
     tail = log[marker.end() :]
@@ -1685,12 +1703,16 @@ def coalesced_final_idle(log, drain_id):
     for line in tail.splitlines():
         if "EA_GET state=timeout " in line:
             pending = states(line)[0]
+            clock = re.search(r" now=(\d+)(?:\s|$)", line)
+            pending["now"] = int(clock[1]) if clock is not None else None
         elif "EA_SCRIPT state=timeout " in line and pending is not None:
             latest = {"get": pending, "script": script_states(line)[0]}
             pending = None
     if (
         latest is None
         or pending is not None
+        or latest["get"]["now"] is None
+        or latest["get"]["now"] < int(marker[1])
         or latest["script"]["ready"] != 1
         or latest["script"]["reconnect"] != 0
         or latest["get"]["length"] != latest["get"]["pos"]
@@ -2195,7 +2217,7 @@ http {{
                 )
                 drain = wait_until(
                     lambda offset=offset, expected=expected: coalesced_drain(
-                        log()[offset:], expected[-1:]
+                        log()[offset:], expected[-1:], require_settled=True
                     ),
                     "COALESCE suffix drain witness missing",
                     peer,
@@ -2209,6 +2231,7 @@ http {{
                         require_partial=case == "drain" and len(evidence) == 1,
                         require_first=not (case == "drain" and len(evidence) == 1),
                         base_length=base["length"],
+                        require_settled=True,
                     ),
                     "COALESCE single-drain FIFO progress missing",
                     peer,
