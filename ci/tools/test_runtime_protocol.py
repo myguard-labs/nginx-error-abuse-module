@@ -1494,6 +1494,7 @@ class CoalescedBatch:
     release: threading.Event = dataclasses.field(default_factory=threading.Event)
     sent: threading.Event = dataclasses.field(default_factory=threading.Event)
     suffix: threading.Event = dataclasses.field(default_factory=threading.Event)
+    suffix_sent: threading.Event = dataclasses.field(default_factory=threading.Event)
     ack: threading.Event = dataclasses.field(default_factory=threading.Event)
 
 
@@ -1557,6 +1558,7 @@ class CoalescedPeer(RecordPeer):
                     return
                 stream.write(wire[cut:])
                 stream.flush()
+                self.notify(batch.suffix_sent)
             else:
                 stream.write(wire)
                 stream.flush()
@@ -1666,6 +1668,7 @@ def coalesced_drain(
                     or reader["timer"] != 1
                     or reader["pending"] != 1
                     or reader["task"] != 0
+                    or reader["pos"] != base_length + 1
                     or reader["length"] <= reader["pos"]
                     for reader in readers[:first_callback]
                 )
@@ -1890,6 +1893,24 @@ def coalesced_release_suffix(batch, sockets):
     if sockets and select.select([client for client, _ in sockets], [], [], 0)[0]:
         raise AssertionError("COALESCE partial next GET completed early")
     batch.suffix.set()
+
+
+def coalesced_wait_suffix_sent(batch, sockets, peer):
+    deadline = time.monotonic() + 0.6
+    clients = [client for client, _ in sockets]
+    while not batch.suffix_sent.is_set():
+        peer.check()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError("COALESCE suffix write not completed")
+        readable = select.select(clients, [], [], min(remaining, 0.01))[0]
+        if readable and not batch.suffix_sent.is_set():
+            raise AssertionError("COALESCE GET readable before suffix write")
+
+
+def coalesced_require_final_idle(log, drain_id):
+    if coalesced_final_idle(log, drain_id) is None:
+        raise AssertionError("COALESCE final idle resources did not settle")
 
 
 def coalesced_scenarios(check, record, case, split=0):
@@ -2288,6 +2309,7 @@ http {{
                     peer,
                 )
                 coalesced_release_suffix(batch, sockets)
+                coalesced_wait_suffix_sent(batch, sockets, peer)
                 # Remaining frame must have its own observed readable drain.
                 wait_until(
                     lambda offset=offset, expected=expected: (
@@ -2452,6 +2474,7 @@ http {{
         def check_shutdown():
             coalesced_check_log(log(), failures)
             coalesced_check_access(access.read_text().splitlines(), batches)
+            coalesced_require_final_idle(log(), drain["id"])
 
         coalesced_teardown(
             nginx,
@@ -2464,6 +2487,29 @@ http {{
 
 
 class CoalescedBoundaryControls(unittest.TestCase):
+    def test_suffix_write_before_response(self):
+        batch, peer, client = CoalescedBatch([]), mock.Mock(), object()
+        with (
+            mock.patch.object(select, "select", return_value=([client], [], [])),
+            self.assertRaisesRegex(AssertionError, "readable before suffix write"),
+        ):
+            coalesced_wait_suffix_sent(batch, [(client, None)], peer)
+        batch.suffix_sent.set()
+        coalesced_wait_suffix_sent(batch, [(client, None)], peer)
+
+    def test_final_idle_rechecked_after_shutdown(self):
+        end = (
+            "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        get = "EA_GET state=timeout len=4 pos=4 task=0 pending=0 tokens=0 parked=0 timer=0 bytes= now=100\n"
+        script = "EA_SCRIPT state=timeout gen=1 slot=0 queued=2 called=2 outstanding=0 ready=1 connected=1 timer=0 disconnecting=0 reconnect=0 cleanup=0 kind=0 length=0 bytes=\n"
+        clean = end + get + script
+        coalesced_require_final_idle(clean, 9)
+        with self.assertRaisesRegex(AssertionError, "final idle resources"):
+            coalesced_require_final_idle(
+                clean + get.replace("parked=0", "parked=1") + script, 9
+            )
+
     def test_timeout_pair_order(self):
         end = (
             "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
@@ -2596,6 +2642,8 @@ class CoalescedBoundaryControls(unittest.TestCase):
         for key in ("timer", "pending"):
             self.assertIsNone(witness(partial.replace(f"{key}=1", f"{key}=0"), settled))
         self.assertIsNone(witness(partial.replace("task=0", "task=1"), settled))
+        self.assertIsNotNone(witness(partial.replace("len=4", "len=5"), settled))
+        self.assertIsNone(witness(partial.replace("pos=1", "pos=2"), settled))
         self.assertIsNone(witness(partial.replace("len=4", "len=1"), settled))
         self.assertIsNone(witness(partial, settled.replace("timer=1", "timer=0")))
 
