@@ -1904,7 +1904,7 @@ def coalesced_wait_suffix_sent(batch, sockets, peer):
         if remaining <= 0:
             raise AssertionError("COALESCE suffix write not completed")
         readable = select.select(clients, [], [], min(remaining, 0.01))[0]
-        if readable and not batch.suffix_sent.is_set():
+        if readable:
             raise AssertionError("COALESCE GET readable before suffix write")
 
 
@@ -2494,8 +2494,20 @@ class CoalescedBoundaryControls(unittest.TestCase):
             self.assertRaisesRegex(AssertionError, "readable before suffix write"),
         ):
             coalesced_wait_suffix_sent(batch, [(client, None)], peer)
+
+        def ready_during_poll(*args):
+            batch.suffix_sent.set()
+            return [client], [], []
+
+        with (
+            mock.patch.object(select, "select", side_effect=ready_during_poll),
+            self.assertRaisesRegex(AssertionError, "readable before suffix write"),
+        ):
+            coalesced_wait_suffix_sent(batch, [(client, None)], peer)
         batch.suffix_sent.set()
-        coalesced_wait_suffix_sent(batch, [(client, None)], peer)
+        with mock.patch.object(select, "select") as poll:
+            coalesced_wait_suffix_sent(batch, [(client, None)], peer)
+        poll.assert_not_called()
 
     def test_final_idle_rechecked_after_shutdown(self):
         end = (
