@@ -1050,6 +1050,11 @@ class CoalescedControls(unittest.TestCase):
         self.assertIsNone(
             coalesced_final_idle(end + get + script.replace("ready=1", "ready=0"), 9)
         )
+        self.assertIsNone(
+            coalesced_final_idle(
+                end + get + script.replace("disconnecting=0", "disconnecting=1"), 9
+            )
+        )
 
     def test_final_idle_rejects_early_native_wakeup(self):
         end = (
@@ -1070,6 +1075,7 @@ class CoalescedControls(unittest.TestCase):
                 # The latest early/missing clock cannot borrow an earlier clean pair.
                 clean = get.replace("\n", " now=1000\n") + script
                 self.assertIsNone(coalesced_final_idle(end + clean + bad, 9))
+                self.assertIsNone(coalesced_final_idle(end + bad + clean, 9))
 
     def test_callback_group_terminal_reader_settles_before_later_reads(self):
         begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
@@ -1111,6 +1117,20 @@ class CoalescedControls(unittest.TestCase):
                         self.assertIsNone(
                             coalesced_drain(
                                 log,
+                                selected,
+                                require_settled=True,
+                                **kwargs,
+                            )
+                        )
+                        self.assertIsNone(
+                            coalesced_drain(
+                                begin
+                                + prefix
+                                + callbacks
+                                + complete
+                                + stale
+                                + complete
+                                + end,
                                 selected,
                                 require_settled=True,
                                 **kwargs,

@@ -1667,9 +1667,13 @@ def coalesced_drain(
             for callbacks, reader in zip(iterations, readers, strict=True)
             if callbacks == expected and reader["timer"] == 1
         )
-        if require_settled and (
-            terminal["length"] != terminal["pos"]
-            or any(terminal[key] for key in ("pending", "tokens", "parked", "task"))
+        terminal_index = next(
+            i for i, reader in enumerate(readers) if reader is terminal
+        )
+        if require_settled and any(
+            reader["length"] != reader["pos"]
+            or any(reader[key] for key in ("pending", "tokens", "parked", "task"))
+            for reader in readers[terminal_index:]
         ):
             continue
         return {
@@ -1706,6 +1710,8 @@ def coalesced_final_idle(log, drain_id):
             clock = re.search(r" now=(\d+)(?:\s|$)", line)
             pending["now"] = int(clock[1]) if clock is not None else None
         elif "EA_SCRIPT state=timeout " in line and pending is not None:
+            if pending["now"] is None or pending["now"] < int(marker[1]):
+                return None
             latest = {"get": pending, "script": script_states(line)[0]}
             pending = None
     if (
@@ -1715,6 +1721,7 @@ def coalesced_final_idle(log, drain_id):
         or latest["get"]["now"] < int(marker[1])
         or latest["script"]["ready"] != 1
         or latest["script"]["reconnect"] != 0
+        or latest["script"]["disconnecting"] != 0
         or latest["get"]["length"] != latest["get"]["pos"]
         or latest["get"]["task"] != 0
         or any(latest["get"][key] for key in ("pending", "tokens", "parked", "timer"))
