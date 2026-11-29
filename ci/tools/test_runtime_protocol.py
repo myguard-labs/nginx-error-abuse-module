@@ -1654,7 +1654,10 @@ def coalesced_drain(
                 or readers[0]["tokens"] != sum(row[0] == "get" for row in expected)
                 or readers[0]["parked"] != sum(row[0] == "get" for row in expected)
                 or any(
-                    reader["tokens"] != gets or reader["parked"] != gets
+                    reader["tokens"] != gets
+                    or reader["parked"] != gets
+                    or reader["timer"] != 1
+                    or reader["pending"] != 1
                     for reader in readers[:first_callback]
                 )
                 or not any(
@@ -2004,17 +2007,20 @@ def coalesced_teardown(nginx, peer, *paths, check_log=None):
 
 
 def coalesced_check_log(log, failures):
-    if (
-        len(re.findall(r"Redis (?:check|EVAL) returned unexpected reply", log))
-        != failures
-    ):
-        raise AssertionError("COALESCE real error-owner failure path")
+    warning = re.compile(
+        r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[warn\] \d+#\d+: "
+        r"(?:\*\d+ )?error_abuse: Redis "
+        r"(?:check|EVAL) returned unexpected reply "
+        r"\(type=\d+, detail_len=\d+\)(?:, .*)?$"
+    )
+    count = 0
     for line in log.splitlines():
-        if (
-            re.search(r"\[(?:emerg|alert|crit|error|warn)\]", line)
-            and "returned unexpected reply" not in line
-        ):
+        if warning.search(line):
+            count += 1
+        elif re.search(r"\[(?:emerg|alert|crit|error|warn)\]", line):
             raise AssertionError(f"unexpected COALESCE error log: {line}")
+    if count != failures:
+        raise AssertionError("COALESCE real error-owner failure path")
 
 
 def test_coalesced(binary, module, root, port, case, split=0):
@@ -2434,6 +2440,8 @@ class CoalescedBoundaryControls(unittest.TestCase):
         self.assertIsNotNone(witness(partial, settled))
         for key in ("tokens", "parked"):
             self.assertIsNone(witness(partial.replace(f"{key}=2", f"{key}=1"), settled))
+        for key in ("timer", "pending"):
+            self.assertIsNone(witness(partial.replace(f"{key}=1", f"{key}=0"), settled))
         self.assertIsNone(witness(partial, settled.replace("timer=1", "timer=0")))
 
     def test_parked_sockets_checked_before_release(self):
@@ -2455,10 +2463,21 @@ class CoalescedBoundaryControls(unittest.TestCase):
 
     def test_shutdown_log_and_prior_failure(self):
         nginx, peer = mock.Mock(), mock.Mock()
-        warning = "[warn] Redis check returned unexpected reply"
-        coalesced_check_log(warning, 1)
+        warning = "2026/11/29 03:07:58 [warn] 123#123: *7 error_abuse: Redis check returned unexpected reply (type=6, detail_len=18), client: 127.0.0.1"
+        eval_warning = "2026/11/29 03:07:58 [warn] 123#123: error_abuse: Redis EVAL returned unexpected reply (type=6, detail_len=18)"
+        coalesced_check_log(warning + "\n" + eval_warning, 2)
         with self.assertRaisesRegex(AssertionError, "failure path"):
             coalesced_check_log(warning, 0)
+        for bad in (
+            warning.replace("[warn]", "[alert]"),
+            warning.replace("Redis check", "Redis other"),
+            warning.replace("error_abuse:", "other:"),
+            "[error] unrelated returned unexpected reply",
+        ):
+            with self.assertRaisesRegex(
+                AssertionError, "unexpected COALESCE error log"
+            ):
+                coalesced_check_log(bad, 1)
 
         def check():
             coalesced_check_log(warning + "\n[alert] shutdown", 1)
