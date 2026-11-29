@@ -1658,6 +1658,8 @@ def coalesced_drain(
                     or reader["parked"] != gets
                     or reader["timer"] != 1
                     or reader["pending"] != 1
+                    or reader["task"] != 0
+                    or reader["length"] <= reader["pos"]
                     for reader in readers[:first_callback]
                 )
                 or not any(
@@ -1722,22 +1724,30 @@ def coalesced_final_idle(log, drain_id):
             clock = re.search(r" now=(\d+)(?:\s|$)", line)
             pending["now"] = int(clock[1]) if clock is not None else None
         elif "EA_SCRIPT state=timeout " in line and pending is not None:
-            if pending["now"] is None or pending["now"] < int(marker[1]):
+            script = script_states(line)[0]
+            if (
+                pending["now"] is None
+                or pending["now"] < int(marker[1])
+                or script["ready"] != 1
+                or any(
+                    script[key]
+                    for key in (
+                        "reconnect",
+                        "disconnecting",
+                        "outstanding",
+                        "timer",
+                        "cleanup",
+                    )
+                )
+                or script["connected"] != 1
+                or pending["length"] != pending["pos"]
+                or pending["task"] != 0
+                or any(pending[key] for key in ("pending", "tokens", "parked", "timer"))
+            ):
                 return None
-            latest = {"get": pending, "script": script_states(line)[0]}
+            latest = {"get": pending, "script": script}
             pending = None
-    if (
-        latest is None
-        or pending is not None
-        or latest["get"]["now"] is None
-        or latest["get"]["now"] < int(marker[1])
-        or latest["script"]["ready"] != 1
-        or latest["script"]["reconnect"] != 0
-        or latest["script"]["disconnecting"] != 0
-        or latest["get"]["length"] != latest["get"]["pos"]
-        or latest["get"]["task"] != 0
-        or any(latest["get"][key] for key in ("pending", "tokens", "parked", "timer"))
-    ):
+    if latest is None or pending is not None:
         return None
     return latest
 
@@ -2021,6 +2031,13 @@ def coalesced_check_log(log, failures):
             raise AssertionError(f"unexpected COALESCE error log: {line}")
     if count != failures:
         raise AssertionError("COALESCE real error-owner failure path")
+
+
+def coalesced_check_access(lines, batches):
+    for batch in batches:
+        for frame in batch.frames:
+            if frame.kind != "script":
+                assert_one_completion(lines, frame.identity, str(frame.status))
 
 
 def test_coalesced(binary, module, root, port, case, split=0):
@@ -2408,17 +2425,73 @@ http {{
     finally:
         for client in clients:
             client.close()
+
+        def check_shutdown():
+            coalesced_check_log(log(), failures)
+            coalesced_check_access(access.read_text().splitlines(), batches)
+
         coalesced_teardown(
             nginx,
             peer,
             nginx.output_path,
             root / "logs/error.log",
-            check_log=lambda: coalesced_check_log(log(), failures),
+            check_log=check_shutdown,
         )
     print(f"OK: COALESCE {case} split={split}", flush=True)
 
 
 class CoalescedBoundaryControls(unittest.TestCase):
+    def test_all_timeout_pairs_must_be_idle(self):
+        end = (
+            "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        get = "EA_GET state=timeout len=4 pos=4 task=0 pending=0 tokens=0 parked=0 timer=0 bytes= now=100\n"
+        script = "EA_SCRIPT state=timeout gen=1 slot=0 queued=2 called=2 outstanding=0 ready=1 connected=1 timer=0 disconnecting=0 reconnect=0 cleanup=0 kind=0 length=0 bytes=\n"
+        clean = get + script
+        self.assertIsNotNone(coalesced_final_idle(end + clean + clean, 9))
+        for old, new in (
+            ("task=0", "task=1"),
+            ("tokens=0", "tokens=1"),
+            ("timer=0", "timer=1"),
+            ("pos=4", "pos=3"),
+        ):
+            self.assertIsNone(
+                coalesced_final_idle(end + get.replace(old, new) + script + clean, 9)
+            )
+        for old, new in (
+            ("ready=1", "ready=0"),
+            ("reconnect=0", "reconnect=1"),
+            ("disconnecting=0", "disconnecting=1"),
+            ("timer=0", "timer=1"),
+            ("outstanding=0", "outstanding=1"),
+        ):
+            self.assertIsNone(
+                coalesced_final_idle(end + get + script.replace(old, new) + clean, 9)
+            )
+
+    def test_final_access_after_shutdown(self):
+        frames = [
+            CoalescedFrame("get", "allow", b""),
+            CoalescedFrame("record", "record", b"", status=404),
+            CoalescedFrame("script", "ignored", b""),
+        ]
+        batches = [CoalescedBatch(frames)]
+        lines = ["allow 200", "record 404"]
+        nginx, peer = mock.Mock(), mock.Mock()
+        coalesced_teardown(
+            nginx, peer, check_log=lambda: coalesced_check_access(lines, batches)
+        )
+        nginx.stop.assert_called_once()
+        for duplicate in ("allow 200", "allow 429", "record 404"):
+            with self.assertRaisesRegex(AssertionError, "repeated HTTP completion"):
+                coalesced_teardown(
+                    nginx,
+                    peer,
+                    check_log=lambda duplicate=duplicate: coalesced_check_access(
+                        lines + [duplicate], batches
+                    ),
+                )
+
     def test_intermediate_read_ownership_and_timer(self):
         begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
         end = (
@@ -2442,6 +2515,8 @@ class CoalescedBoundaryControls(unittest.TestCase):
             self.assertIsNone(witness(partial.replace(f"{key}=2", f"{key}=1"), settled))
         for key in ("timer", "pending"):
             self.assertIsNone(witness(partial.replace(f"{key}=1", f"{key}=0"), settled))
+        self.assertIsNone(witness(partial.replace("task=0", "task=1"), settled))
+        self.assertIsNone(witness(partial.replace("len=4", "len=1"), settled))
         self.assertIsNone(witness(partial, settled.replace("timer=1", "timer=0")))
 
     def test_parked_sockets_checked_before_release(self):
