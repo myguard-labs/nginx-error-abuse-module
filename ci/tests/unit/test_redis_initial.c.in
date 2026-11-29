@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,6 +102,24 @@ ngx_http_error_abuse_redis_handshake_callback(redisAsyncContext *ac,
 {
     /* No request tokens exist in this connection-only fixture. */
 }
+
+/* This lifecycle fixture exercises hiredis I/O directly. Preserve the
+ * module-owned command boundary while delegating its queueing to hiredis. */
+#ifndef TEST_MISSING_QUEUE_WRAPPER
+static int
+ngx_http_error_abuse_redis_command(redisAsyncContext *ac,
+    redisCallbackFn *callback, void *data, const char *format, ...)
+{
+    va_list ap;
+    int     rc;
+
+    va_start(ap, format);
+    rc = redisvAsyncCommand(ac, callback, data, format, ap);
+    va_end(ap);
+
+    return rc;
+}
+#endif
 
 static void ngx_http_error_abuse_redis_arm_reconnect(void);
 /* REDIS_LIFECYCLE */
