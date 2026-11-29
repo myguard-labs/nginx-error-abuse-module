@@ -13,6 +13,7 @@ fixture with TEST_GET_TRACE=1 ci/tools/ci-build.sh nginx (version) debug.
 import argparse
 import dataclasses
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -1599,6 +1600,11 @@ def coalesced_callbacks(log):
     return rows
 
 
+def coalesced_check_callbacks(log, expected):
+    if coalesced_callbacks(log) != expected:
+        raise AssertionError("COALESCE duplicate or wrong FIFO callback")
+
+
 def coalesced_drain(
     log,
     expected,
@@ -1677,6 +1683,10 @@ def coalesced_drain(
                     or reader["pos"] != base_length + 1
                     or reader["length"] <= reader["pos"]
                     for reader in readers[:first_callback]
+                )
+                or any(
+                    later["length"] < earlier["length"]
+                    for earlier, later in itertools.pairwise(readers[:first_callback])
                 )
                 or not any(
                     callbacks == expected and reader["timer"] == 1
@@ -1871,7 +1881,9 @@ def coalesced_prefix(log, base, first, last, split, expected, remaining_gets):
     position, task = coalesced_position(last, split)
     prefix = first + last[:split]
     readers = [row for row in states_after_callbacks(log) if row["where"] == "read"]
-    for row in readers[:1]:
+    if not readers:
+        return None
+    for row in readers:
         if (
             row["length"] - base["length"],
             row["pos"] - base["pos"],
@@ -1881,7 +1893,7 @@ def coalesced_prefix(log, base, first, last, split, expected, remaining_gets):
             row["parked"],
             row["timer"],
             row["bytes"],
-        ) == (
+        ) != (
             len(prefix),
             len(first) + position,
             task,
@@ -1891,8 +1903,8 @@ def coalesced_prefix(log, base, first, last, split, expected, remaining_gets):
             1,
             (bytes.fromhex(base["bytes"]) + prefix)[-32:].hex(),
         ):
-            return row
-    return None
+            return None
+    return readers[0]
 
 
 def coalesced_release_suffix(batch, sockets):
@@ -1901,11 +1913,13 @@ def coalesced_release_suffix(batch, sockets):
     batch.suffix.set()
 
 
-def coalesced_wait_suffix_sent(batch, sockets, peer):
+def coalesced_wait_suffix_sent(batch, sockets, peer, check_prefix=None):
     peer.wait(batch.suffix_ready, "COALESCE suffix writer ready", 0.6)
     clients = [client for client, _ in sockets]
     if clients and select.select(clients, [], [], 0)[0]:
         raise AssertionError("COALESCE GET readable before suffix write")
+    if check_prefix is not None and check_prefix() is None:
+        raise AssertionError("COALESCE prefix reader changed before suffix write")
     batch.suffix_permit.set()
     peer.wait(batch.suffix_sent, "COALESCE suffix write completed", 0.6)
 
@@ -2311,7 +2325,7 @@ http {{
                     peer,
                 )
                 coalesced_release_suffix(batch, sockets)
-                coalesced_wait_suffix_sent(batch, sockets, peer)
+                coalesced_wait_suffix_sent(batch, sockets, peer, prefix_witness)
                 # Remaining frame must have its own observed readable drain.
                 wait_until(
                     lambda offset=offset, expected=expected: (
@@ -2474,9 +2488,11 @@ http {{
             client.close()
 
         def check_shutdown():
-            coalesced_check_log(log(), failures)
+            final_log = log()
+            coalesced_check_log(final_log, failures)
             coalesced_check_access(access.read_text().splitlines(), batches)
-            coalesced_require_final_idle(log(), drain["id"])
+            coalesced_require_final_idle(final_log, drain["id"])
+            coalesced_check_callbacks(final_log, all_expected)
 
         coalesced_teardown(
             nginx,
@@ -2489,6 +2505,25 @@ http {{
 
 
 class CoalescedBoundaryControls(unittest.TestCase):
+    def test_peer_error_precedes_close_timeout(self):
+        peer = GetPeer(b"check", b"record")
+        peer.server, peer.thread = mock.Mock(), mock.Mock()
+        peer.connections.add(object())
+        peer.error = ValueError("handler error")
+        with (
+            mock.patch.object(select, "select", return_value=([], [], [])),
+            self.assertRaisesRegex(AssertionError, "GET peer failed") as caught,
+        ):
+            peer.wait_closed(timeout=0)
+        self.assertIs(caught.exception.__cause__, peer.error)
+
+    def test_final_callback_ledger(self):
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        expected = [("get", "3", 4, 0)]
+        coalesced_check_callbacks(callback, expected)
+        with self.assertRaisesRegex(AssertionError, "wrong FIFO callback"):
+            coalesced_check_callbacks(callback + callback, expected)
+
     def test_suffix_write_before_response(self):
         batch, peer, client = CoalescedBatch([]), mock.Mock(), object()
 
@@ -2520,6 +2555,12 @@ class CoalescedBoundaryControls(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "suffix write incomplete"):
             coalesced_wait_suffix_sent(batch, [], peer)
         self.assertTrue(batch.suffix_permit.is_set())
+
+    def test_suffix_rechecks_prefix_before_permission(self):
+        batch, peer = CoalescedBatch([]), mock.Mock()
+        with self.assertRaisesRegex(AssertionError, "prefix reader changed"):
+            coalesced_wait_suffix_sent(batch, [], peer, lambda: None)
+        self.assertFalse(batch.suffix_permit.is_set())
 
     def test_final_idle_rechecked_after_shutdown(self):
         end = (
@@ -2668,6 +2709,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
         self.assertIsNone(witness(partial.replace("task=0", "task=1"), settled))
         self.assertIsNotNone(witness(partial.replace("len=4", "len=5"), settled))
         self.assertIsNone(witness(partial.replace("pos=1", "pos=2"), settled))
+        self.assertIsNone(witness(partial.replace("len=4", "len=3"), settled))
         self.assertIsNone(witness(partial.replace("len=4", "len=1"), settled))
         self.assertIsNone(witness(partial, settled.replace("timer=1", "timer=0")))
 
@@ -2746,6 +2788,12 @@ class CoalescedBoundaryControls(unittest.TestCase):
         reader = f"EA_GET state=read len={94 + len(prefix)} pos={94 + len(first) + 27} task=1 pending=1 tokens=0 parked=0 timer=1 bytes={(b'b' * 32 + prefix)[-32:].hex()}\n"
         args = (base, first, last, split, [("get", "3", 4, 0)], 0)
         self.assertIsNotNone(coalesced_prefix(callback + reader, *args))
+        self.assertIsNotNone(coalesced_prefix(callback + reader + reader, *args))
+        self.assertIsNone(
+            coalesced_prefix(
+                callback + reader + reader.replace("task=1", "task=0"), *args
+            )
+        )
         self.assertIsNone(coalesced_prefix(reader + callback, *args))
 
     def test_response_deadline_and_close(self):

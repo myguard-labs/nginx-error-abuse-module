@@ -136,6 +136,7 @@ class GetPeer:
             self.server.handle_request()
         with self.condition:
             while self.connections:
+                self.check()
                 remaining = until - time.monotonic()
                 if remaining <= 0:
                     raise AssertionError("GET peer handler did not finish")
