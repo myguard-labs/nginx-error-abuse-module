@@ -1494,6 +1494,8 @@ class CoalescedBatch:
     release: threading.Event = dataclasses.field(default_factory=threading.Event)
     sent: threading.Event = dataclasses.field(default_factory=threading.Event)
     suffix: threading.Event = dataclasses.field(default_factory=threading.Event)
+    suffix_ready: threading.Event = dataclasses.field(default_factory=threading.Event)
+    suffix_permit: threading.Event = dataclasses.field(default_factory=threading.Event)
     suffix_sent: threading.Event = dataclasses.field(default_factory=threading.Event)
     ack: threading.Event = dataclasses.field(default_factory=threading.Event)
 
@@ -1556,6 +1558,10 @@ class CoalescedPeer(RecordPeer):
                 self.gate(batch.suffix, "prefix-consumed")
                 if self.stopping.is_set():
                     return
+                self.notify(batch.suffix_ready)
+                self.gate(batch.suffix_permit, "suffix-write permission")
+                if self.stopping.is_set():
+                    return
                 stream.write(wire[cut:])
                 stream.flush()
                 self.notify(batch.suffix_sent)
@@ -1573,7 +1579,7 @@ class CoalescedPeer(RecordPeer):
     def stop(self):
         self.stopping.set()
         for batch in self.batches:
-            for event in (batch.release, batch.suffix, batch.ack):
+            for event in (batch.release, batch.suffix, batch.suffix_permit, batch.ack):
                 event.set()
         super().stop()
 
@@ -1896,16 +1902,12 @@ def coalesced_release_suffix(batch, sockets):
 
 
 def coalesced_wait_suffix_sent(batch, sockets, peer):
-    deadline = time.monotonic() + 0.6
+    peer.wait(batch.suffix_ready, "COALESCE suffix writer ready", 0.6)
     clients = [client for client, _ in sockets]
-    while not batch.suffix_sent.is_set():
-        peer.check()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise AssertionError("COALESCE suffix write not completed")
-        readable = select.select(clients, [], [], min(remaining, 0.01))[0]
-        if readable:
-            raise AssertionError("COALESCE GET readable before suffix write")
+    if clients and select.select(clients, [], [], 0)[0]:
+        raise AssertionError("COALESCE GET readable before suffix write")
+    batch.suffix_permit.set()
+    peer.wait(batch.suffix_sent, "COALESCE suffix write completed", 0.6)
 
 
 def coalesced_require_final_idle(log, drain_id):
@@ -2489,25 +2491,35 @@ http {{
 class CoalescedBoundaryControls(unittest.TestCase):
     def test_suffix_write_before_response(self):
         batch, peer, client = CoalescedBatch([]), mock.Mock(), object()
+
+        def wait(event, label, timeout):
+            if event is batch.suffix_ready:
+                self.assertFalse(batch.suffix_permit.is_set())
+                batch.suffix_ready.set()
+            else:
+                self.assertIs(event, batch.suffix_sent)
+                self.assertTrue(batch.suffix_permit.is_set())
+                batch.suffix_sent.set()
+
+        peer.wait.side_effect = wait
         with (
             mock.patch.object(select, "select", return_value=([client], [], [])),
             self.assertRaisesRegex(AssertionError, "readable before suffix write"),
         ):
             coalesced_wait_suffix_sent(batch, [(client, None)], peer)
-
-        def ready_during_poll(*args):
-            batch.suffix_sent.set()
-            return [client], [], []
-
-        with (
-            mock.patch.object(select, "select", side_effect=ready_during_poll),
-            self.assertRaisesRegex(AssertionError, "readable before suffix write"),
-        ):
+        self.assertFalse(batch.suffix_permit.is_set())
+        peer.reset_mock()
+        with mock.patch.object(select, "select", return_value=([], [], [])):
             coalesced_wait_suffix_sent(batch, [(client, None)], peer)
-        batch.suffix_sent.set()
-        with mock.patch.object(select, "select") as poll:
-            coalesced_wait_suffix_sent(batch, [(client, None)], peer)
-        poll.assert_not_called()
+        self.assertTrue(batch.suffix_sent.is_set())
+        self.assertEqual(peer.wait.call_count, 2)
+
+    def test_suffix_completion_required(self):
+        batch, peer = CoalescedBatch([]), mock.Mock()
+        peer.wait.side_effect = [None, AssertionError("suffix write incomplete")]
+        with self.assertRaisesRegex(AssertionError, "suffix write incomplete"):
+            coalesced_wait_suffix_sent(batch, [], peer)
+        self.assertTrue(batch.suffix_permit.is_set())
 
     def test_final_idle_rechecked_after_shutdown(self):
         end = (

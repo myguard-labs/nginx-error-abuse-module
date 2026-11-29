@@ -1634,7 +1634,7 @@ class CoalescedControls(unittest.TestCase):
 
     def test_peer_requires_each_ack_and_exact_vectors(self):
         scripts_ = (b"check", b"record")
-        for missing in ("release", "suffix", "ack", None):
+        for missing in ("release", "suffix", "suffix_permit", "ack", None):
             batch = CoalescedBatch(
                 [
                     CoalescedFrame("script", "0", b"$1\r\nx\r\n"),
@@ -1643,7 +1643,7 @@ class CoalescedControls(unittest.TestCase):
                 1,
             )
             peer = CoalescedPeer(*scripts_, [batch], ack_timeout=0.001)
-            for name in ("release", "suffix", "ack"):
+            for name in ("release", "suffix", "suffix_permit", "ack"):
                 if name != missing:
                     getattr(batch, name).set()
             stream = io.BytesIO()
@@ -1652,9 +1652,11 @@ class CoalescedControls(unittest.TestCase):
                 side_effect=[[b"SCRIPT", b"LOAD", s] for s in scripts_],
             ):
                 if missing:
-                    label = {"ack": "settlement", "suffix": "prefix-consumed"}.get(
-                        missing, missing
-                    )
+                    label = {
+                        "ack": "settlement",
+                        "suffix": "prefix-consumed",
+                        "suffix_permit": "suffix-write permission",
+                    }.get(missing, missing)
                     with self.assertRaisesRegex(
                         AssertionError, f"missing COALESCE {label} acknowledgement"
                     ):
@@ -1663,6 +1665,8 @@ class CoalescedControls(unittest.TestCase):
                     peer.serve(stream)
                     self.assertTrue(batch.queued.is_set())
                     self.assertTrue(batch.sent.is_set())
+                    self.assertTrue(batch.suffix_ready.is_set())
+                    self.assertTrue(batch.suffix_sent.is_set())
             wire = b"".join(frame.wire for frame in batch.frames)
             cut = len(wire) - len(batch.frames[-1].wire) + batch.split
             self.assertEqual(
@@ -1670,7 +1674,7 @@ class CoalescedControls(unittest.TestCase):
                 b""
                 if missing == "release"
                 else wire[:cut]
-                if missing == "suffix"
+                if missing in ("suffix", "suffix_permit")
                 else wire,
             )
         for malformed, error, message in (
