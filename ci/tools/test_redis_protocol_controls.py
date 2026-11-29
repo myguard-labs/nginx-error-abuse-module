@@ -1062,6 +1062,20 @@ class CoalescedControls(unittest.TestCase):
         self.assertIsNotNone(coalesced_drain(whole, expected, require_first=True))
         self.assertIsNone(
             coalesced_drain(
+                whole.replace(end, complete.replace("timer=1", "timer=0") + end),
+                expected,
+                require_first=True,
+            )
+        )
+        self.assertIsNone(
+            coalesced_drain(
+                begin + first + second + complete.replace("timer=1", "timer=0") + end,
+                expected,
+                require_first=True,
+            )
+        )
+        self.assertIsNone(
+            coalesced_drain(
                 begin + partial + first + second + complete + end,
                 expected,
                 require_first=True,
@@ -1072,6 +1086,22 @@ class CoalescedControls(unittest.TestCase):
         )
         large = begin + partial + first + second + complete + end
         self.assertIsNotNone(coalesced_drain(large, expected, require_partial=True))
+        shifted = large.replace(
+            partial,
+            reader_row("read", length=16484, pos=101, pending=1, tokens=2, parked=2),
+        )
+        self.assertIsNotNone(
+            coalesced_drain(shifted, expected, require_partial=True, base_length=100)
+        )
+        self.assertIsNone(
+            coalesced_drain(shifted, expected, require_partial=True, base_length=99)
+        )
+        self.assertIsNone(
+            coalesced_drain(
+                begin + second + complete.replace("timer=1", "timer=0") + end,
+                expected[-1:],
+            )
+        )
         for bad in (
             begin
             + partial
@@ -1093,6 +1123,14 @@ class CoalescedControls(unittest.TestCase):
             + end,
             begin
             + partial.replace("parked=2", "parked=1")
+            + first
+            + second
+            + complete
+            + end,
+            begin + partial.replace("pos=1", "pos=0") + first + second + complete + end,
+            begin + partial.replace("pos=1", "pos=2") + first + second + complete + end,
+            begin
+            + partial.replace("task=0", "task=1")
             + first
             + second
             + complete

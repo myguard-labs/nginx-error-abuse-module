@@ -1591,7 +1591,9 @@ def coalesced_callbacks(log):
     return rows
 
 
-def coalesced_drain(log, expected, require_partial=False, require_first=False):
+def coalesced_drain(
+    log, expected, require_partial=False, require_first=False, base_length=0
+):
     """Require the complete ordered callbacks inside one actual read handler."""
     for match in re.finditer(
         r"EA_DRAIN begin id=(\d+) fd=(\d+) command=(\S+) timer=([01]) due=(\d+) reconnect=(\S+) retry=([01])",
@@ -1620,6 +1622,8 @@ def coalesced_drain(log, expected, require_partial=False, require_first=False):
         readers = [row for row in states(body) if row["where"] == "read"]
         if not readers:
             raise AssertionError("COALESCE missing post-hiredis drain witness")
+        if readers[-1]["timer"] != 1:
+            continue
         # Each post-hiredis snapshot ends one redisAsyncHandleRead/recv call.
         # A callback-only handler witness cannot prove a native read boundary.
         iterations = []
@@ -1633,6 +1637,8 @@ def coalesced_drain(log, expected, require_partial=False, require_first=False):
             if (
                 len(readers) < 2
                 or iterations[0]
+                or readers[0]["pos"] != base_length + 1
+                or readers[0]["task"] != 0
                 or readers[0]["length"] <= readers[0]["pos"]
                 or readers[0]["pending"] != 1
                 or readers[0]["timer"] != 1
@@ -1646,9 +1652,10 @@ def coalesced_drain(log, expected, require_partial=False, require_first=False):
                 )
             ):
                 continue
-        elif (
-            require_first and iterations[0] != expected
-        ) or expected not in iterations:
+        elif (require_first and iterations[0] != expected) or not any(
+            callbacks == expected and reader["timer"] == 1
+            for callbacks, reader in zip(iterations, readers, strict=True)
+        ):
             continue
         return {
             "id": int(match[1]),
@@ -2196,11 +2203,12 @@ http {{
                 )
             else:
                 drain = wait_until(
-                    lambda offset=offset, expected=expected: coalesced_drain(
+                    lambda offset=offset, expected=expected, base=base: coalesced_drain(
                         log()[offset:],
                         expected,
                         require_partial=case == "drain" and len(evidence) == 1,
                         require_first=not (case == "drain" and len(evidence) == 1),
+                        base_length=base["length"],
                     ),
                     "COALESCE single-drain FIFO progress missing",
                     peer,
