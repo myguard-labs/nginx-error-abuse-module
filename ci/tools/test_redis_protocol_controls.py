@@ -137,6 +137,17 @@ class DeadlineBaselineControls(unittest.TestCase):
                 self.log().replace("due=1000 now=850", "due=1001 now=850"), 1, False
             )
 
+    def test_deadline_prefix_type_consumed(self):
+        base = {"length": 10, "pos": 10, "bytes": ""}
+        reader = "EA_GET state=read len=11 pos=11 task=0 pending=1 tokens=0 parked=0 timer=1 bytes=24\n"
+        args = (base, b"", b"$-1\r\n", 1, [], 0)
+        self.assertIsNotNone(coalesced_prefix(reader, *args))
+        self.assertIsNone(coalesced_prefix(reader.replace("pos=11", "pos=10"), *args))
+        self.assertIsNone(coalesced_prefix(reader.replace("task=0", "task=1"), *args))
+        self.assertIsNone(
+            coalesced_prefix(reader.replace("pending=1", "pending=0"), *args)
+        )
+
     def test_prefix_dispatch_barrier_before_stop(self):
         begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
         reader = "EA_GET state=read len=1 pos=1 task=0 pending=1 tokens=0 parked=0 timer=1 bytes=24\n"
@@ -175,11 +186,13 @@ class DeadlineBaselineControls(unittest.TestCase):
 
     def test_boundary_release_must_precede_due(self):
         for release in (975, 999):
-            deadline_release_on_time(release, 1000, True)
-        deadline_release_on_time(1001, 1000, False)
+            deadline_release_on_time(release, release, 1000, True)
+        deadline_release_on_time(1001, 1001, 1000, False)
+        with self.assertRaisesRegex(AssertionError, "attempt inconclusive"):
+            deadline_release_on_time(999, 1000, 1000, True)
         for release in (1000, 1001):
             with self.assertRaisesRegex(AssertionError, "attempt inconclusive"):
-                deadline_release_on_time(release, 1000, True)
+                deadline_release_on_time(release, release, 1000, True)
 
 
 def row(where, **changes):

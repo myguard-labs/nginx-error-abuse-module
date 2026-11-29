@@ -2880,9 +2880,9 @@ def deadline_wait(target_ms):
     return time.monotonic_ns() / 1_000_000
 
 
-def deadline_release_on_time(release_ms, due_ms, boundary):
+def deadline_release_on_time(release_ms, resumed_ms, due_ms, boundary):
     """Reject a boundary attempt whose worker was resumed after its due time."""
-    if boundary and release_ms >= due_ms:
+    if boundary and (release_ms >= due_ms or resumed_ms >= due_ms):
         raise AssertionError("DEADLINE boundary release was late; attempt inconclusive")
 
 
@@ -3011,16 +3011,35 @@ http {{
                 and fields[3] == "01"
             )
             deadline_wait(queued["queued"] + 150)
-            offset = len(log())
+            snapshot = log()
+            offset = len(snapshot)
+            base = (
+                states(snapshot)[-1]
+                if states(snapshot)
+                else {"length": 0, "pos": 0, "bytes": ""}
+            )
+            if base["length"] != base["pos"]:
+                raise AssertionError("DEADLINE prior reader not at frame boundary")
             receive = coalesced_release(proc, inode, batch, peer)
 
-            def prefix_consumed(offset=offset, identity=identity):
+            def prefix_consumed(
+                offset=offset, identity=identity, batch=batch, base=base, frame=frame
+            ):
                 readers = [r for r in states(log()[offset:]) if r["where"] == "read"]
                 if not readers or readers[-1]["pending"] != 1:
                     return None
                 if any(r["id"] == identity for r in deadline_rows(log(), "complete")):
                     raise AssertionError("DEADLINE callback before complete frame")
-                return readers[-1]
+                first = b"".join(item.wire for item in batch.frames[:-1])
+                return coalesced_prefix(
+                    log()[offset:],
+                    base,
+                    first,
+                    frame.wire,
+                    batch.split,
+                    coalesced_callbacks(log()[offset:]),
+                    readers[-1]["tokens"],
+                )
 
             prefix = wait_until(
                 prefix_consumed, "DEADLINE consumed prefix missing", peer, 0.5
@@ -3068,7 +3087,10 @@ http {{
                 )
             finally:
                 os.kill(int(proc.name), signal.SIGCONT)
-            deadline_release_on_time(release, queued["due"], case == "boundary")
+                resumed = time.monotonic_ns() / 1_000_000
+            deadline_release_on_time(
+                release, resumed, queued["due"], case == "boundary"
+            )
             wait_until(
                 lambda identity=identity: any(
                     r["id"] == identity for r in deadline_rows(log(), "complete")
@@ -3100,6 +3122,7 @@ http {{
                     "prefix_drain": prefix_drain,
                     "suffix_receive": tail,
                     "release_monotonic_ms": release,
+                    "resumed_monotonic_ms": resumed,
                     **completion,
                 }
             )

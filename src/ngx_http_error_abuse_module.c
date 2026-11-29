@@ -4664,6 +4664,7 @@ ngx_http_error_abuse_redis_command_begin(redisCallbackFn *callback, void *data)
     }
     command->callback = callback;
     command->data = data;
+    ngx_time_update();
     command->queued = ngx_current_msec;
     command->due = command->queued
                    + ngx_http_error_abuse_redis_worker.conf->timeout;
