@@ -1598,6 +1598,7 @@ def coalesced_drain(
     require_first=False,
     base_length=0,
     require_settled=False,
+    prefix_remaining=None,
 ):
     """Require the complete ordered callbacks inside one actual read handler."""
     for match in re.finditer(
@@ -1627,6 +1628,12 @@ def coalesced_drain(
         readers = [row for row in states(body) if row["where"] == "read"]
         if not readers:
             raise AssertionError("COALESCE missing post-hiredis drain witness")
+        if prefix_remaining is not None and any(
+            (row["pending"], row["tokens"], row["parked"], row["timer"])
+            != (1, prefix_remaining, prefix_remaining, 1)
+            for row in readers
+        ):
+            continue
         if readers[-1]["timer"] != 1:
             continue
         # Each post-hiredis snapshot ends one redisAsyncHandleRead/recv call.
@@ -1706,6 +1713,12 @@ def coalesced_drain(
     return None
 
 
+def coalesced_prefix_drain(log, expected, remaining):
+    return coalesced_drain(
+        log, expected, require_first=True, prefix_remaining=remaining
+    )
+
+
 def coalesced_final_idle(log, drain_id):
     """Return paired GET/SCRIPT timeout state after the final drain only."""
     marker = re.search(
@@ -1720,10 +1733,14 @@ def coalesced_final_idle(log, drain_id):
     pending = None
     for line in tail.splitlines():
         if "EA_GET state=timeout " in line:
+            if pending is not None:
+                return None
             pending = states(line)[0]
             clock = re.search(r" now=(\d+)(?:\s|$)", line)
             pending["now"] = int(clock[1]) if clock is not None else None
-        elif "EA_SCRIPT state=timeout " in line and pending is not None:
+        elif "EA_SCRIPT state=timeout " in line:
+            if pending is None:
+                return None
             script = script_states(line)[0]
             if (
                 pending["now"] is None
@@ -1867,6 +1884,12 @@ def coalesced_prefix(log, base, first, last, split, expected, remaining_gets):
         ):
             return row
     return None
+
+
+def coalesced_release_suffix(batch, sockets):
+    if sockets and select.select([client for client, _ in sockets], [], [], 0)[0]:
+        raise AssertionError("COALESCE partial next GET completed early")
+    batch.suffix.set()
 
 
 def coalesced_scenarios(check, record, case, split=0):
@@ -2230,8 +2253,8 @@ http {{
                     0.6,
                 )
                 prefix_drain = wait_until(
-                    lambda offset=offset, prior=prior: coalesced_drain(
-                        log()[offset:], prior
+                    lambda offset=offset, prior=prior, remaining=remaining: (
+                        coalesced_prefix_drain(log()[offset:], prior, remaining)
                     ),
                     "COALESCE prefix outside single readable drain",
                     peer,
@@ -2264,7 +2287,7 @@ http {{
                     "COALESCE prefix fd identity baseline drift",
                     peer,
                 )
-                batch.suffix.set()
+                coalesced_release_suffix(batch, sockets)
                 # Remaining frame must have its own observed readable drain.
                 wait_until(
                     lambda offset=offset, expected=expected: (
@@ -2441,6 +2464,63 @@ http {{
 
 
 class CoalescedBoundaryControls(unittest.TestCase):
+    def test_timeout_pair_order(self):
+        end = (
+            "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        get = "EA_GET state=timeout len=4 pos=4 task=0 pending=0 tokens=0 parked=0 timer=0 bytes= now=100\n"
+        script = "EA_SCRIPT state=timeout gen=1 slot=0 queued=2 called=2 outstanding=0 ready=1 connected=1 timer=0 disconnecting=0 reconnect=0 cleanup=0 kind=0 length=0 bytes=\n"
+        self.assertIsNotNone(coalesced_final_idle(end + get + script, 9))
+        for tail in (
+            get + get + script,
+            script + get + script,
+            get + script + get,
+            get + script + script,
+        ):
+            self.assertIsNone(coalesced_final_idle(end + tail, 9))
+
+    def test_prefix_drain_first_read_and_all_owners(self):
+        begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        reader = "EA_GET state=read len=4 pos=1 task=0 pending=1 tokens=1 parked=1 timer=1 bytes=\n"
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        expected = [("get", "3", 4, 0)]
+        self.assertIsNotNone(
+            coalesced_prefix_drain(
+                begin + callback + reader + reader + end, expected, 1
+            )
+        )
+        self.assertIsNone(
+            coalesced_prefix_drain(
+                begin + reader + callback + reader + end, expected, 1
+            )
+        )
+        for key in ("pending", "tokens", "parked", "timer"):
+            bad = reader.replace(f"{key}=1", f"{key}=0")
+            self.assertIsNone(
+                coalesced_prefix_drain(
+                    begin + callback + reader + bad + reader + end, expected, 1
+                )
+            )
+
+    def test_suffix_release_rechecks_socket(self):
+        batch = CoalescedBatch([])
+        client = object()
+        with (
+            mock.patch.object(
+                select, "select", return_value=([client], [], [])
+            ) as poll,
+            self.assertRaisesRegex(AssertionError, "completed early"),
+        ):
+            coalesced_release_suffix(batch, [(client, None)])
+        poll.assert_called_once_with([client], [], [], 0)
+        self.assertFalse(batch.suffix.is_set())
+        with mock.patch.object(select, "select", return_value=([], [], [])):
+            coalesced_release_suffix(batch, [(client, None)])
+        self.assertTrue(batch.suffix.is_set())
+
     def test_all_timeout_pairs_must_be_idle(self):
         end = (
             "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
