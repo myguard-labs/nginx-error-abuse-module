@@ -2524,6 +2524,16 @@ class CoalescedBoundaryControls(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "wrong FIFO callback"):
             coalesced_check_callbacks(callback + callback, expected)
 
+    def test_deadline_shutdown_callback_ledger(self):
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        expected = [("get", "3", 4, 0)]
+        lines = [callback]
+        nginx, peer = mock.Mock(), mock.Mock()
+        deadline_teardown(nginx, peer, lambda: "".join(lines), expected)
+        nginx.stop.side_effect = lambda: lines.append(callback)
+        with self.assertRaisesRegex(AssertionError, "wrong FIFO callback"):
+            deadline_teardown(nginx, peer, lambda: "".join(lines), expected)
+
     def test_suffix_write_before_response(self):
         batch, peer, client = CoalescedBatch([]), mock.Mock(), object()
 
@@ -2907,6 +2917,15 @@ def deadline_stop_after_prefix(proc, log, prefix, peer):
     return drain
 
 
+def deadline_teardown(nginx, peer, log, expected, *paths):
+    coalesced_teardown(
+        nginx,
+        peer,
+        *paths,
+        check_log=lambda: coalesced_check_callbacks(log(), expected),
+    )
+
+
 def test_deadline_baseline(binary, module, root, port, case):
     """SCRIPT/GET/record finish at original due time despite a consumed prefix.
 
@@ -2942,6 +2961,12 @@ def test_deadline_baseline(binary, module, root, port, case):
     nginx = Nginx(binary, module, root, port, "", False, peer.port)
     clients = []
     evidence = []
+    expected = []
+    log_path = root / "logs/error.log"
+
+    def log():
+        return log_path.read_text(encoding="ascii", errors="replace")
+
     try:
         (root / "conf").mkdir(parents=True)
         (root / "logs").mkdir()
@@ -2965,11 +2990,6 @@ http {{
 """,
             encoding="ascii",
         )
-        log_path = root / "logs/error.log"
-
-        def log():
-            return log_path.read_text(encoding="ascii", errors="replace")
-
         with mock.patch.object(nginx, "write_config"):
             nginx.start()
         fetch(port, "/health.gif")
@@ -3139,12 +3159,13 @@ http {{
         get_identity = next(
             identity for event, identity in events(log()) if event == "park"
         )
-        if callbacks != [
+        expected = [
             ("script", "1", 1, 0),
             ("script", "2", 1, 0),
             ("get", get_identity, 4, 0),
             ("record", "1", 2, 0),
-        ]:
+        ]
+        if callbacks != expected:
             raise AssertionError("DEADLINE exact callback class/order/count")
         assert_one_completion(
             (root / "access.log").read_text().splitlines(), "deadline-get", "200"
@@ -3167,7 +3188,9 @@ http {{
     finally:
         for client in clients:
             client.close()
-        coalesced_teardown(nginx, peer, nginx.output_path, root / "logs/error.log")
+        deadline_teardown(
+            nginx, peer, log, expected, nginx.output_path, root / "logs/error.log"
+        )
     print(f"OK: DEADLINE-BASELINE {case}", flush=True)
 
 
