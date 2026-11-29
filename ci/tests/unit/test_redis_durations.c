@@ -110,8 +110,12 @@ ngx_snprintf(u_char *buffer, size_t size, const char *format, ...)
     return buffer + length;
 }
 
+/* Record now submits through the module's deadline-owning queue boundary.
+ * Keep the captured API aligned with the unmodified production extract. */
+#ifndef TEST_MISSING_QUEUE_WRAPPER
 static int
-redisAsyncCommandArgv(void *context, void *callback, void *data, int count,
+ngx_http_error_abuse_redis_command_argv(void *context, void *callback,
+    void *data, int count,
     const char **argv, const size_t *lengths)
 {
     const int slots[] = {5, 7, 8};
@@ -136,6 +140,7 @@ redisAsyncCommandArgv(void *context, void *callback, void *data, int count,
     queued++;
     return queue_result;
 }
+#endif
 
 #include "redis_record.inc"
 
