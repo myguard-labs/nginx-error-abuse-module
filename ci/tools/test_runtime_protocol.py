@@ -2818,6 +2818,327 @@ class CoalescedBoundaryControls(unittest.TestCase):
         client.close.assert_called_once()
 
 
+DEADLINE_ROW = re.compile(
+    r"EA_DEADLINE (queue|arm|complete|idle) ((?:[a-z]+=[0-9]+ ?)+)"
+)
+
+
+def deadline_rows(log, kind):
+    return [
+        {key: int(value) for key, value in re.findall(r"([a-z]+)=([0-9]+)", m[2])}
+        for m in DEADLINE_ROW.finditer(log)
+        if m[1] == kind
+    ]
+
+
+def deadline_owner(log, identity):
+    """Production timer keys must equal the original live owner's due time."""
+    queues = [r for r in deadline_rows(log, "queue") if r["id"] == identity]
+    arms = [r for r in deadline_rows(log, "arm") if r["owner"] == identity]
+    if len(queues) != 1 or not arms:
+        raise AssertionError("DEADLINE missing unique queue/timer owner")
+    queued = queues[0]
+    if queued["due"] - queued["queued"] != 1000:
+        raise AssertionError("DEADLINE enqueue duration drift")
+    for arm in arms:
+        if (arm["queued"], arm["due"], arm["timer"]) != (
+            queued["queued"],
+            queued["due"],
+            max(queued["due"], arm["now"]),
+        ):
+            raise AssertionError("DEADLINE oldest-command due extended by activity")
+    return queued, arms
+
+
+def deadline_completion(log, identity, boundary):
+    queued, arms = deadline_owner(log, identity)
+    complete = [r for r in deadline_rows(log, "complete") if r["id"] == identity]
+    if len(complete) != 1 or complete[0]["null"]:
+        raise AssertionError("DEADLINE missing exactly one successful completion")
+    row = complete[0]
+    if (row["queued"], row["due"]) != (queued["queued"], queued["due"]):
+        raise AssertionError("DEADLINE completion changed ownership")
+    allowance = row["now"] - row["due"]
+    if boundary:
+        # Resume 10 ms before due; only the actual traced completion proves
+        # the measured pre-deadline scheduling allowance (never a late reply).
+        if not -25 <= allowance < 0:
+            raise AssertionError("DEADLINE boundary outside measured allowance")
+    elif allowance >= 0:
+        raise AssertionError("DEADLINE early completion missed oldest due time")
+    if not any(arm["now"] > queued["queued"] for arm in arms):
+        raise AssertionError("DEADLINE no witnessed activity refresh")
+    return {"queue": queued, "arms": arms, "complete": row, "allowance_ms": allowance}
+
+
+def deadline_wait(target_ms):
+    """Wait for a specified monotonic deadline, then measure actual release."""
+    while (remaining := target_ms / 1000 - time.monotonic()) > 0:
+        select.select([], [], [], remaining)
+    return time.monotonic_ns() / 1_000_000
+
+
+def deadline_stop_after_prefix(proc, log, prefix, peer):
+    """Finish the witnessed read dispatch before stopping the owned worker.
+
+    The read snapshot precedes the handler's return. Stopping at that snapshot
+    can let the same dispatch consume the suffix with its old cached clock.
+    """
+
+    def finished():
+        segment = log()
+        drain = coalesced_prefix_drain(
+            segment, coalesced_callbacks(segment), prefix["tokens"]
+        )
+        if drain is not None and prefix in drain["readers"]:
+            return drain
+        return None
+
+    drain = wait_until(finished, "DEADLINE prefix dispatch did not finish", peer, 0.5)
+    os.kill(int(proc.name), signal.SIGSTOP)
+    return drain
+
+
+def test_deadline_baseline(binary, module, root, port, case):
+    """SCRIPT/GET/record finish at original due time despite a consumed prefix.
+
+    Negative control: compile out the entire connected-command deadline block
+    in ngx_http_error_abuse_redis_schedule_timer, rebuild, and run this named
+    test with --family deadline --case whole. deadline_owner must reject the
+    refreshed physical timer, before any suffix can hide the extension.
+    """
+    check, record = scripts(
+        pathlib.Path(__file__).resolve().parents[2]
+        / "src/ngx_http_error_abuse_module.c"
+    )
+    batches = [
+        CoalescedBatch(
+            [
+                CoalescedFrame("script", "0", b"$40\r\n" + digest(check) + b"\r\n"),
+                CoalescedFrame("script", "1", b"$40\r\n" + digest(record) + b"\r\n"),
+            ],
+            split=1,
+        ),
+        CoalescedBatch([CoalescedFrame("get", "deadline-get", b"$-1\r\n")], split=1),
+        CoalescedBatch(
+            [
+                CoalescedFrame(
+                    "record", "deadline-record", integer_reply(1, 1, 0, 0), status=404
+                )
+            ],
+            split=1,
+        ),
+    ]
+    peer = CoalescedPeer(check, record, batches, ack_timeout=3.0)
+    peer.start()
+    nginx = Nginx(binary, module, root, port, "", False, peer.port)
+    clients = []
+    evidence = []
+    try:
+        (root / "conf").mkdir(parents=True)
+        (root / "logs").mkdir()
+        (root / "conf/nginx.conf").write_text(
+            f"""load_module {module};
+worker_processes 1;
+pid {root}/nginx.pid;
+error_log {root}/logs/error.log debug;
+events {{ worker_connections 64; }}
+http {{
+ log_format protocol '$arg_client $status';
+ access_log {root}/access.log protocol;
+ error_abuse_redis host=127.0.0.1 port={peer.port} prefix=ea02-get: timeout=1s;
+ error_abuse_zone zone=get:1m key=$arg_client statuses=404 interval=60s threshold=10 block=60s inactive=120s redis=on;
+ server {{ listen 127.0.0.1:{port};
+ location = /get.gif {{ error_abuse zone=get; empty_gif; }}
+ location = /record.gif {{ error_abuse zone=get; return 404; }}
+ location = /health.gif {{ empty_gif; }}
+ }}
+}}
+""",
+            encoding="ascii",
+        )
+        log_path = root / "logs/error.log"
+
+        def log():
+            return log_path.read_text(encoding="ascii", errors="replace")
+
+        with mock.patch.object(nginx, "write_config"):
+            nginx.start()
+        fetch(port, "/health.gif")
+        assert nginx.process is not None
+        children = (
+            pathlib.Path(f"/proc/{nginx.process.pid}/task/{nginx.process.pid}/children")
+            .read_text()
+            .split()
+        )
+        if len(children) != 1:
+            raise AssertionError("DEADLINE requires one owned normal worker")
+        proc = pathlib.Path(f"/proc/{children[0]}")
+        for batch in batches:
+            frame = batch.frames[-1]
+            client = None
+            if frame.kind == "get":
+                client = socket.create_connection(("127.0.0.1", port))
+                clients.append(client)
+                client.sendall(
+                    f"GET /get.gif?client={frame.identity} HTTP/1.0\r\nHost: localhost\r\n\r\n".encode()
+                )
+            elif frame.kind == "record":
+                if http_call(port, f"/record.gif?client={frame.identity}")[0] != 404:
+                    raise AssertionError("DEADLINE record HTTP status")
+            peer.wait(batch.queued, "DEADLINE exact queued vector")
+            ids = [r["id"] for r in deadline_rows(log(), "queue")]
+            identity = ids[-1]
+            queued = deadline_rows(log(), "queue")[-1]
+            # Nginx and Python must use the same monotonic clock domain.
+            if not 0 <= time.monotonic() * 1000 - queued["queued"] < 200:
+                raise AssertionError(
+                    "DEADLINE monotonic queue clock mismatch/late setup"
+                )
+            inode = next(
+                f"socket:[{fields[9]}]"
+                for line in (proc / "net/tcp").read_text().splitlines()[1:]
+                if (fields := line.split())
+                and int(fields[2].split(":")[1], 16) == peer.port
+                and fields[3] == "01"
+            )
+            deadline_wait(queued["queued"] + 150)
+            offset = len(log())
+            receive = coalesced_release(proc, inode, batch, peer)
+
+            def prefix_consumed(offset=offset, identity=identity):
+                readers = [r for r in states(log()[offset:]) if r["where"] == "read"]
+                if not readers or readers[-1]["pending"] != 1:
+                    return None
+                if any(r["id"] == identity for r in deadline_rows(log(), "complete")):
+                    raise AssertionError("DEADLINE callback before complete frame")
+                return readers[-1]
+
+            prefix = wait_until(
+                prefix_consumed, "DEADLINE consumed prefix missing", peer, 0.5
+            )
+            queued, arms = deadline_owner(log(), identity)
+            preceding_scripts = [
+                deadline_completion(log(), r["id"], False)
+                for r in deadline_rows(log(), "queue")
+                if frame.kind == "script" and r["id"] != identity
+            ]
+            if arms[-1]["now"] < queued["queued"] + 150:
+                raise AssertionError("DEADLINE prefix refresh not attributable")
+            if prefix["bytes"][-2:] != frame.wire[:1].hex():
+                raise AssertionError("DEADLINE consumed byte milestone mismatch")
+            # Hold the worker while the exact remaining bytes arrive. The
+            # boundary target uses the original due time minus its allowance;
+            # the traced completion, rather than the wait, proves the result.
+            prefix_drain = deadline_stop_after_prefix(
+                proc, lambda offset=offset: log()[offset:], prefix, peer
+            )
+            try:
+                wait_until(
+                    lambda: re.search(
+                        r"^State:\s+T", (proc / "status").read_text(), re.MULTILINE
+                    ),
+                    "DEADLINE worker did not stop",
+                    peer,
+                    0.5,
+                )
+                batch.suffix.set()
+                peer.wait(batch.suffix_ready, "DEADLINE suffix gate")
+                batch.suffix_permit.set()
+                peer.wait(batch.suffix_sent, "DEADLINE suffix send")
+                tail_bytes = len(frame.wire) - batch.split
+                tail = wait_until(
+                    lambda inode=inode, tail_bytes=tail_bytes: coalesced_receive_queue(
+                        proc, inode, tail_bytes
+                    ),
+                    "DEADLINE suffix TCP delivery missing",
+                    peer,
+                    0.5,
+                )
+                release = deadline_wait(
+                    queued["due"] - (10 if case == "boundary" else 150)
+                )
+            finally:
+                os.kill(int(proc.name), signal.SIGCONT)
+            wait_until(
+                lambda identity=identity: any(
+                    r["id"] == identity for r in deadline_rows(log(), "complete")
+                ),
+                "DEADLINE successful completion missing",
+                peer,
+                0.5,
+            )
+            completion = deadline_completion(log(), identity, case == "boundary")
+            if client is not None:
+                coalesced_http(client, frame)
+                assert_completion(log())
+            wait_until(
+                lambda completion=completion: (
+                    deadline_rows(log(), "idle")[-1:]
+                    and deadline_rows(log(), "idle")[-1]["now"]
+                    >= completion["complete"]["now"]
+                ),
+                "DEADLINE drained queue did not clear owner",
+                peer,
+                0.5,
+            )
+            evidence.append(
+                {
+                    "kind": frame.kind,
+                    "preceding_scripts": preceding_scripts,
+                    "prefix_receive": receive,
+                    "prefix": prefix,
+                    "prefix_drain": prefix_drain,
+                    "suffix_receive": tail,
+                    "release_monotonic_ms": release,
+                    **completion,
+                }
+            )
+            batch.ack.set()
+        drain = int(re.findall(r"EA_DRAIN end id=(\d+)", log())[-1])
+        final = wait_until(
+            lambda: coalesced_final_idle(log(), drain),
+            "DEADLINE idle timer did not settle drained queue",
+            peer,
+            0.5,
+        )
+        assert_resources(final["script"], True)
+        callbacks = coalesced_callbacks(log())
+        get_identity = next(
+            identity for event, identity in events(log()) if event == "park"
+        )
+        if callbacks != [
+            ("script", "1", 1, 0),
+            ("script", "2", 1, 0),
+            ("get", get_identity, 4, 0),
+            ("record", "1", 2, 0),
+        ]:
+            raise AssertionError("DEADLINE exact callback class/order/count")
+        assert_one_completion(
+            (root / "access.log").read_text().splitlines(), "deadline-get", "200"
+        )
+        assert_one_completion(
+            (root / "access.log").read_text().splitlines(), "deadline-record", "404"
+        )
+        if peer.sessions != 1 or len(deadline_rows(log(), "complete")) != 4:
+            raise AssertionError("DEADLINE duplicate/missing callbacks or reconnect")
+        if any(r["null"] for r in deadline_rows(log(), "complete")):
+            raise AssertionError("DEADLINE unexpected timeout settlement")
+        assert_ledger(
+            log(), [(i, 1, digest(s)) for i, s in enumerate((check, record), 1)]
+        )
+        coalesced_check_log(log(), 0)
+        peer.check()
+        (root / "deadline-evidence.json").write_text(
+            json.dumps(evidence, indent=2) + "\n"
+        )
+    finally:
+        for client in clients:
+            client.close()
+        coalesced_teardown(nginx, peer, nginx.output_path, root / "logs/error.log")
+    print(f"OK: DEADLINE-BASELINE {case}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nginx-binary", type=pathlib.Path, required=True)
@@ -2825,12 +3146,13 @@ def main() -> None:
     parser.add_argument("--root", type=pathlib.Path, required=True)
     parser.add_argument("--port", type=int, default=18968)
     parser.add_argument(
-        "--family", choices=("script", "record", "coalesced"), required=True
+        "--family", choices=("script", "record", "coalesced", "deadline"), required=True
     )
     parser.add_argument(
         "--case",
         choices=(
             "whole",
+            "boundary",
             "drain",
             "splits",
             "errors",
@@ -2843,7 +3165,19 @@ def main() -> None:
         required=True,
     )
     args = parser.parse_args()
-    if args.family == "coalesced":
+    if args.case == "boundary" and args.family != "deadline":
+        parser.error("boundary is only valid for DEADLINE")
+    if args.family == "deadline":
+        if args.case not in ("whole", "boundary"):
+            parser.error(f"case {args.case} is not valid for DEADLINE")
+        test_deadline_baseline(
+            args.nginx_binary.resolve(),
+            args.module.resolve(),
+            args.root.resolve(),
+            args.port,
+            args.case,
+        )
+    elif args.family == "coalesced":
         if args.case not in ("whole", "splits", "errors", "drain"):
             parser.error(f"case {args.case} is not valid for COALESCE")
         test_coalesced(

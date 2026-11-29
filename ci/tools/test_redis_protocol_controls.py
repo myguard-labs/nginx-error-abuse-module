@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 
 from test_redis_get_controls import command
-from test_runtime_get import Reply, block_key, digest, scripts
+from test_runtime_get import Reply, block_key, digest, scripts, states
 from test_runtime_protocol import (
     ERROR,
     FIELDS,
@@ -48,6 +48,10 @@ from test_runtime_protocol import (
     coalesced_receive_queue,
     coalesced_release,
     coalesced_teardown,
+    deadline_completion,
+    deadline_owner,
+    deadline_rows,
+    deadline_stop_after_prefix,
     error_snapshot_evidence,
     integer_reply,
     read_record_command,
@@ -63,6 +67,109 @@ from test_runtime_protocol import (
 from test_runtime_protocol import (
     main as protocol_main,
 )
+
+
+class DeadlineBaselineControls(unittest.TestCase):
+    @staticmethod
+    def log(now=850):
+        return (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE arm owner=0 queued=0 due=0 now=0 timer=1000\n"
+            "EA_DEADLINE arm owner=1 queued=0 due=1000 now=150 timer=1000\n"
+            f"EA_DEADLINE complete id=1 queued=0 due=1000 now={now} null=0\n"
+            f"EA_DEADLINE idle owner=0 now={now}\n"
+        )
+
+    def test_before_and_measured_boundary(self):
+        self.assertEqual(
+            deadline_completion(self.log(), 1, False)["allowance_ms"], -150
+        )
+        for now in (975, 990, 999):
+            self.assertEqual(
+                deadline_completion(self.log(now), 1, True)["allowance_ms"], now - 1000
+            )
+        for now in (974, 1000):
+            with self.assertRaisesRegex(AssertionError, "boundary outside"):
+                deadline_completion(self.log(now), 1, True)
+        with self.assertRaisesRegex(AssertionError, "early completion missed"):
+            deadline_completion(self.log(1000), 1, False)
+
+    def test_complete_deadline_path_off(self):
+        # This is the oracle also exercised by the named compiled production
+        # mutation: disabling deadline clamping restores activity-relative due.
+        bad = self.log().replace("now=150 timer=1000", "now=150 timer=1150")
+        with self.assertRaisesRegex(AssertionError, "oldest-command due extended"):
+            deadline_completion(bad, 1, False)
+
+    def test_owner_and_enqueue_identity(self):
+        for old, new in (
+            ("arm owner=1", "arm owner=2"),
+            ("queue id=1", "queue id=2"),
+        ):
+            with self.assertRaisesRegex(
+                AssertionError, "missing unique queue/timer owner"
+            ):
+                deadline_owner(self.log().replace(old, new), 1)
+        for old, new in (
+            ("queued=0 due=1000 now=150", "queued=1 due=1000 now=150"),
+            ("queued=0 due=1000 now=150", "queued=0 due=1150 now=150"),
+        ):
+            with self.assertRaisesRegex(AssertionError, "oldest-command due extended"):
+                deadline_owner(self.log().replace(old, new), 1)
+        with self.assertRaisesRegex(AssertionError, "enqueue duration"):
+            deadline_owner(
+                self.log().replace("queue id=1 queued=0", "queue id=1 queued=1"), 1
+            )
+        self.assertEqual(deadline_rows(self.log(), "idle"), [{"owner": 0, "now": 850}])
+
+    def test_unique_success_and_complete_identity(self):
+        complete = "EA_DEADLINE complete id=1 queued=0 due=1000 now=850 null=0\n"
+        for log in (
+            self.log().replace("null=0", "null=1"),
+            self.log().replace(complete, ""),
+            self.log() + complete,
+        ):
+            with self.assertRaisesRegex(AssertionError, "exactly one successful"):
+                deadline_completion(log, 1, False)
+        with self.assertRaisesRegex(AssertionError, "completion changed ownership"):
+            deadline_completion(
+                self.log().replace("due=1000 now=850", "due=1001 now=850"), 1, False
+            )
+
+    def test_prefix_dispatch_barrier_before_stop(self):
+        begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        reader = "EA_GET state=read len=1 pos=1 task=0 pending=1 tokens=0 parked=0 timer=1 bytes=24\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
+        prefix = states(reader)[0]
+        log = mock.Mock(
+            side_effect=[
+                begin + reader,
+                begin + reader + end.replace("id=7", "id=8"),
+                begin + reader.replace("bytes=24", "bytes=2a") + end,
+                begin + reader + end,
+            ]
+        )
+
+        def stopped(pid, sig):
+            self.assertEqual((pid, sig), (123, signal.SIGSTOP))
+            self.assertEqual(
+                log.call_count, 4, "DEADLINE stopped before matching prefix drain end"
+            )
+
+        with mock.patch("test_runtime_protocol.os.kill", side_effect=stopped) as kill:
+            drain = deadline_stop_after_prefix(
+                pathlib.Path("/proc/123"), log, prefix, mock.Mock()
+            )
+        self.assertEqual(drain["id"], 7)
+        kill.assert_called_once()
+
+    def test_activity_witness_and_expired_immediate_timer(self):
+        with self.assertRaisesRegex(AssertionError, "no witnessed activity refresh"):
+            deadline_completion(self.log().replace("now=150", "now=0"), 1, False)
+        log = self.log().replace("now=150 timer=1000", "now=1001 timer=1001")
+        self.assertEqual(deadline_completion(log, 1, False)["allowance_ms"], -150)
 
 
 def row(where, **changes):
