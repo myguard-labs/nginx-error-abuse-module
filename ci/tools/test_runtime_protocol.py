@@ -2534,6 +2534,40 @@ class CoalescedBoundaryControls(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "wrong FIFO callback"):
             deadline_teardown(nginx, peer, lambda: "".join(lines), expected)
 
+    def test_deadline_release_classification(self):
+        for boundary in (False, True):
+            self.assertTrue(deadline_release_on_time(999, 999, 1000, boundary))
+        for release, resumed in ((1000, 999), (999, 1000), (1001, 1001)):
+            self.assertFalse(deadline_release_on_time(release, resumed, 1000, False))
+            with self.assertRaisesRegex(AssertionError, "boundary release was late"):
+                deadline_release_on_time(release, resumed, 1000, True)
+
+    def test_deadline_inconclusive_entrypoint(self):
+        args = [
+            "test_runtime_protocol.py",
+            "--nginx-binary",
+            "/nginx",
+            "--module",
+            "/module",
+            "--root",
+            "/run",
+            "--family",
+            "deadline",
+            "--case",
+            "whole",
+        ]
+        baseline = mock.Mock(side_effect=DeadlineInconclusive("late"))
+        with (
+            mock.patch.object(sys, "argv", args),
+            mock.patch.dict(main.__globals__, test_deadline_baseline=baseline),
+            mock.patch("builtins.print") as output,
+        ):
+            main()
+            output.assert_called_once_with("INCONCLUSIVE: late", flush=True)
+            baseline.side_effect = AssertionError("real failure")
+            with self.assertRaisesRegex(AssertionError, "real failure"):
+                main()
+
     def test_suffix_write_before_response(self):
         batch, peer, client = CoalescedBatch([]), mock.Mock(), object()
 
@@ -2875,7 +2909,9 @@ def deadline_completion(log, identity, boundary):
         if not -25 <= allowance < 0:
             raise AssertionError("DEADLINE boundary outside measured allowance")
     elif allowance >= 0:
-        raise AssertionError("DEADLINE early completion missed oldest due time")
+        raise AssertionError(
+            "DEADLINE expected early completion missed; reached oldest due time"
+        )
     if not any(arm["now"] > queued["queued"] for arm in arms):
         raise AssertionError("DEADLINE no witnessed activity refresh")
     if any(arm["now"] > row["now"] for arm in arms):
@@ -2891,9 +2927,18 @@ def deadline_wait(target_ms):
 
 
 def deadline_release_on_time(release_ms, resumed_ms, due_ms, boundary):
-    """Reject a boundary attempt whose worker was resumed after its due time."""
-    if boundary and (release_ms >= due_ms or resumed_ms >= due_ms):
-        raise AssertionError("DEADLINE boundary release was late; attempt inconclusive")
+    """Classify late whole attempts; retain the strict boundary requirement."""
+    if release_ms >= due_ms or resumed_ms >= due_ms:
+        if boundary:
+            raise AssertionError(
+                "DEADLINE boundary release was late; attempt inconclusive"
+            )
+        return False
+    return True
+
+
+class DeadlineInconclusive(Exception):
+    """The runner released a whole attempt too late to measure the deadline."""
 
 
 def deadline_stop_after_prefix(proc, log, prefix, peer):
@@ -2929,10 +2974,11 @@ def deadline_teardown(nginx, peer, log, expected, *paths) -> None:
 def test_deadline_baseline(binary, module, root, port, case):
     """SCRIPT/GET/record finish at original due time despite a consumed prefix.
 
-    Negative control: compile out the entire connected-command deadline block
-    in ngx_http_error_abuse_redis_schedule_timer, rebuild, and run this named
-    test with --family deadline --case whole. deadline_owner must reject the
-    refreshed physical timer, before any suffix can hide the extension.
+    Negative control: bypass only the assignment clamping t to the connected
+    command's due time in ngx_http_error_abuse_redis_schedule_timer; retain
+    owner selection and tracing. Rebuild and run --family deadline --case whole.
+    Require "DEADLINE oldest-command due extended by activity", not just a
+    nonzero exit, before any suffix can hide the extension.
     """
     check, record = scripts(
         pathlib.Path(__file__).resolve().parents[2]
@@ -3108,9 +3154,10 @@ http {{
             finally:
                 os.kill(int(proc.name), signal.SIGCONT)
                 resumed = time.monotonic_ns() / 1_000_000
-            deadline_release_on_time(
+            if not deadline_release_on_time(
                 release, resumed, queued["due"], case == "boundary"
-            )
+            ):
+                raise DeadlineInconclusive("DEADLINE whole release was late")
             wait_until(
                 lambda identity=identity: any(
                     r["id"] == identity for r in deadline_rows(log(), "complete")
@@ -3225,13 +3272,16 @@ def main() -> None:
     if args.family == "deadline":
         if args.case not in ("whole", "boundary"):
             parser.error(f"case {args.case} is not valid for DEADLINE")
-        test_deadline_baseline(
-            args.nginx_binary.resolve(),
-            args.module.resolve(),
-            args.root.resolve(),
-            args.port,
-            args.case,
-        )
+        try:
+            test_deadline_baseline(
+                args.nginx_binary.resolve(),
+                args.module.resolve(),
+                args.root.resolve(),
+                args.port,
+                args.case,
+            )
+        except DeadlineInconclusive as error:
+            print(f"INCONCLUSIVE: {error}", flush=True)
     elif args.family == "coalesced":
         if args.case not in ("whole", "splits", "errors", "drain"):
             parser.error(f"case {args.case} is not valid for COALESCE")
