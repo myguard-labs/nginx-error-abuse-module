@@ -24,6 +24,7 @@ import signal
 import socket
 import socketserver
 import struct
+import sys
 import threading
 import time
 from unittest import mock
@@ -235,10 +236,6 @@ class GetPeer:
                         with parent.condition:
                             parent.error = error
                             parent.condition.notify_all()
-                finally:
-                    with parent.condition:
-                        parent.connections.discard(self.request)
-                        parent.condition.notify_all()
 
         class Server(socketserver.ThreadingTCPServer):
             def verify_request(self, request, client_address):
@@ -251,6 +248,21 @@ class GetPeer:
                         return False
                     parent.connections.add(request)
                     return True
+
+            def handle_error(self, request, client_address):
+                error = sys.exc_info()[1]
+                with parent.condition:
+                    if parent.error is None and error is not None:
+                        parent.error = error
+                    parent.condition.notify_all()
+
+            def process_request_thread(self, request, client_address):
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    with parent.condition:
+                        parent.connections.discard(request)
+                        parent.condition.notify_all()
 
             def process_request(self, request, client_address):
                 try:

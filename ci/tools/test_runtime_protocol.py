@@ -1638,7 +1638,12 @@ def coalesced_drain(log, expected, require_partial=False, require_first=False):
                 or readers[0]["timer"] != 1
                 or readers[0]["tokens"] != sum(row[0] == "get" for row in expected)
                 or readers[0]["parked"] != sum(row[0] == "get" for row in expected)
-                or expected not in iterations[1:]
+                or not any(
+                    callbacks == expected and reader["timer"] == 1
+                    for callbacks, reader in zip(
+                        iterations[1:], readers[1:], strict=True
+                    )
+                )
             ):
                 continue
         elif (
@@ -1681,6 +1686,8 @@ def coalesced_final_idle(log, drain_id):
         or pending is not None
         or latest["script"]["ready"] != 1
         or latest["script"]["reconnect"] != 0
+        or latest["get"]["length"] != latest["get"]["pos"]
+        or latest["get"]["task"] != 0
         or any(latest["get"][key] for key in ("pending", "tokens", "parked", "timer"))
     ):
         return None

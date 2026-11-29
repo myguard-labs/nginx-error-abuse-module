@@ -1074,6 +1074,12 @@ class CoalescedControls(unittest.TestCase):
         self.assertIsNotNone(coalesced_drain(large, expected, require_partial=True))
         for bad in (
             begin
+            + partial
+            + first
+            + second
+            + complete.replace("timer=1", "timer=0")
+            + end,
+            begin
             + partial.replace("timer=1", "timer=0")
             + first
             + second
@@ -1105,6 +1111,13 @@ class CoalescedControls(unittest.TestCase):
         end = (
             "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
         )
+        for bad in (
+            reader_row(
+                "timeout", length=95, pos=94, pending=0, tokens=0, parked=0, timer=0
+            ),
+            reader_row("timeout", task=1, pending=0, tokens=0, parked=0, timer=0),
+        ):
+            self.assertIsNone(coalesced_final_idle(end + bad + script, 9))
         for key in ("pending", "tokens", "parked", "timer"):
             stale = get.replace(f"{key}=0", f"{key}=1")
             with self.subTest(key=key):
@@ -1392,6 +1405,35 @@ class CoalescedControls(unittest.TestCase):
         ):
             peer.wait_closed()
         self.assertEqual(str(caught.exception.__cause__), "unexpected Redis reconnect")
+
+    def test_setup_failure_releases_accepted_socket_and_surfaces_error(self):
+        class FakeServer:
+            def __init__(self, address, handler):
+                self.handler = handler
+
+            def serve_forever(self):
+                pass
+
+            def process_request_thread(self, request, address):
+                try:
+                    self.handler(request, address, self)
+                except OSError:
+                    self.handle_error(request, address)
+
+        peer = CoalescedPeer(b"check", b"record", [])
+        with (
+            mock.patch("test_runtime_get.socketserver.ThreadingTCPServer", FakeServer),
+            mock.patch("test_runtime_get.threading.Thread"),
+        ):
+            peer.start()
+        request = mock.Mock()
+        request.makefile.side_effect = OSError("setup failed")
+        self.assertTrue(peer.server.verify_request(request, None))
+        peer.server.process_request_thread(request, None)
+        self.assertNotIn(request, peer.connections)
+        with self.assertRaisesRegex(AssertionError, "GET peer failed") as caught:
+            peer.check()
+        self.assertEqual(str(caught.exception.__cause__), "setup failed")
 
     def test_boundary_controls_are_discovered(self):
         suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
