@@ -1639,6 +1639,10 @@ def coalesced_drain(
         if coalesced_callbacks(body[start:]):
             continue
         if require_partial:
+            gets = sum(row[0] == "get" for row in expected)
+            first_callback = next(
+                (i for i, callbacks in enumerate(iterations) if callbacks), len(readers)
+            )
             if (
                 len(readers) < 2
                 or iterations[0]
@@ -1649,6 +1653,10 @@ def coalesced_drain(
                 or readers[0]["timer"] != 1
                 or readers[0]["tokens"] != sum(row[0] == "get" for row in expected)
                 or readers[0]["parked"] != sum(row[0] == "get" for row in expected)
+                or any(
+                    reader["tokens"] != gets or reader["parked"] != gets
+                    for reader in readers[:first_callback]
+                )
                 or not any(
                     callbacks == expected and reader["timer"] == 1
                     for callbacks, reader in zip(
@@ -1672,6 +1680,7 @@ def coalesced_drain(
         )
         if require_settled and any(
             reader["length"] != reader["pos"]
+            or reader["timer"] != 1
             or any(reader[key] for key in ("pending", "tokens", "parked", "task"))
             for reader in readers[terminal_index:]
         ):
@@ -1749,7 +1758,7 @@ def coalesced_receive_queue(proc, inode, expected):
     return None
 
 
-def coalesced_release(proc, inode, batch, peer):
+def coalesced_release(proc, inode, batch, peer, sockets=()):
     """Hold the owned worker until TCP has delivered the complete sent prefix."""
     pid = int(proc.name)
     if not 1 < pid <= 2147483647:
@@ -1767,6 +1776,8 @@ def coalesced_release(proc, inode, batch, peer):
             peer,
             0.6,
         )
+        if select.select([client for client, _ in sockets], [], [], 0)[0]:
+            raise AssertionError("COALESCE parked GET readable before release")
         batch.release.set()
         peer.wait(batch.sent, "COALESCE one write")
         return wait_until(
@@ -1969,7 +1980,7 @@ def coalesced_check_sanitizers(*paths):
                     raise AssertionError(f"unexpected COALESCE sanitizer log: {line}")
 
 
-def coalesced_teardown(nginx, peer, *paths):
+def coalesced_teardown(nginx, peer, *paths, check_log=None):
     """Drain the peer after nginx closes its socket, preserving earlier errors."""
     prior_failure = sys.exc_info()[0] is not None
     try:
@@ -1982,12 +1993,28 @@ def coalesced_teardown(nginx, peer, *paths):
             try:
                 peer.stop()
                 coalesced_check_sanitizers(*paths)
+                if check_log is not None:
+                    check_log()
             except Exception:
                 if not cleanup_failure:
                     raise
     except Exception:
         if not prior_failure:
             raise
+
+
+def coalesced_check_log(log, failures):
+    if (
+        len(re.findall(r"Redis (?:check|EVAL) returned unexpected reply", log))
+        != failures
+    ):
+        raise AssertionError("COALESCE real error-owner failure path")
+    for line in log.splitlines():
+        if (
+            re.search(r"\[(?:emerg|alert|crit|error|warn)\]", line)
+            and "returned unexpected reply" not in line
+        ):
+            raise AssertionError(f"unexpected COALESCE error log: {line}")
 
 
 def test_coalesced(binary, module, root, port, case, split=0):
@@ -2136,7 +2163,9 @@ http {{
             )
             if base["length"] != base["pos"]:
                 raise AssertionError("COALESCE prior reader not at frame boundary")
-            receive = coalesced_release(proc, baseline[str(redis_fds[0])], batch, peer)
+            receive = coalesced_release(
+                proc, baseline[str(redis_fds[0])], batch, peer, sockets
+            )
             prefix = None
             drains = []
             if batch.split:
@@ -2350,17 +2379,7 @@ http {{
         failures = sum(
             frame.wire == ERROR for batch in batches for frame in batch.frames
         )
-        if (
-            len(re.findall(r"Redis (?:check|EVAL) returned unexpected reply", log()))
-            != failures
-        ):
-            raise AssertionError("COALESCE real error-owner failure path")
-        for line in log().splitlines():
-            if (
-                re.search(r"\[(?:emerg|alert|crit|error|warn)\]", line)
-                and "returned unexpected reply" not in line
-            ):
-                raise AssertionError(f"unexpected COALESCE error log: {line}")
+        coalesced_check_log(log(), failures)
         assert_ledger(
             log(),
             [(i, 1, digest(script)) for i, script in enumerate((check, record), 1)],
@@ -2383,11 +2402,75 @@ http {{
     finally:
         for client in clients:
             client.close()
-        coalesced_teardown(nginx, peer, nginx.output_path, root / "logs/error.log")
+        coalesced_teardown(
+            nginx,
+            peer,
+            nginx.output_path,
+            root / "logs/error.log",
+            check_log=lambda: coalesced_check_log(log(), failures),
+        )
     print(f"OK: COALESCE {case} split={split}", flush=True)
 
 
 class CoalescedBoundaryControls(unittest.TestCase):
+    def test_intermediate_read_ownership_and_timer(self):
+        begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        partial = "EA_GET state=read len=4 pos=1 task=0 pending=1 tokens=2 parked=2 timer=1 bytes=\n"
+        settled = "EA_GET state=read len=4 pos=4 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=\n"
+        callbacks = "EA_COALESCE get id=3 kind=4 failures=0\nEA_COALESCE get id=4 kind=4 failures=0\n"
+        expected = [("get", "3", 4, 0), ("get", "4", 4, 0)]
+
+        def witness(middle, after):
+            return coalesced_drain(
+                begin + partial + middle + callbacks + settled + after + settled + end,
+                expected,
+                require_partial=True,
+                require_settled=True,
+            )
+
+        self.assertIsNotNone(witness(partial, settled))
+        for key in ("tokens", "parked"):
+            self.assertIsNone(witness(partial.replace(f"{key}=2", f"{key}=1"), settled))
+        self.assertIsNone(witness(partial, settled.replace("timer=1", "timer=0")))
+
+    def test_parked_sockets_checked_before_release(self):
+        batch = CoalescedBatch([])
+        proc = pathlib.Path("/proc/123")
+        peer = mock.Mock()
+        clients = [object(), object()]
+        with (
+            mock.patch.object(os, "kill"),
+            mock.patch.object(pathlib.Path, "read_text", return_value="State: T"),
+            mock.patch.object(
+                select, "select", return_value=([clients[1]], [], [])
+            ) as poll,
+            self.assertRaisesRegex(AssertionError, "parked GET readable"),
+        ):
+            coalesced_release(proc, "inode", batch, peer, [(c, None) for c in clients])
+        poll.assert_called_once_with(clients, [], [], 0)
+        self.assertFalse(batch.release.is_set())
+
+    def test_shutdown_log_and_prior_failure(self):
+        nginx, peer = mock.Mock(), mock.Mock()
+        warning = "[warn] Redis check returned unexpected reply"
+        coalesced_check_log(warning, 1)
+        with self.assertRaisesRegex(AssertionError, "failure path"):
+            coalesced_check_log(warning, 0)
+
+        def check():
+            coalesced_check_log(warning + "\n[alert] shutdown", 1)
+
+        with self.assertRaisesRegex(AssertionError, "unexpected COALESCE error log"):
+            coalesced_teardown(nginx, peer, check_log=check)
+        with self.assertRaisesRegex(ValueError, "original"):
+            try:
+                raise ValueError("original")
+            finally:
+                coalesced_teardown(nginx, peer, check_log=check)
+
     def test_timer_boundaries(self):
         begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
         end = (
