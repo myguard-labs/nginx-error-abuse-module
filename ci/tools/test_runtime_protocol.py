@@ -2917,7 +2917,7 @@ def deadline_stop_after_prefix(proc, log, prefix, peer):
     return drain
 
 
-def deadline_teardown(nginx, peer, log, expected, *paths):
+def deadline_teardown(nginx, peer, log, expected, *paths) -> None:
     coalesced_teardown(
         nginx,
         peer,
