@@ -24,6 +24,7 @@ import signal
 import socket
 import socketserver
 import struct
+import sys
 import threading
 import time
 from unittest import mock
@@ -124,6 +125,24 @@ class GetPeer:
         self.stopping = threading.Event()
         self.connections: set[socket.socket] = set()
 
+    def wait_closed(self, timeout: float = 2.0) -> None:
+        """Wait for the handler to finish before suppressing teardown errors."""
+        until = time.monotonic() + timeout
+        self.server.shutdown()
+        self.thread.join()
+        # Nginx is already stopped: collect connections left in the listen backlog.
+        self.server.timeout = 0
+        while select.select([self.server], [], [], 0)[0]:
+            self.server.handle_request()
+        with self.condition:
+            while self.connections:
+                self.check()
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError("GET peer handler did not finish")
+                self.condition.wait(remaining)
+            self.check()
+
     def prepare(self, reply: Reply) -> None:
         with self.condition:
             self.check()
@@ -211,23 +230,51 @@ class GetPeer:
                 self.wfile = self.rfile
 
             def handle(self) -> None:
-                with parent.condition:
-                    parent.sessions += 1
-                    parent.connections.add(self.request)
                 try:
-                    if parent.sessions != 1:
-                        raise AssertionError("unexpected Redis reconnect")
                     parent.serve(self.rfile)
                 except Exception as error:  # noqa: BLE001 - fail foreground on any peer error
                     if not parent.stopping.is_set():
                         with parent.condition:
                             parent.error = error
                             parent.condition.notify_all()
+
+        class Server(socketserver.ThreadingTCPServer):
+            def verify_request(self, request, client_address):
+                with parent.condition:
+                    parent.sessions += 1
+                    if parent.sessions != 1:
+                        if parent.error is None:
+                            parent.error = AssertionError("unexpected Redis reconnect")
+                        parent.condition.notify_all()
+                        return False
+                    parent.connections.add(request)
+                    return True
+
+            def handle_error(self, request, client_address):
+                error = sys.exc_info()[1]
+                with parent.condition:
+                    if parent.error is None and error is not None:
+                        parent.error = error
+                    parent.condition.notify_all()
+
+            def process_request_thread(self, request, client_address):
+                try:
+                    super().process_request_thread(request, client_address)
                 finally:
                     with parent.condition:
-                        parent.connections.discard(self.request)
+                        parent.connections.discard(request)
+                        parent.condition.notify_all()
 
-        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+            def process_request(self, request, client_address):
+                try:
+                    super().process_request(request, client_address)
+                except Exception:
+                    with parent.condition:
+                        parent.connections.discard(request)
+                        parent.condition.notify_all()
+                    raise
+
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = False
         self.thread = threading.Thread(target=self.server.serve_forever)
         self.thread.start()
@@ -240,6 +287,7 @@ class GetPeer:
         self.stopping.set()
         if self.current is not None:
             self.current.release.set()
+        self.server.shutdown()
         with self.condition:
             connections = tuple(self.connections)
         for connection in connections:
@@ -248,7 +296,6 @@ class GetPeer:
             except OSError:
                 # A concurrent peer close already completed this stop step.
                 continue
-        self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=3)
         if self.thread.is_alive():

@@ -6,19 +6,25 @@ SCRIPT replies are released one at a time after the previous live callback is
 acknowledged. Error cases close the peer only after the post-branch witness,
 settling the remaining callbacks via hiredis's actual NULL-failure drain.
 Record commands use a separate bounded ten-element decoder and hold their
-callbacks until the counted HTTP response has completed.
+callbacks until the counted HTTP response has completed. Build the coalesced
+fixture with TEST_GET_TRACE=1 ci/tools/ci-build.sh nginx (version) debug.
 """
 
 import argparse
 import dataclasses
 import io
+import itertools
 import json
+import os
 import pathlib
 import re
 import select
+import signal
 import socket
+import sys
 import threading
 import time
+import unittest
 from unittest import mock
 
 from test_runtime import Nginx, fetch, http_call
@@ -1472,17 +1478,1360 @@ http {{
     print(f"OK: RECORD {case}", flush=True)
 
 
+@dataclasses.dataclass
+class CoalescedFrame:
+    kind: str
+    identity: str
+    wire: bytes
+    status: int = 200
+    delta: int = 0
+
+
+@dataclasses.dataclass
+class CoalescedBatch:
+    frames: list[CoalescedFrame]
+    split: int = 0
+    queued: threading.Event = dataclasses.field(default_factory=threading.Event)
+    release: threading.Event = dataclasses.field(default_factory=threading.Event)
+    sent: threading.Event = dataclasses.field(default_factory=threading.Event)
+    suffix: threading.Event = dataclasses.field(default_factory=threading.Event)
+    suffix_ready: threading.Event = dataclasses.field(default_factory=threading.Event)
+    suffix_permit: threading.Event = dataclasses.field(default_factory=threading.Event)
+    suffix_sent: threading.Event = dataclasses.field(default_factory=threading.Event)
+    ack: threading.Event = dataclasses.field(default_factory=threading.Event)
+
+
+class CoalescedPeer(RecordPeer):
+    """Read every exact vector before one write, then require live settlement ack."""
+
+    def __init__(self, check, record, batches, ack_timeout=2.0):
+        super().__init__(check, record, 10, ack_timeout)
+        self.batches = batches
+
+    def gate(self, event, label):
+        if not event.wait(self.ack_timeout):
+            raise AssertionError(f"missing COALESCE {label} acknowledgement")
+
+    def serve(self, stream):
+        for batch in self.batches:
+            if (
+                not batch.frames
+                or batch.split
+                and not 0 < batch.split < len(batch.frames[-1].wire)
+            ):
+                raise AssertionError("invalid COALESCE batch/split")
+            for frame in batch.frames:
+                if frame.kind == "record":
+                    command = read_record_command(stream)
+                    reply = RecordReply(frame.identity, frame.wire, 0, frame.delta, 4)
+                    self.record_vector(command, reply)
+                    self.record_vectors.append(command)
+                else:
+                    command = read_command(stream)
+                    if frame.kind == "script":
+                        expected = [
+                            b"SCRIPT",
+                            b"LOAD",
+                            self.expected_scripts[int(frame.identity)],
+                        ]
+                    else:
+                        expected = [
+                            b"EVALSHA",
+                            digest(self.expected_scripts[0]),
+                            b"1",
+                            block_key(frame.identity),
+                        ]
+                    if command != expected:
+                        raise AssertionError("wrong COALESCE exact vector/FIFO")
+                self.history.append(command)
+                with self.condition:
+                    self.condition.notify_all()
+            self.notify(batch.queued)
+            self.gate(batch.release, "release")
+            if self.stopping.is_set():
+                return
+            wire = b"".join(frame.wire for frame in batch.frames)
+            if batch.split:
+                cut = len(wire) - len(batch.frames[-1].wire) + batch.split
+                stream.write(wire[:cut])
+                stream.flush()
+                self.notify(batch.sent)
+                self.gate(batch.suffix, "prefix-consumed")
+                if self.stopping.is_set():
+                    return
+                self.notify(batch.suffix_ready)
+                self.gate(batch.suffix_permit, "suffix-write permission")
+                if self.stopping.is_set():
+                    return
+                stream.write(wire[cut:])
+                stream.flush()
+                self.notify(batch.suffix_sent)
+            else:
+                stream.write(wire)
+                stream.flush()
+                self.notify(batch.sent)
+            self.gate(batch.ack, "settlement")
+            if self.stopping.is_set():
+                return
+        # Keep the original connection alive for the adapter's idle timer.
+        if stream.read(1) and not self.stopping.is_set():
+            raise AssertionError("unexpected COALESCE extra command")
+
+    def stop(self):
+        self.stopping.set()
+        for batch in self.batches:
+            for event in (batch.release, batch.suffix, batch.suffix_permit, batch.ack):
+                event.set()
+        super().stop()
+
+
+def coalesced_callbacks(log):
+    """One unified ordered ledger, including native reply type and failure state."""
+    rows = []
+    pattern = re.compile(
+        r"EA_SCRIPT state=callback gen=\d+ slot=(\d+).*? kind=(\d+)"
+        r"|EA_COALESCE (get|record) id=(\d+) kind=(\d+) failures=(\d+)"
+    )
+    for match in pattern.finditer(log):
+        if match[1] is not None:
+            rows.append(("script", match[1], int(match[2]), 0))
+        else:
+            rows.append((match[3], match[4], int(match[5]), int(match[6])))
+    return rows
+
+
+def coalesced_check_callbacks(log, expected):
+    if coalesced_callbacks(log) != expected:
+        raise AssertionError("COALESCE duplicate or wrong FIFO callback")
+
+
+def coalesced_drain(
+    log,
+    expected,
+    require_partial=False,
+    require_first=False,
+    base_length=0,
+    require_settled=False,
+    prefix_remaining=None,
+):
+    """Require the complete ordered callbacks inside one actual read handler."""
+    for match in re.finditer(
+        r"EA_DRAIN begin id=(\d+) fd=(\d+) command=(\S+) timer=([01]) due=(\d+) reconnect=(\S+) retry=([01])",
+        log,
+    ):
+        end = re.search(
+            rf"EA_DRAIN end id={match[1]} fd=-1 command=(\S+) timer=([01]) due=(\d+) reconnect=(\S+) retry=([01])",
+            log[match.end() :],
+        )
+        if end is None:
+            continue
+        body = log[match.end() : match.end() + end.start()]
+        if "EA_DRAIN begin" in body or coalesced_callbacks(body) != expected:
+            continue
+        begin_timer, begin_due = int(match[4]), int(match[5])
+        end_timer, end_due = int(end[2]), int(end[3])
+        if (
+            (match[3], match[6]) != (end[1], end[4])
+            or begin_timer != 1
+            or end_timer != 1
+            or begin_due > end_due
+            or match[7] != end[5]
+            or end[5] != "0"
+        ):
+            raise AssertionError("COALESCE drain timer/due transition drift")
+        readers = [row for row in states(body) if row["where"] == "read"]
+        if not readers:
+            raise AssertionError("COALESCE missing post-hiredis drain witness")
+        if prefix_remaining is not None and any(
+            (row["pending"], row["tokens"], row["parked"], row["timer"])
+            != (1, prefix_remaining, prefix_remaining, 1)
+            for row in readers
+        ):
+            continue
+        if readers[-1]["timer"] != 1:
+            continue
+        # Each post-hiredis snapshot ends one redisAsyncHandleRead/recv call.
+        # A callback-only handler witness cannot prove a native read boundary.
+        iterations = []
+        start = 0
+        for reader in re.finditer(r"EA_GET state=read[^\n]*", body):
+            iterations.append(coalesced_callbacks(body[start : reader.start()]))
+            start = reader.end()
+        if coalesced_callbacks(body[start:]):
+            continue
+        if require_partial:
+            gets = sum(row[0] == "get" for row in expected)
+            first_callback = next(
+                (i for i, callbacks in enumerate(iterations) if callbacks), len(readers)
+            )
+            if (
+                len(readers) < 2
+                or iterations[0]
+                or readers[0]["pos"] != base_length + 1
+                or readers[0]["task"] != 0
+                or readers[0]["length"] <= readers[0]["pos"]
+                or readers[0]["pending"] != 1
+                or readers[0]["timer"] != 1
+                or readers[0]["tokens"] != sum(row[0] == "get" for row in expected)
+                or readers[0]["parked"] != sum(row[0] == "get" for row in expected)
+                or any(
+                    reader["tokens"] != gets
+                    or reader["parked"] != gets
+                    or reader["timer"] != 1
+                    or reader["pending"] != 1
+                    or reader["task"] != 0
+                    or reader["pos"] != base_length + 1
+                    or reader["length"] <= reader["pos"]
+                    for reader in readers[:first_callback]
+                )
+                or any(
+                    later["length"] < earlier["length"]
+                    for earlier, later in itertools.pairwise(readers[:first_callback])
+                )
+                or not any(
+                    callbacks == expected and reader["timer"] == 1
+                    for callbacks, reader in zip(
+                        iterations[1:], readers[1:], strict=True
+                    )
+                )
+            ):
+                continue
+        elif (require_first and iterations[0] != expected) or not any(
+            callbacks == expected and reader["timer"] == 1
+            for callbacks, reader in zip(iterations, readers, strict=True)
+        ):
+            continue
+        terminal = next(
+            reader
+            for callbacks, reader in zip(iterations, readers, strict=True)
+            if callbacks == expected and reader["timer"] == 1
+        )
+        terminal_index = next(
+            i for i, reader in enumerate(readers) if reader is terminal
+        )
+        if require_settled and any(
+            reader["length"] != reader["pos"]
+            or reader["timer"] != 1
+            or any(reader[key] for key in ("pending", "tokens", "parked", "task"))
+            for reader in readers[terminal_index:]
+        ):
+            continue
+        return {
+            "id": int(match[1]),
+            "fd": int(match[2]),
+            "command": match[3],
+            "begin_timer": begin_timer,
+            "begin_due": begin_due,
+            "timer": end_timer,
+            "due": end_due,
+            "reconnect": match[6],
+            "readers": readers,
+            "terminal_reader": terminal,
+            "readers_after_callbacks": states_after_callbacks(body),
+        }
+    return None
+
+
+def coalesced_prefix_drain(log, expected, remaining):
+    return coalesced_drain(
+        log, expected, require_first=True, prefix_remaining=remaining
+    )
+
+
+def coalesced_final_idle(log, drain_id):
+    """Return paired GET/SCRIPT timeout state after the final drain only."""
+    marker = re.search(
+        rf"EA_DRAIN end id={drain_id} fd=-1 command=\S+ timer=1 due=(\d+) .*", log
+    )
+    if marker is None:
+        return None
+    tail = log[marker.end() :]
+    # Snapshot emits GET then SCRIPT in the same timeout callback. Pair before
+    # filtering, so a stale latest GET cannot borrow an earlier clean state.
+    latest = None
+    pending = None
+    for line in tail.splitlines():
+        if "EA_GET state=timeout " in line:
+            if pending is not None:
+                return None
+            pending = states(line)[0]
+            clock = re.search(r" now=(\d+)(?:\s|$)", line)
+            pending["now"] = int(clock[1]) if clock is not None else None
+        elif "EA_SCRIPT state=timeout " in line:
+            if pending is None:
+                return None
+            script = script_states(line)[0]
+            if (
+                pending["now"] is None
+                or pending["now"] < int(marker[1])
+                or script["ready"] != 1
+                or any(
+                    script[key]
+                    for key in (
+                        "reconnect",
+                        "disconnecting",
+                        "outstanding",
+                        "timer",
+                        "cleanup",
+                    )
+                )
+                or script["connected"] != 1
+                or pending["length"] != pending["pos"]
+                or pending["task"] != 0
+                or any(pending[key] for key in ("pending", "tokens", "parked", "timer"))
+            ):
+                return None
+            latest = {"get": pending, "script": script}
+            pending = None
+    if latest is None or pending is not None:
+        return None
+    return latest
+
+
+def coalesced_drain_order(previous, current):
+    if previous is not None and current <= previous:
+        raise AssertionError("COALESCE drain IDs must increase strictly")
+    return current
+
+
+def coalesced_receive_queue(proc, inode, expected):
+    """Observe the full batch on the exact worker-owned Redis socket."""
+    for line in (proc / "net/tcp").read_text().splitlines()[1:]:
+        fields = line.split()
+        if f"socket:[{fields[9]}]" == inode and fields[3] == "01":
+            queued = int(fields[4].split(":")[1], 16)
+            if queued > expected:
+                raise AssertionError("COALESCE unexpected receive queue bytes")
+            if queued == expected:
+                return {"inode": inode, "queued": queued}
+    return None
+
+
+def coalesced_release(proc, inode, batch, peer, sockets=()):
+    """Hold the owned worker until TCP has delivered the complete sent prefix."""
+    pid = int(proc.name)
+    if not 1 < pid <= 2147483647:
+        raise AssertionError("COALESCE invalid owned worker PID")
+    expected = sum(len(frame.wire) for frame in batch.frames)
+    if batch.split:
+        expected -= len(batch.frames[-1].wire) - batch.split
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        wait_until(
+            lambda: re.search(
+                r"^State:\s+T", (proc / "status").read_text(), re.MULTILINE
+            ),
+            "COALESCE worker did not stop",
+            peer,
+            0.6,
+        )
+        if select.select([client for client, _ in sockets], [], [], 0)[0]:
+            raise AssertionError("COALESCE parked GET readable before release")
+        batch.release.set()
+        peer.wait(batch.sent, "COALESCE one write")
+        return wait_until(
+            lambda: coalesced_receive_queue(proc, inode, expected),
+            "COALESCE full receive queue missing",
+            peer,
+            0.6,
+        )
+    finally:
+        prior_failure = sys.exc_info()[0] is not None
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except ProcessLookupError as exc:
+            if not prior_failure:
+                raise AssertionError("COALESCE worker exited before resume") from exc
+
+
+def coalesced_fds(actual, baseline, pending):
+    if actual is None or any(actual.get(fd) != value for fd, value in baseline.items()):
+        return False
+    extra = {fd: value for fd, value in actual.items() if fd not in baseline}
+    return len(extra) == pending and all(
+        value.startswith("socket:[") for value in extra.values()
+    )
+
+
+def coalesced_position(wire, split):
+    if not 0 < split < len(wire):
+        raise AssertionError("invalid COALESCE internal prefix")
+    if wire.startswith(b"*"):
+        return record_reader_position(wire, split)
+    if wire.startswith(b"$"):
+        # hiredis processBulkItem commits its line only with the entire payload.
+        return 1, 0
+    if wire.startswith(b"-"):
+        return 1, 0
+    raise AssertionError("unsupported COALESCE prefix frame")
+
+
+def states_after_callbacks(log):
+    lines = log.splitlines(keepends=True)
+    callback_end = max(
+        (i + 1 for i, line in enumerate(lines) if coalesced_callbacks(line)),
+        default=0,
+    )
+    return states("".join(lines[callback_end:]))
+
+
+def coalesced_prefix(log, base, first, last, split, expected, remaining_gets):
+    if coalesced_callbacks(log) != expected:
+        raise AssertionError("COALESCE prefix callback ownership/count")
+    position, task = coalesced_position(last, split)
+    prefix = first + last[:split]
+    readers = [row for row in states_after_callbacks(log) if row["where"] == "read"]
+    if not readers:
+        return None
+    for row in readers:
+        if (
+            row["length"] - base["length"],
+            row["pos"] - base["pos"],
+            row["task"],
+            row["pending"],
+            row["tokens"],
+            row["parked"],
+            row["timer"],
+            row["bytes"],
+        ) != (
+            len(prefix),
+            len(first) + position,
+            task,
+            1,
+            remaining_gets,
+            remaining_gets,
+            1,
+            (bytes.fromhex(base["bytes"]) + prefix)[-32:].hex(),
+        ):
+            return None
+    return readers[0]
+
+
+def coalesced_release_suffix(batch, sockets):
+    if sockets and select.select([client for client, _ in sockets], [], [], 0)[0]:
+        raise AssertionError("COALESCE partial next GET completed early")
+    batch.suffix.set()
+
+
+def coalesced_wait_suffix_sent(batch, sockets, peer, check_prefix=None):
+    peer.wait(batch.suffix_ready, "COALESCE suffix writer ready", 0.6)
+    clients = [client for client, _ in sockets]
+    if clients and select.select(clients, [], [], 0)[0]:
+        raise AssertionError("COALESCE GET readable before suffix write")
+    if check_prefix is not None and check_prefix() is None:
+        raise AssertionError("COALESCE prefix reader changed before suffix write")
+    batch.suffix_permit.set()
+    peer.wait(batch.suffix_sent, "COALESCE suffix write completed", 0.6)
+
+
+def coalesced_require_final_idle(log, drain_id):
+    if coalesced_final_idle(log, drain_id) is None:
+        raise AssertionError("COALESCE final idle resources did not settle")
+
+
+def coalesced_scenarios(check, record, case, split=0):
+    script = CoalescedBatch(
+        [
+            CoalescedFrame("script", str(i), b"$40\r\n" + digest(s) + b"\r\n")
+            for i, s in enumerate((check, record))
+        ],
+        split,
+    )
+    nil = b"$-1\r\n"
+    deadline = str(int(time.time()) + 45).encode()
+    blocked = b"$" + str(len(deadline)).encode() + b"\r\n" + deadline + b"\r\n"
+
+    def get(name, wire=nil):
+        return CoalescedFrame(
+            "get", name, wire, 429 if wire == blocked or len(wire) > 16384 else 200
+        )
+
+    def rec(name, armed=0, error=False):
+        return CoalescedFrame(
+            "record",
+            name,
+            ERROR
+            if error
+            else integer_reply(
+                1 if armed else 0,
+                10 if armed else 1,
+                int(deadline) if armed else 0,
+                armed,
+            ),
+            404,
+            armed,
+        )
+
+    if case == "drain":
+        large = b"$20000\r\n" + b"9" * 20000 + b"\r\n"
+        return [
+            CoalescedBatch(script.frames),
+            CoalescedBatch([get("large", large), get("after-large")]),
+        ]
+    if case == "errors":
+        return [
+            script,
+            CoalescedBatch(
+                [get("good-a"), get("error-b", ERROR), get("blocked-c", blocked)]
+            ),
+            CoalescedBatch(
+                [rec("record-a"), rec("record-error", error=True), rec("record-c", 1)]
+            ),
+            CoalescedBatch(
+                [
+                    get("mixed-a"),
+                    rec("mixed-error", error=True),
+                    get("mixed-c", blocked),
+                ]
+            ),
+            CoalescedBatch(
+                [rec("reverse-a"), get("reverse-error", ERROR), rec("reverse-c", 1)]
+            ),
+        ]
+    return [
+        script,
+        CoalescedBatch([get("allow"), get("blocked", blocked)], split),
+        CoalescedBatch([rec("normal"), rec("armed", 1)], split),
+        CoalescedBatch([get("mixed"), rec("mixed-record", 1)], split),
+        CoalescedBatch([rec("reverse"), get("reverse-get", blocked)], split),
+    ]
+
+
+def coalesced_http(client, frame):
+    deadline = time.monotonic() + 0.6
+    response = b""
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError("COALESCE GET response deadline expired")
+            client.settimeout(remaining)
+            try:
+                chunk = client.recv(4096)
+            except TimeoutError as error:
+                raise AssertionError(
+                    "COALESCE GET response deadline expired"
+                ) from error
+            if not chunk:
+                break
+            response += chunk
+        header, body = response.split(b"\r\n\r\n", 1)
+        lines = header.split(b"\r\n")
+        status = lines[0].split(b" ", 2)
+        if any(
+            not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", line.split(b":", 1)[0])
+            or b":" not in line
+            for line in lines[1:]
+        ):
+            raise ValueError("invalid header field name")
+        lengths = [
+            line.split(b":", 1)[1].strip(b" \t")
+            for line in lines[1:]
+            if line.lower().startswith(b"content-length:")
+        ]
+        if (
+            len(status) != 3
+            or status[0] not in (b"HTTP/1.0", b"HTTP/1.1")
+            or status[1] != str(frame.status).encode()
+            or len(lengths) != 1
+            or not lengths[0].isdigit()
+            or len(body) != int(lengths[0])
+            or any(line.lower().startswith(b"transfer-encoding:") for line in lines[1:])
+        ):
+            raise ValueError("invalid response framing/status")
+    except ValueError as error:
+        raise AssertionError("COALESCE GET FIFO HTTP outcome/framing") from error
+    finally:
+        client.close()
+
+
+def coalesced_check_sanitizers(*paths):
+    for path in paths:
+        if path.exists():
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if re.search(r"AddressSanitizer|runtime error:|LeakSanitizer", line):
+                    raise AssertionError(f"unexpected COALESCE sanitizer log: {line}")
+
+
+def coalesced_teardown(nginx, peer, *paths, check_log=None):
+    """Drain the peer after nginx closes its socket, preserving earlier errors."""
+    prior_failure = sys.exc_info()[0] is not None
+    try:
+        try:
+            nginx.stop()
+            if not prior_failure:
+                peer.wait_closed()
+        finally:
+            cleanup_failure = sys.exc_info()[0] is not None or prior_failure
+            try:
+                peer.stop()
+                coalesced_check_sanitizers(*paths)
+                if check_log is not None:
+                    check_log()
+            except Exception:
+                if not cleanup_failure:
+                    raise
+    except Exception:
+        if not prior_failure:
+            raise
+
+
+def coalesced_check_log(log, failures):
+    warning = re.compile(
+        r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[warn\] \d+#\d+: "
+        r"(?:\*\d+ )?error_abuse: Redis "
+        r"(?:check|EVAL) returned unexpected reply "
+        r"\(type=\d+, detail_len=\d+\)(?:, .*)?$"
+    )
+    count = 0
+    for line in log.splitlines():
+        if warning.search(line):
+            count += 1
+        elif re.search(r"\[(?:emerg|alert|crit|error|warn)\]", line):
+            raise AssertionError(f"unexpected COALESCE error log: {line}")
+    if count != failures:
+        raise AssertionError("COALESCE real error-owner failure path")
+
+
+def coalesced_check_access(lines, batches):
+    for batch in batches:
+        for frame in batch.frames:
+            if frame.kind != "script":
+                assert_one_completion(lines, frame.identity, str(frame.status))
+
+
+def test_coalesced(binary, module, root, port, case, split=0):
+    if case == "splits":
+        # Type-only and final-delimiter boundaries for every pair family.
+        # -1 is converted per frame rather than imposing a common length.
+        for boundary in (1, -1):
+            test_coalesced(
+                binary, module, root / f"prefix-{boundary}", port, "partial", boundary
+            )
+        return
+    check, record = scripts(
+        pathlib.Path(__file__).resolve().parents[2]
+        / "src/ngx_http_error_abuse_module.c"
+    )
+    batches = coalesced_scenarios(check, record, case)
+    if split:
+        for batch in batches:
+            batch.split = split if split > 0 else len(batch.frames[-1].wire) - 1
+    peer = CoalescedPeer(check, record, batches)
+    peer.start()
+    nginx = Nginx(binary, module, root, port, "", False, peer.port)
+    clients = []
+    evidence = []
+    try:
+        (root / "conf").mkdir(parents=True)
+        (root / "logs").mkdir()
+        (root / "conf/nginx.conf").write_text(
+            f"""load_module {module};
+worker_processes 1;
+pid {root}/nginx.pid;
+error_log {root}/logs/error.log debug;
+events {{ worker_connections 64; }}
+http {{
+ log_format protocol '$arg_client $status';
+ access_log {root}/access.log protocol;
+ error_abuse_redis host=127.0.0.1 port={peer.port} prefix=ea02-get: timeout=1s;
+ error_abuse_zone zone=get:1m key=$arg_client statuses=404 interval=60s threshold=10 block=60s inactive=120s redis=on;
+ server {{ listen 127.0.0.1:{port};
+ location = /get.gif {{ error_abuse zone=get; empty_gif; }}
+ location = /record.gif {{ error_abuse zone=get; return 404; }}
+ location = /health.gif {{ empty_gif; }}
+ location = /stats {{ error_abuse_stats get; }}
+ }}
+}}
+""",
+            encoding="ascii",
+        )
+        log_path = root / "logs/error.log"
+        access = root / "access.log"
+
+        def log():
+            return log_path.read_text(encoding="ascii", errors="replace")
+
+        with mock.patch.object(nginx, "write_config"):
+            nginx.start()
+        fetch(port, "/health.gif")
+        assert nginx.process is not None
+        children = (
+            pathlib.Path(f"/proc/{nginx.process.pid}/task/{nginx.process.pid}/children")
+            .read_text()
+            .split()
+        )
+        if len(children) != 1:
+            raise AssertionError("COALESCE requires one normal worker")
+        proc = pathlib.Path(f"/proc/{children[0]}")
+        peer.wait(batches[0].queued, "COALESCE initial SCRIPT vectors")
+        baseline = wait_until(
+            lambda: record_fd_baseline(proc, port), "COALESCE initial fd baseline", peer
+        )
+        redis_inodes = {
+            f"socket:[{fields[9]}]"
+            for row in (proc / "net/tcp").read_text().splitlines()[1:]
+            if (fields := row.split()) and int(fields[2].split(":")[1], 16) == peer.port
+        }
+        redis_fds = [int(fd) for fd, value in baseline.items() if value in redis_inodes]
+        if len(redis_fds) != 1:
+            raise AssertionError("COALESCE connected Redis inode identity")
+        record_id = 0
+        all_expected = []
+        connection_identity = None
+        timer_identity = None
+        previous_drain = None
+        get_ids = []
+        for batch in batches:
+            offset = len(log())
+            sockets = []
+            expected = []
+            before = record_stats(port)["bans"]
+            for frame in batch.frames:
+                if frame.kind == "script":
+                    expected.append(("script", str(int(frame.identity) + 1), 1, 0))
+                    continue
+                if frame.kind == "record":
+                    record_id += 1
+                    expected.append(
+                        (
+                            "record",
+                            str(record_id),
+                            6 if frame.wire == ERROR else 2,
+                            1 if frame.wire == ERROR else 0,
+                        )
+                    )
+                    status, _, _ = http_call(
+                        port, f"/record.gif?client={frame.identity}"
+                    )
+                    if status != 404:
+                        raise AssertionError("COALESCE record HTTP status")
+                else:
+                    client = socket.create_connection(("127.0.0.1", port))
+                    clients.append(client)
+                    client.sendall(
+                        f"GET /get.gif?client={frame.identity} HTTP/1.0\r\nHost: localhost\r\n\r\n".encode()
+                    )
+                    sockets.append((client, frame))
+                    count = len(get_ids) + 1
+                    wait_until(
+                        lambda count=count: (
+                            len([e for e in events(log()) if e[0] == "park"]) >= count
+                        ),
+                        "COALESCE GET did not park",
+                        peer,
+                    )
+                    identity = [e[1] for e in events(log()) if e[0] == "park"][-1]
+                    get_ids.append(identity)
+                    expected.append(
+                        (
+                            "get",
+                            identity,
+                            6
+                            if frame.wire == ERROR
+                            else 1
+                            if frame.status == 429
+                            else 4,
+                            1 if frame.wire == ERROR else 0,
+                        )
+                    )
+            peer.wait(batch.queued, "COALESCE full queued vectors")
+            segment = log()[offset:]
+            if coalesced_callbacks(segment):
+                raise AssertionError("COALESCE callback before release")
+            base = (
+                states(log())[-1]
+                if states(log())
+                else {"length": 0, "pos": 0, "bytes": ""}
+            )
+            if base["length"] != base["pos"]:
+                raise AssertionError("COALESCE prior reader not at frame boundary")
+            receive = coalesced_release(
+                proc, baseline[str(redis_fds[0])], batch, peer, sockets
+            )
+            prefix = None
+            drains = []
+            if batch.split:
+                prior = expected[:-1]
+                first = b"".join(f.wire for f in batch.frames[:-1])
+                remaining = int(batch.frames[-1].kind == "get")
+
+                def prefix_witness(
+                    offset=offset,
+                    base=base,
+                    first=first,
+                    batch=batch,
+                    prior=prior,
+                    remaining=remaining,
+                ):
+                    return coalesced_prefix(
+                        log()[offset:],
+                        base,
+                        first,
+                        batch.frames[-1].wire,
+                        batch.split,
+                        prior,
+                        remaining,
+                    )
+
+                # The first frame callback must arrive before testing the exact prefix ledger.
+                wait_until(
+                    lambda offset=offset, prior=prior: (
+                        len(coalesced_callbacks(log()[offset:])) >= len(prior)
+                    ),
+                    "COALESCE first callback missing",
+                    peer,
+                    0.6,
+                )
+                prefix = wait_until(
+                    prefix_witness,
+                    "COALESCE exact frame-relative prefix not consumed",
+                    peer,
+                    0.6,
+                )
+                prefix_drain = wait_until(
+                    lambda offset=offset, prior=prior, remaining=remaining: (
+                        coalesced_prefix_drain(log()[offset:], prior, remaining)
+                    ),
+                    "COALESCE prefix outside single readable drain",
+                    peer,
+                    0.6,
+                )
+                if prefix not in prefix_drain["readers_after_callbacks"]:
+                    raise AssertionError(
+                        "COALESCE prefix reader outside callback drain"
+                    )
+                drains.append(prefix_drain)
+                # Settle every complete GET before permitting the next frame suffix.
+                complete_sockets = sockets if not remaining else sockets[:-1]
+                for client, frame in complete_sockets:
+                    coalesced_http(client, frame)
+                    assert_one_completion(
+                        access.read_text().splitlines(),
+                        frame.identity,
+                        str(frame.status),
+                    )
+                sockets = sockets[-1:] if remaining else []
+                if remaining and select.select([sockets[0][0]], [], [], 0)[0]:
+                    raise AssertionError("COALESCE partial next GET completed early")
+                prefix_delta = sum(f.delta for f in batch.frames[:-1])
+                if record_stats(port)["bans"] - before != prefix_delta:
+                    raise AssertionError("COALESCE partial next record changed bans")
+                wait_until(
+                    lambda remaining=remaining: coalesced_fds(
+                        record_fd_baseline(proc, 0), baseline, remaining
+                    ),
+                    "COALESCE prefix fd identity baseline drift",
+                    peer,
+                )
+                coalesced_release_suffix(batch, sockets)
+                coalesced_wait_suffix_sent(batch, sockets, peer, prefix_witness)
+                # Remaining frame must have its own observed readable drain.
+                wait_until(
+                    lambda offset=offset, expected=expected: (
+                        len(coalesced_callbacks(log()[offset:])) == len(expected)
+                    ),
+                    "COALESCE suffix callback missing",
+                    peer,
+                    0.6,
+                )
+                drain = wait_until(
+                    lambda offset=offset, expected=expected: coalesced_drain(
+                        log()[offset:], expected[-1:], require_settled=True
+                    ),
+                    "COALESCE suffix drain witness missing",
+                    peer,
+                    0.6,
+                )
+            else:
+                drain = wait_until(
+                    lambda offset=offset, expected=expected, base=base: coalesced_drain(
+                        log()[offset:],
+                        expected,
+                        require_partial=case == "drain" and len(evidence) == 1,
+                        require_first=not (case == "drain" and len(evidence) == 1),
+                        base_length=base["length"],
+                        require_settled=True,
+                    ),
+                    "COALESCE single-drain FIFO progress missing",
+                    peer,
+                    0.6,
+                )
+            if drain is None:
+                raise AssertionError("COALESCE suffix drain witness missing")
+            drains.append(drain)
+            for observed in drains:
+                previous_drain = coalesced_drain_order(previous_drain, observed["id"])
+                identity = (
+                    observed["fd"],
+                    observed["command"],
+                    observed["reconnect"],
+                )
+                if connection_identity is None:
+                    connection_identity = identity
+                if identity != connection_identity or observed["fd"] != redis_fds[0]:
+                    raise AssertionError("COALESCE fd/command/reconnect identity drift")
+                begin_identity = (observed["begin_timer"], observed["begin_due"])
+                if timer_identity is not None and (
+                    begin_identity[0] != timer_identity[0]
+                    or begin_identity[1] < timer_identity[1]
+                ):
+                    raise AssertionError("COALESCE command timer/due continuity drift")
+                timer_identity = (observed["timer"], observed["due"])
+            completed = drain["readers"][-1]
+            if completed["length"] != completed["pos"] or any(
+                completed[k] for k in ("pending", "tokens", "parked", "task")
+            ):
+                raise AssertionError("COALESCE completed batch retained reader/owner")
+            if batch.split and completed["length"] - base["length"] != sum(
+                len(f.wire) for f in batch.frames
+            ):
+                raise AssertionError("COALESCE suffix frame-relative completion drift")
+            for client, frame in sockets:
+                coalesced_http(client, frame)
+            for frame in batch.frames:
+                if frame.kind != "script":
+                    wait_until(
+                        lambda frame=frame: (
+                            f"{frame.identity} {frame.status}"
+                            in access.read_text().splitlines()
+                        ),
+                        "COALESCE HTTP completion missing",
+                        peer,
+                    )
+                    assert_one_completion(
+                        access.read_text().splitlines(),
+                        frame.identity,
+                        str(frame.status),
+                    )
+            all_expected.extend(expected)
+            expected_records = [
+                f
+                for b in batches[: len(evidence) + 1]
+                for f in b.frames
+                if f.kind == "record"
+            ]
+            callbacks = [r for r in record_states(log()) if r["where"] == "callback"]
+            if [
+                (r["id"], r["gen"], r["local"], r["nulls"], r["delta"])
+                for r in callbacks
+            ] != [(i, 1, 0, 0, f.delta) for i, f in enumerate(expected_records, 1)]:
+                raise AssertionError("COALESCE record callback FIFO ban ownership")
+            if len(events(log())) != 4 * len(get_ids) or {
+                i for _, i in events(log())
+            } != set(get_ids):
+                raise AssertionError("COALESCE non-GET callback acquired lifecycle")
+            if coalesced_callbacks(log()) != all_expected:
+                raise AssertionError("COALESCE duplicate or wrong FIFO callback")
+            for identity in get_ids:
+                assert_completion(
+                    "\n".join(
+                        f"EA_GET {kind} id={i}"
+                        for kind, i in events(log())
+                        if i == identity
+                    )
+                )
+            if record_stats(port)["bans"] - before != sum(
+                f.delta for f in batch.frames
+            ):
+                raise AssertionError("COALESCE record FIFO ban effect")
+            wait_until(
+                lambda: worker_fds(proc, port) == baseline,
+                "COALESCE fd baseline drift",
+                peer,
+            )
+            evidence.append(
+                {
+                    "expected": expected,
+                    "drain": drain,
+                    "prefix": prefix,
+                    "receive": receive,
+                    "split": batch.split,
+                }
+            )
+            batch.ack.set()
+        final = wait_until(
+            lambda drain_id=drain["id"]: coalesced_final_idle(log(), drain_id),
+            "COALESCE idle resources did not settle",
+            peer,
+        )
+        assert_resources(final["script"], True)
+        assert_fds(worker_fds(proc, port), baseline)
+        if coalesced_callbacks(log()) != all_expected or peer.sessions != 1:
+            raise AssertionError("COALESCE duplicate settlement/reconnect")
+        # Error neighbours must traverse the real native failure branch exactly once.
+        failures = sum(
+            frame.wire == ERROR for batch in batches for frame in batch.frames
+        )
+        coalesced_check_log(log(), failures)
+        assert_ledger(
+            log(),
+            [(i, 1, digest(script)) for i, script in enumerate((check, record), 1)],
+        )
+        peer.check()
+        (root / "coalesced-evidence.json").write_text(
+            json.dumps(
+                {
+                    "case": case,
+                    "worker": children[0],
+                    "rows": evidence,
+                    "final": final,
+                    "fd_baseline": baseline,
+                    "history_hex": [[v.hex() for v in c] for c in peer.history],
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+    finally:
+        for client in clients:
+            client.close()
+
+        def check_shutdown():
+            final_log = log()
+            coalesced_check_log(final_log, failures)
+            coalesced_check_access(access.read_text().splitlines(), batches)
+            coalesced_require_final_idle(final_log, drain["id"])
+            coalesced_check_callbacks(final_log, all_expected)
+
+        coalesced_teardown(
+            nginx,
+            peer,
+            nginx.output_path,
+            root / "logs/error.log",
+            check_log=check_shutdown,
+        )
+    print(f"OK: COALESCE {case} split={split}", flush=True)
+
+
+class CoalescedBoundaryControls(unittest.TestCase):
+    def test_peer_error_precedes_close_timeout(self):
+        peer = GetPeer(b"check", b"record")
+        peer.server, peer.thread = mock.Mock(), mock.Mock()
+        peer.connections.add(object())
+        peer.error = ValueError("handler error")
+        with (
+            mock.patch.object(select, "select", return_value=([], [], [])),
+            self.assertRaisesRegex(AssertionError, "GET peer failed") as caught,
+        ):
+            peer.wait_closed(timeout=0)
+        self.assertIs(caught.exception.__cause__, peer.error)
+
+    def test_final_callback_ledger(self):
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        expected = [("get", "3", 4, 0)]
+        coalesced_check_callbacks(callback, expected)
+        with self.assertRaisesRegex(AssertionError, "wrong FIFO callback"):
+            coalesced_check_callbacks(callback + callback, expected)
+
+    def test_suffix_write_before_response(self):
+        batch, peer, client = CoalescedBatch([]), mock.Mock(), object()
+
+        def wait(event, label, timeout):
+            if event is batch.suffix_ready:
+                self.assertFalse(batch.suffix_permit.is_set())
+                batch.suffix_ready.set()
+            else:
+                self.assertIs(event, batch.suffix_sent)
+                self.assertTrue(batch.suffix_permit.is_set())
+                batch.suffix_sent.set()
+
+        peer.wait.side_effect = wait
+        with (
+            mock.patch.object(select, "select", return_value=([client], [], [])),
+            self.assertRaisesRegex(AssertionError, "readable before suffix write"),
+        ):
+            coalesced_wait_suffix_sent(batch, [(client, None)], peer)
+        self.assertFalse(batch.suffix_permit.is_set())
+        peer.reset_mock()
+        with mock.patch.object(select, "select", return_value=([], [], [])):
+            coalesced_wait_suffix_sent(batch, [(client, None)], peer)
+        self.assertTrue(batch.suffix_sent.is_set())
+        self.assertEqual(peer.wait.call_count, 2)
+
+    def test_suffix_completion_required(self):
+        batch, peer = CoalescedBatch([]), mock.Mock()
+        peer.wait.side_effect = [None, AssertionError("suffix write incomplete")]
+        with self.assertRaisesRegex(AssertionError, "suffix write incomplete"):
+            coalesced_wait_suffix_sent(batch, [], peer)
+        self.assertTrue(batch.suffix_permit.is_set())
+
+    def test_suffix_rechecks_prefix_before_permission(self):
+        batch, peer = CoalescedBatch([]), mock.Mock()
+        with self.assertRaisesRegex(AssertionError, "prefix reader changed"):
+            coalesced_wait_suffix_sent(batch, [], peer, lambda: None)
+        self.assertFalse(batch.suffix_permit.is_set())
+
+    def test_final_idle_rechecked_after_shutdown(self):
+        end = (
+            "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        get = "EA_GET state=timeout len=4 pos=4 task=0 pending=0 tokens=0 parked=0 timer=0 bytes= now=100\n"
+        script = "EA_SCRIPT state=timeout gen=1 slot=0 queued=2 called=2 outstanding=0 ready=1 connected=1 timer=0 disconnecting=0 reconnect=0 cleanup=0 kind=0 length=0 bytes=\n"
+        clean = end + get + script
+        coalesced_require_final_idle(clean, 9)
+        with self.assertRaisesRegex(AssertionError, "final idle resources"):
+            coalesced_require_final_idle(
+                clean + get.replace("parked=0", "parked=1") + script, 9
+            )
+
+    def test_timeout_pair_order(self):
+        end = (
+            "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        get = "EA_GET state=timeout len=4 pos=4 task=0 pending=0 tokens=0 parked=0 timer=0 bytes= now=100\n"
+        script = "EA_SCRIPT state=timeout gen=1 slot=0 queued=2 called=2 outstanding=0 ready=1 connected=1 timer=0 disconnecting=0 reconnect=0 cleanup=0 kind=0 length=0 bytes=\n"
+        self.assertIsNotNone(coalesced_final_idle(end + get + script, 9))
+        for tail in (
+            get + get + script,
+            script + get + script,
+            get + script + get,
+            get + script + script,
+        ):
+            self.assertIsNone(coalesced_final_idle(end + tail, 9))
+
+    def test_prefix_drain_first_read_and_all_owners(self):
+        begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        reader = "EA_GET state=read len=4 pos=1 task=0 pending=1 tokens=1 parked=1 timer=1 bytes=\n"
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        expected = [("get", "3", 4, 0)]
+        self.assertIsNotNone(
+            coalesced_prefix_drain(
+                begin + callback + reader + reader + end, expected, 1
+            )
+        )
+        self.assertIsNone(
+            coalesced_prefix_drain(
+                begin + reader + callback + reader + end, expected, 1
+            )
+        )
+        for key in ("pending", "tokens", "parked", "timer"):
+            bad = reader.replace(f"{key}=1", f"{key}=0")
+            self.assertIsNone(
+                coalesced_prefix_drain(
+                    begin + callback + reader + bad + reader + end, expected, 1
+                )
+            )
+
+    def test_suffix_release_rechecks_socket(self):
+        batch = CoalescedBatch([])
+        client = object()
+        with (
+            mock.patch.object(
+                select, "select", return_value=([client], [], [])
+            ) as poll,
+            self.assertRaisesRegex(AssertionError, "completed early"),
+        ):
+            coalesced_release_suffix(batch, [(client, None)])
+        poll.assert_called_once_with([client], [], [], 0)
+        self.assertFalse(batch.suffix.is_set())
+        with mock.patch.object(select, "select", return_value=([], [], [])):
+            coalesced_release_suffix(batch, [(client, None)])
+        self.assertTrue(batch.suffix.is_set())
+
+    def test_all_timeout_pairs_must_be_idle(self):
+        end = (
+            "EA_DRAIN end id=9 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        get = "EA_GET state=timeout len=4 pos=4 task=0 pending=0 tokens=0 parked=0 timer=0 bytes= now=100\n"
+        script = "EA_SCRIPT state=timeout gen=1 slot=0 queued=2 called=2 outstanding=0 ready=1 connected=1 timer=0 disconnecting=0 reconnect=0 cleanup=0 kind=0 length=0 bytes=\n"
+        clean = get + script
+        self.assertIsNotNone(coalesced_final_idle(end + clean + clean, 9))
+        for old, new in (
+            ("task=0", "task=1"),
+            ("tokens=0", "tokens=1"),
+            ("timer=0", "timer=1"),
+            ("pos=4", "pos=3"),
+        ):
+            self.assertIsNone(
+                coalesced_final_idle(end + get.replace(old, new) + script + clean, 9)
+            )
+        for old, new in (
+            ("ready=1", "ready=0"),
+            ("reconnect=0", "reconnect=1"),
+            ("disconnecting=0", "disconnecting=1"),
+            ("timer=0", "timer=1"),
+            ("outstanding=0", "outstanding=1"),
+        ):
+            self.assertIsNone(
+                coalesced_final_idle(end + get + script.replace(old, new) + clean, 9)
+            )
+
+    def test_final_access_after_shutdown(self):
+        frames = [
+            CoalescedFrame("get", "allow", b""),
+            CoalescedFrame("record", "record", b"", status=404),
+            CoalescedFrame("script", "ignored", b""),
+        ]
+        batches = [CoalescedBatch(frames)]
+        lines = ["allow 200", "record 404"]
+        nginx, peer = mock.Mock(), mock.Mock()
+        coalesced_teardown(
+            nginx, peer, check_log=lambda: coalesced_check_access(lines, batches)
+        )
+        nginx.stop.assert_called_once()
+        for duplicate in ("allow 200", "allow 429", "record 404"):
+            with self.assertRaisesRegex(AssertionError, "repeated HTTP completion"):
+                coalesced_teardown(
+                    nginx,
+                    peer,
+                    check_log=lambda duplicate=duplicate: coalesced_check_access(
+                        lines + [duplicate], batches
+                    ),
+                )
+
+    def test_intermediate_read_ownership_and_timer(self):
+        begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        partial = "EA_GET state=read len=4 pos=1 task=0 pending=1 tokens=2 parked=2 timer=1 bytes=\n"
+        settled = "EA_GET state=read len=4 pos=4 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=\n"
+        callbacks = "EA_COALESCE get id=3 kind=4 failures=0\nEA_COALESCE get id=4 kind=4 failures=0\n"
+        expected = [("get", "3", 4, 0), ("get", "4", 4, 0)]
+
+        def witness(middle, after):
+            return coalesced_drain(
+                begin + partial + middle + callbacks + settled + after + settled + end,
+                expected,
+                require_partial=True,
+                require_settled=True,
+            )
+
+        self.assertIsNotNone(witness(partial, settled))
+        for key in ("tokens", "parked"):
+            self.assertIsNone(witness(partial.replace(f"{key}=2", f"{key}=1"), settled))
+        for key in ("timer", "pending"):
+            self.assertIsNone(witness(partial.replace(f"{key}=1", f"{key}=0"), settled))
+        self.assertIsNone(witness(partial.replace("task=0", "task=1"), settled))
+        self.assertIsNotNone(witness(partial.replace("len=4", "len=5"), settled))
+        self.assertIsNone(witness(partial.replace("pos=1", "pos=2"), settled))
+        self.assertIsNone(witness(partial.replace("len=4", "len=3"), settled))
+        self.assertIsNone(witness(partial.replace("len=4", "len=1"), settled))
+        self.assertIsNone(witness(partial, settled.replace("timer=1", "timer=0")))
+
+    def test_parked_sockets_checked_before_release(self):
+        batch = CoalescedBatch([])
+        proc = pathlib.Path("/proc/123")
+        peer = mock.Mock()
+        clients = [object(), object()]
+        with (
+            mock.patch.object(os, "kill"),
+            mock.patch.object(pathlib.Path, "read_text", return_value="State: T"),
+            mock.patch.object(
+                select, "select", return_value=([clients[1]], [], [])
+            ) as poll,
+            self.assertRaisesRegex(AssertionError, "parked GET readable"),
+        ):
+            coalesced_release(proc, "inode", batch, peer, [(c, None) for c in clients])
+        poll.assert_called_once_with(clients, [], [], 0)
+        self.assertFalse(batch.release.is_set())
+
+    def test_shutdown_log_and_prior_failure(self):
+        nginx, peer = mock.Mock(), mock.Mock()
+        warning = "2026/11/29 03:07:58 [warn] 123#123: *7 error_abuse: Redis check returned unexpected reply (type=6, detail_len=18), client: 127.0.0.1"
+        eval_warning = "2026/11/29 03:07:58 [warn] 123#123: error_abuse: Redis EVAL returned unexpected reply (type=6, detail_len=18)"
+        coalesced_check_log(warning + "\n" + eval_warning, 2)
+        with self.assertRaisesRegex(AssertionError, "failure path"):
+            coalesced_check_log(warning, 0)
+        for bad in (
+            warning.replace("[warn]", "[alert]"),
+            warning.replace("Redis check", "Redis other"),
+            warning.replace("error_abuse:", "other:"),
+            "[error] unrelated returned unexpected reply",
+        ):
+            with self.assertRaisesRegex(
+                AssertionError, "unexpected COALESCE error log"
+            ):
+                coalesced_check_log(bad, 1)
+
+        def check():
+            coalesced_check_log(warning + "\n[alert] shutdown", 1)
+
+        with self.assertRaisesRegex(AssertionError, "unexpected COALESCE error log"):
+            coalesced_teardown(nginx, peer, check_log=check)
+        with self.assertRaisesRegex(ValueError, "original"):
+            try:
+                raise ValueError("original")
+            finally:
+                coalesced_teardown(nginx, peer, check_log=check)
+
+    def test_timer_boundaries(self):
+        begin = "EA_DRAIN begin id=7 fd=11 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=100 reconnect=BB retry=0\n"
+        )
+        body = "EA_COALESCE get id=3 kind=4 failures=0\nEA_GET state=read len=1 pos=1 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=\n"
+        expected = [("get", "3", 4, 0)]
+        self.assertIsNotNone(coalesced_drain(begin + body + end, expected))
+        for bad_begin, bad_end in (
+            (begin.replace("timer=1", "timer=0"), end),
+            (begin, end.replace("timer=1", "timer=0")),
+            (begin.replace("timer=1", "timer=0"), end.replace("timer=1", "timer=0")),
+        ):
+            with (
+                self.subTest(begin=bad_begin, end=bad_end),
+                self.assertRaisesRegex(AssertionError, "timer/due transition"),
+            ):
+                coalesced_drain(bad_begin + body + bad_end, expected)
+
+    def test_prefix_follows_callback(self):
+        first = b"$-1\r\n"
+        last = integer_reply(1, 10, 1234567890, 1)
+        split = len(last) - 1
+        base = {"length": 94, "pos": 94, "bytes": (b"b" * 32).hex()}
+        prefix = first + last[:split]
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        reader = f"EA_GET state=read len={94 + len(prefix)} pos={94 + len(first) + 27} task=1 pending=1 tokens=0 parked=0 timer=1 bytes={(b'b' * 32 + prefix)[-32:].hex()}\n"
+        args = (base, first, last, split, [("get", "3", 4, 0)], 0)
+        self.assertIsNotNone(coalesced_prefix(callback + reader, *args))
+        self.assertIsNotNone(coalesced_prefix(callback + reader + reader, *args))
+        self.assertIsNone(
+            coalesced_prefix(
+                callback + reader + reader.replace("task=1", "task=0"), *args
+            )
+        )
+        self.assertIsNone(coalesced_prefix(reader + callback, *args))
+
+    def test_response_deadline_and_close(self):
+        frame = CoalescedFrame("get", "x", b"$-1\r\n")
+        client = mock.Mock()
+        client.recv.side_effect = [b"x", b""]
+        with (
+            mock.patch.object(time, "monotonic", side_effect=[0.0, 0.1, 0.6]),
+            self.assertRaisesRegex(AssertionError, "response deadline expired"),
+        ):
+            coalesced_http(client, frame)
+        client.close.assert_called_once()
+        client = mock.Mock()
+        client.recv.side_effect = TimeoutError("late")
+        with self.assertRaisesRegex(AssertionError, "response deadline expired"):
+            coalesced_http(client, frame)
+        client.close.assert_called_once()
+        client = mock.Mock()
+        client.recv.side_effect = OSError("broken")
+        with self.assertRaisesRegex(OSError, "broken"):
+            coalesced_http(client, frame)
+        client.close.assert_called_once()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nginx-binary", type=pathlib.Path, required=True)
     parser.add_argument("--module", type=pathlib.Path, required=True)
     parser.add_argument("--root", type=pathlib.Path, required=True)
     parser.add_argument("--port", type=int, default=18968)
-    parser.add_argument("--family", choices=("script", "record"), required=True)
+    parser.add_argument(
+        "--family", choices=("script", "record", "coalesced"), required=True
+    )
     parser.add_argument(
         "--case",
         choices=(
             "whole",
+            "drain",
             "splits",
             "errors",
             "noscript",
@@ -1494,8 +2843,18 @@ def main() -> None:
         required=True,
     )
     args = parser.parse_args()
-    if args.family == "script":
-        if args.case in ("splits", "errors", "noscript", "null"):
+    if args.family == "coalesced":
+        if args.case not in ("whole", "splits", "errors", "drain"):
+            parser.error(f"case {args.case} is not valid for COALESCE")
+        test_coalesced(
+            args.nginx_binary.resolve(),
+            args.module.resolve(),
+            args.root.resolve(),
+            args.port,
+            args.case,
+        )
+    elif args.family == "script":
+        if args.case in ("splits", "errors", "noscript", "null", "drain"):
             parser.error(f"case {args.case} is not valid for SCRIPT")
         test_script(
             args.nginx_binary.resolve(),
@@ -1505,7 +2864,7 @@ def main() -> None:
             args.case,
         )
     else:
-        if args.case.startswith("error-"):
+        if args.case.startswith("error-") or args.case == "drain":
             parser.error(f"case {args.case} is not valid for RECORD")
         arguments = (
             args.nginx_binary.resolve(),

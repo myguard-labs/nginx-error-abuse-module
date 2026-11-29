@@ -1,4 +1,4 @@
-# sync-sha: 41888c3257fa349e71bc65f1ab2e6fc2e5ea76550b0e009b47d6b7a182f417c9
+# sync-sha: 2704591fe21a65f954bf754ee5e62d2c4c8383e0c5819d0f8c4438bc93beccd9
 name: Build and Test
 
 env:
@@ -83,6 +83,7 @@ jobs:
           python3 ci/tools/test_ci_fuzz.py
           python3 ci/tools/test_ci_review_policy.py
           python3 ci/tools/test_runtime_lifecycle.py
+          python3 ci/tools/test_redis_protocol_controls.py
           CC=clang python3 ci/tools/test_redis_initial.py --negative-controls
           CC=clang python3 ci/tools/test_snapshot_open.py --negative-controls
           CC=clang python3 ci/tools/test_snapshot_temp.py --negative-controls
@@ -308,7 +309,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential curl libhiredis-dev libpcre2-dev redis-server \
+            build-essential curl libhiredis-dev libpcre2-dev libssl-dev redis-server \
             zlib1g-dev
 
       - name: Sweep stale test listeners
@@ -340,6 +341,18 @@ jobs:
             --nginx-binary "$GITHUB_WORKSPACE/nginx-bin/nginx" \
             --module "$GITHUB_WORKSPACE/nginx-bin/ngx_http_error_abuse_module.so" \
             --redis-server /usr/bin/redis-server
+
+      - name: Build and run coalesced protocol controls
+        run: |
+          TEST_GET_TRACE=1 bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" debug
+          build="$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}-debug-get-trace/objs"
+          for case in whole drain splits errors; do
+            python3 ci/tools/test_runtime_protocol.py \
+              --nginx-binary "$build/nginx" \
+              --module "$build/ngx_http_error_abuse_module.so" \
+              --root "$RUNNER_TEMP/coalesced-$case" \
+              --port "$TEST_BASE_PORT" --family coalesced --case "$case"
+          done
 
       - name: Run secret configuration and reload controls
         run: |

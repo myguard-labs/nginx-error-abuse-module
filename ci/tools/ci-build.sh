@@ -179,6 +179,10 @@ if [ "${TEST_HARNESS:-0}" = "1" ]; then
     DIR="${DIR}-harness"
 fi
 
+if [ "${TEST_GET_TRACE:-0}" = "1" ]; then
+    DIR="${DIR}-get-trace"
+fi
+
 CC_OPT="-DNGX_DEBUG_PALLOC=1 -g3 -O0 -fno-omit-frame-pointer -funwind-tables"
 LD_OPT=""
 ADD_MODULE="--add-dynamic-module=$MODULE_DIR"
@@ -242,6 +246,10 @@ fi
 # the mode enum.
 if [ "${TEST_HARNESS:-0}" = "1" ]; then
     CC_OPT="$CC_OPT -DNGX_TEST_HARNESS=1"
+fi
+
+if [ "${TEST_GET_TRACE:-0}" = "1" ]; then
+    CC_OPT="$CC_OPT -DNGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE=1"
 fi
 
 # --- ccache -------------------------------------------------------------
