@@ -50,6 +50,7 @@ from test_runtime_protocol import (
     coalesced_teardown,
     deadline_completion,
     deadline_owner,
+    deadline_release_on_time,
     deadline_rows,
     deadline_stop_after_prefix,
     error_snapshot_evidence,
@@ -169,7 +170,16 @@ class DeadlineBaselineControls(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "no witnessed activity refresh"):
             deadline_completion(self.log().replace("now=150", "now=0"), 1, False)
         log = self.log().replace("now=150 timer=1000", "now=1001 timer=1001")
-        self.assertEqual(deadline_completion(log, 1, False)["allowance_ms"], -150)
+        with self.assertRaisesRegex(AssertionError, "refresh followed completion"):
+            deadline_completion(log, 1, False)
+
+    def test_boundary_release_must_precede_due(self):
+        for release in (975, 999):
+            deadline_release_on_time(release, 1000, True)
+        deadline_release_on_time(1001, 1000, False)
+        for release in (1000, 1001):
+            with self.assertRaisesRegex(AssertionError, "attempt inconclusive"):
+                deadline_release_on_time(release, 1000, True)
 
 
 def row(where, **changes):

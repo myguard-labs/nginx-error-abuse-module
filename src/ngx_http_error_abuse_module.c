@@ -4622,6 +4622,10 @@ ngx_http_error_abuse_redis_command_done(redisAsyncContext *ac, void *reply,
     callback = command->callback;
     data = command->data;
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    /* Refresh nginx's cached monotonic clock at callback entry. A worker can
+     * be paused after an event-loop update, so the prior cache value cannot
+     * prove that a boundary reply completed before its command deadline. */
+    ngx_time_update();
     ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
                   "EA_DEADLINE complete id=%ui queued=%M due=%M now=%M null=%d",
                   command->id, command->queued, command->due, ngx_current_msec,

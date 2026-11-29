@@ -2868,6 +2868,8 @@ def deadline_completion(log, identity, boundary):
         raise AssertionError("DEADLINE early completion missed oldest due time")
     if not any(arm["now"] > queued["queued"] for arm in arms):
         raise AssertionError("DEADLINE no witnessed activity refresh")
+    if any(arm["now"] > row["now"] for arm in arms):
+        raise AssertionError("DEADLINE activity refresh followed completion")
     return {"queue": queued, "arms": arms, "complete": row, "allowance_ms": allowance}
 
 
@@ -2876,6 +2878,12 @@ def deadline_wait(target_ms):
     while (remaining := target_ms / 1000 - time.monotonic()) > 0:
         select.select([], [], [], remaining)
     return time.monotonic_ns() / 1_000_000
+
+
+def deadline_release_on_time(release_ms, due_ms, boundary):
+    """Reject a boundary attempt whose worker was resumed after its due time."""
+    if boundary and release_ms >= due_ms:
+        raise AssertionError("DEADLINE boundary release was late; attempt inconclusive")
 
 
 def deadline_stop_after_prefix(proc, log, prefix, peer):
@@ -3060,6 +3068,7 @@ http {{
                 )
             finally:
                 os.kill(int(proc.name), signal.SIGCONT)
+            deadline_release_on_time(release, queued["due"], case == "boundary")
             wait_until(
                 lambda identity=identity: any(
                     r["id"] == identity for r in deadline_rows(log(), "complete")
