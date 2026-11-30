@@ -4681,24 +4681,36 @@ ngx_http_error_abuse_redis_command_done(redisAsyncContext *ac, void *reply,
     {
         ngx_http_error_abuse_redis_record_done(ac, original_reply, data,
             callback == ngx_http_error_abuse_redis_record_local_callback, 1);
-        return;
+    } else {
+        if (timed_out && callback == ngx_http_error_abuse_redis_check_callback
+            && original_reply != NULL
+            && ((redisReply *) original_reply)->type == REDIS_REPLY_ERROR
+            && ((redisReply *) original_reply)->str != NULL
+            && ngx_strncmp(((redisReply *) original_reply)->str,
+                           "NOSCRIPT", 8) == 0)
+        {
+            /* Settle this request as a timeout, but repair only its missing
+             * script. The original operation is never replayed. */
+            (void) ngx_http_error_abuse_redis_command(ac,
+                ngx_http_error_abuse_redis_handshake_callback, NULL,
+                "SCRIPT LOAD %b",
+                (const char *) ngx_http_error_abuse_redis_check_script,
+                (size_t) (sizeof(ngx_http_error_abuse_redis_check_script) - 1));
+        }
+        callback(ac, reply, data);
     }
-    if (timed_out && callback == ngx_http_error_abuse_redis_check_callback
-        && original_reply != NULL
-        && ((redisReply *) original_reply)->type == REDIS_REPLY_ERROR
-        && ((redisReply *) original_reply)->str != NULL
-        && ngx_strncmp(((redisReply *) original_reply)->str,
-                       "NOSCRIPT", 8) == 0)
+    if (timed_out && original_reply != NULL
+        && !(ac->c.flags & REDIS_FREEING))
     {
-        /* Settle this request as a timeout, but repair only its missing script.
-         * The original operation is never replayed. */
-        (void) ngx_http_error_abuse_redis_command(ac,
-            ngx_http_error_abuse_redis_handshake_callback, NULL,
-            "SCRIPT LOAD %b",
-            (const char *) ngx_http_error_abuse_redis_check_script,
-            (size_t) (sizeof(ngx_http_error_abuse_redis_check_script) - 1));
+        /* Match timer-first connection expiry after accounting and SCRIPT
+         * LOAD submission. HandleTimeout cannot run inside a hiredis callback.
+         * Disconnect rejects new commands; Free defers the pending NULL drain
+         * until this callback returns, before another buffered reply is used.
+         * A callback's own Free already owns that drain. NULL replies arrive
+         * from an error/free drain and must not initiate another one. */
+        redisAsyncDisconnect(ac);
+        redisAsyncFree(ac);
     }
-    callback(ac, reply, data);
 }
 
 static ngx_http_error_abuse_redis_command_t *

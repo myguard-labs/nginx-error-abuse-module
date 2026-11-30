@@ -107,6 +107,20 @@ def main():
                 print(f"OK: {label} observed red", flush=True)
             focused = (
                 (
+                    "missing-late-disconnect",
+                    body.replace(
+                        "        redisAsyncDisconnect(ac);", "        (void) ac;"
+                    ),
+                    records,
+                    "late read disconnects before pending drain",
+                ),
+                (
+                    "missing-late-forced-drain",
+                    body.replace("        redisAsyncFree(ac);", "        (void) ac;"),
+                    records,
+                    "late read forces pending NULL drain",
+                ),
+                (
                     "missing-late-check-recovery",
                     body.replace(
                         "if (timed_out && callback == ngx_http_error_abuse_redis_check_callback",
