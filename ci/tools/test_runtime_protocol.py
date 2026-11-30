@@ -2534,12 +2534,113 @@ class CoalescedBoundaryControls(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "wrong FIFO callback"):
             deadline_teardown(nginx, peer, lambda: "".join(lines), expected)
 
+    def test_deadline_shutdown_completion_ledger(self):
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        completion = "EA_DEADLINE complete id=3 queued=0 due=1000 now=900 null=0\n"
+        lines = [callback, completion]
+        expected = [("get", "3", 4, 0)]
+        completions = deadline_rows("".join(lines), "complete")
+        nginx, peer = mock.Mock(), mock.Mock()
+        deadline_teardown(
+            nginx, peer, lambda: "".join(lines), expected, completions=completions
+        )
+        nginx.stop.side_effect = lambda: lines.append(completion)
+        with self.assertRaisesRegex(
+            AssertionError, "shutdown changed completion ledger"
+        ):
+            deadline_teardown(
+                nginx, peer, lambda: "".join(lines), expected, completions=completions
+            )
+
+    def test_deadline_inconclusive_preserves_teardown_failure(self):
+        nginx, peer = mock.Mock(), mock.Mock()
+        with self.assertRaisesRegex(DeadlineInconclusive, "late"):
+            deadline_teardown(nginx, peer, mock.Mock(), None, inconclusive="late")
+        for target in (nginx.stop, peer.wait_closed, peer.stop):
+            target.side_effect = ValueError("cleanup failure")
+            with self.assertRaisesRegex(ValueError, "cleanup failure"):
+                deadline_teardown(nginx, peer, mock.Mock(), None, inconclusive="late")
+            target.side_effect = None
+        with (
+            mock.patch.dict(
+                deadline_teardown.__globals__,
+                coalesced_check_sanitizers=mock.Mock(
+                    side_effect=ValueError("sanitizer failure")
+                ),
+            ),
+            self.assertRaisesRegex(ValueError, "sanitizer failure"),
+        ):
+            deadline_teardown(nginx, peer, mock.Mock(), None, inconclusive="late")
+
+    def test_deadline_prefix_revalidation(self):
+        base = {"length": 10, "pos": 10, "bytes": ""}
+        frame = CoalescedFrame("get", "x", b"$-1\r\n")
+        reader = "EA_GET state=read len=11 pos=11 task=0 pending=1 tokens=1 parked=1 timer=1 bytes=24\n"
+        check = lambda segment: deadline_check_prefix(segment, base, b"", frame, 1, [])
+        self.assertEqual(check(reader), check(reader + reader))
+        for old, new in (
+            ("tokens=1", "tokens=0"),
+            ("parked=1", "parked=0"),
+            ("task=0", "task=1"),
+            ("bytes=24", "bytes=2a"),
+        ):
+            with self.assertRaisesRegex(
+                AssertionError, "withheld prefix state changed"
+            ):
+                check(reader + reader.replace(old, new))
+        for kind in ("script", "record"):
+            frame.kind = kind
+            self.assertIsNotNone(
+                check(reader.replace("tokens=1 parked=1", "tokens=0 parked=0"))
+            )
+            with self.assertRaisesRegex(
+                AssertionError, "withheld prefix state changed"
+            ):
+                check(reader)
+
+    def test_deadline_prefix_checks_at_barriers(self):
+        batch, peer = CoalescedBatch([]), mock.Mock()
+        verify = mock.Mock(side_effect=AssertionError("bad prefix"))
+        with self.assertRaisesRegex(AssertionError, "bad prefix"):
+            deadline_permit_suffix(batch, peer, verify, lambda: "fresh")
+        self.assertFalse(batch.suffix_permit.is_set())
+        verify.assert_called_once_with("fresh")
+        verify.reset_mock(side_effect=True)
+        deadline_permit_suffix(batch, peer, verify, lambda: "fresh")
+        self.assertTrue(batch.suffix_permit.is_set())
+        prefix = {"tokens": 1}
+        drain = {"readers": [prefix]}
+        with (
+            mock.patch.dict(
+                deadline_stop_after_prefix.__globals__,
+                coalesced_prefix_drain=mock.Mock(return_value=drain),
+                wait_until=lambda predicate, *_: predicate(),
+            ),
+            mock.patch.object(os, "kill") as kill,
+        ):
+            verify.side_effect = AssertionError("bad drain prefix")
+            with self.assertRaisesRegex(AssertionError, "bad drain prefix"):
+                deadline_stop_after_prefix(
+                    pathlib.Path("/proc/123"), lambda: "fresh", prefix, peer, verify
+                )
+            kill.assert_not_called()
+            verify.side_effect = None
+            self.assertEqual(
+                deadline_stop_after_prefix(
+                    pathlib.Path("/proc/123"), lambda: "fresh", prefix, peer, verify
+                ),
+                drain,
+            )
+            kill.assert_called_once_with(123, signal.SIGSTOP)
+
     def test_deadline_release_classification(self):
         for boundary in (False, True):
             self.assertTrue(deadline_release_on_time(999, 999, 1000, boundary))
         for release, resumed in ((1000, 999), (999, 1000), (1001, 1001)):
             self.assertFalse(deadline_release_on_time(release, resumed, 1000, False))
-            with self.assertRaisesRegex(AssertionError, "boundary release was late"):
+            with self.assertRaisesRegex(
+                DeadlineInconclusive, "boundary release was late"
+            ):
                 deadline_release_on_time(release, resumed, 1000, True)
 
     def test_deadline_inconclusive_entrypoint(self):
@@ -2926,22 +3027,39 @@ def deadline_wait(target_ms):
     return time.monotonic_ns() / 1_000_000
 
 
+class DeadlineInconclusive(AssertionError):
+    """The runner released an attempt too late to measure the deadline."""
+
+
 def deadline_release_on_time(release_ms, resumed_ms, due_ms, boundary):
     """Classify late whole attempts; retain the strict boundary requirement."""
     if release_ms >= due_ms or resumed_ms >= due_ms:
         if boundary:
-            raise AssertionError(
+            raise DeadlineInconclusive(
                 "DEADLINE boundary release was late; attempt inconclusive"
             )
         return False
     return True
 
 
-class DeadlineInconclusive(Exception):
-    """The runner released a whole attempt too late to measure the deadline."""
+def deadline_check_prefix(segment, base, first, frame, split, expected):
+    remaining_gets = 1 if frame.kind == "get" else 0
+    prefix = coalesced_prefix(
+        segment, base, first, frame.wire, split, expected, remaining_gets
+    )
+    if prefix is None:
+        raise AssertionError("DEADLINE withheld prefix state changed")
+    return prefix
 
 
-def deadline_stop_after_prefix(proc, log, prefix, peer):
+def deadline_permit_suffix(batch, peer, verify, log):
+    batch.suffix.set()
+    peer.wait(batch.suffix_ready, "DEADLINE suffix gate")
+    verify(log())
+    batch.suffix_permit.set()
+
+
+def deadline_stop_after_prefix(proc, log, prefix, peer, verify=None):
     """Finish the witnessed read dispatch before stopping the owned worker.
 
     The read snapshot precedes the handler's return. Stopping at that snapshot
@@ -2954,6 +3072,8 @@ def deadline_stop_after_prefix(proc, log, prefix, peer):
             segment, coalesced_callbacks(segment), prefix["tokens"]
         )
         if drain is not None and prefix in drain["readers"]:
+            if verify is not None:
+                verify(segment)
             return drain
         return None
 
@@ -2962,13 +3082,23 @@ def deadline_stop_after_prefix(proc, log, prefix, peer):
     return drain
 
 
-def deadline_teardown(nginx, peer, log, expected, *paths) -> None:
+def deadline_teardown(
+    nginx, peer, log, expected, *paths, inconclusive=None, completions=None
+) -> None:
+    def check():
+        final = log()
+        coalesced_check_callbacks(final, expected)
+        if completions is not None and deadline_rows(final, "complete") != completions:
+            raise AssertionError("DEADLINE shutdown changed completion ledger")
+
     coalesced_teardown(
         nginx,
         peer,
         *paths,
-        check_log=lambda: coalesced_check_callbacks(log(), expected),
+        check_log=None if expected is None else check,
     )
+    if inconclusive is not None:
+        raise DeadlineInconclusive(inconclusive)
 
 
 def test_deadline_baseline(binary, module, root, port, case):
@@ -3008,6 +3138,8 @@ def test_deadline_baseline(binary, module, root, port, case):
     clients = []
     evidence = []
     expected = []
+    completions = None
+    inconclusive = None
     log_path = root / "logs/error.log"
 
     def log():
@@ -3091,20 +3223,21 @@ http {{
             def prefix_consumed(
                 offset=offset, identity=identity, batch=batch, base=base, frame=frame
             ):
-                readers = [r for r in states(log()[offset:]) if r["where"] == "read"]
+                segment = log()[offset:]
+                readers = [r for r in states(segment) if r["where"] == "read"]
                 if not readers or readers[-1]["pending"] != 1:
                     return None
                 if any(r["id"] == identity for r in deadline_rows(log(), "complete")):
                     raise AssertionError("DEADLINE callback before complete frame")
                 first = b"".join(item.wire for item in batch.frames[:-1])
                 return coalesced_prefix(
-                    log()[offset:],
+                    segment,
                     base,
                     first,
                     frame.wire,
                     batch.split,
-                    coalesced_callbacks(log()[offset:]),
-                    readers[-1]["tokens"],
+                    coalesced_callbacks(segment),
+                    1 if frame.kind == "get" else 0,
                 )
 
             prefix = wait_until(
@@ -3120,11 +3253,29 @@ http {{
                 raise AssertionError("DEADLINE prefix refresh not attributable")
             if prefix["bytes"][-2:] != frame.wire[:1].hex():
                 raise AssertionError("DEADLINE consumed byte milestone mismatch")
+            first = b"".join(item.wire for item in batch.frames[:-1])
+            prefix_callbacks = coalesced_callbacks(log()[offset:])
+
+            def verify_prefix(
+                segment,
+                base=base,
+                first=first,
+                frame=frame,
+                split=batch.split,
+                prefix_callbacks=prefix_callbacks,
+                prefix=prefix,
+            ):
+                current = deadline_check_prefix(
+                    segment, base, first, frame, split, prefix_callbacks
+                )
+                if current != prefix:
+                    raise AssertionError("DEADLINE withheld prefix identity changed")
+
             # Hold the worker while the exact remaining bytes arrive. The
             # boundary target uses the original due time minus its allowance;
             # the traced completion, rather than the wait, proves the result.
             prefix_drain = deadline_stop_after_prefix(
-                proc, lambda offset=offset: log()[offset:], prefix, peer
+                proc, lambda offset=offset: log()[offset:], prefix, peer, verify_prefix
             )
             try:
                 wait_until(
@@ -3135,9 +3286,9 @@ http {{
                     peer,
                     0.5,
                 )
-                batch.suffix.set()
-                peer.wait(batch.suffix_ready, "DEADLINE suffix gate")
-                batch.suffix_permit.set()
+                deadline_permit_suffix(
+                    batch, peer, verify_prefix, lambda offset=offset: log()[offset:]
+                )
                 peer.wait(batch.suffix_sent, "DEADLINE suffix send")
                 tail_bytes = len(frame.wire) - batch.split
                 tail = wait_until(
@@ -3154,10 +3305,16 @@ http {{
             finally:
                 os.kill(int(proc.name), signal.SIGCONT)
                 resumed = time.monotonic_ns() / 1_000_000
-            if not deadline_release_on_time(
-                release, resumed, queued["due"], case == "boundary"
-            ):
-                raise DeadlineInconclusive("DEADLINE whole release was late")
+            try:
+                on_time = deadline_release_on_time(
+                    release, resumed, queued["due"], case == "boundary"
+                )
+            except DeadlineInconclusive as error:
+                inconclusive = str(error)
+                break
+            if not on_time:
+                inconclusive = "DEADLINE whole release was late"
+                break
             wait_until(
                 lambda identity=identity: any(
                     r["id"] == identity for r in deadline_rows(log(), "complete")
@@ -3194,49 +3351,60 @@ http {{
                 }
             )
             batch.ack.set()
-        drain = int(re.findall(r"EA_DRAIN end id=(\d+)", log())[-1])
-        final = wait_until(
-            lambda: coalesced_final_idle(log(), drain),
-            "DEADLINE idle timer did not settle drained queue",
-            peer,
-            0.5,
-        )
-        assert_resources(final["script"], True)
-        callbacks = coalesced_callbacks(log())
-        get_identity = next(
-            identity for event, identity in events(log()) if event == "park"
-        )
-        expected = [
-            ("script", "1", 1, 0),
-            ("script", "2", 1, 0),
-            ("get", get_identity, 4, 0),
-            ("record", "1", 2, 0),
-        ]
-        if callbacks != expected:
-            raise AssertionError("DEADLINE exact callback class/order/count")
-        assert_one_completion(
-            (root / "access.log").read_text().splitlines(), "deadline-get", "200"
-        )
-        assert_one_completion(
-            (root / "access.log").read_text().splitlines(), "deadline-record", "404"
-        )
-        if peer.sessions != 1 or len(deadline_rows(log(), "complete")) != 4:
-            raise AssertionError("DEADLINE duplicate/missing callbacks or reconnect")
-        if any(r["null"] for r in deadline_rows(log(), "complete")):
-            raise AssertionError("DEADLINE unexpected timeout settlement")
-        assert_ledger(
-            log(), [(i, 1, digest(s)) for i, s in enumerate((check, record), 1)]
-        )
-        coalesced_check_log(log(), 0)
-        peer.check()
-        (root / "deadline-evidence.json").write_text(
-            json.dumps(evidence, indent=2) + "\n"
-        )
+        else:
+            drain = int(re.findall(r"EA_DRAIN end id=(\d+)", log())[-1])
+            final = wait_until(
+                lambda drain=drain: coalesced_final_idle(log(), drain),
+                "DEADLINE idle timer did not settle drained queue",
+                peer,
+                0.5,
+            )
+            assert_resources(final["script"], True)
+            callbacks = coalesced_callbacks(log())
+            get_identity = next(
+                identity for event, identity in events(log()) if event == "park"
+            )
+            expected = [
+                ("script", "1", 1, 0),
+                ("script", "2", 1, 0),
+                ("get", get_identity, 4, 0),
+                ("record", "1", 2, 0),
+            ]
+            if callbacks != expected:
+                raise AssertionError("DEADLINE exact callback class/order/count")
+            assert_one_completion(
+                (root / "access.log").read_text().splitlines(), "deadline-get", "200"
+            )
+            assert_one_completion(
+                (root / "access.log").read_text().splitlines(), "deadline-record", "404"
+            )
+            completions = deadline_rows(log(), "complete")
+            if peer.sessions != 1 or len(completions) != 4:
+                raise AssertionError(
+                    "DEADLINE duplicate/missing callbacks or reconnect"
+                )
+            if any(r["null"] for r in completions):
+                raise AssertionError("DEADLINE unexpected timeout settlement")
+            assert_ledger(
+                log(), [(i, 1, digest(s)) for i, s in enumerate((check, record), 1)]
+            )
+            coalesced_check_log(log(), 0)
+            peer.check()
+            (root / "deadline-evidence.json").write_text(
+                json.dumps(evidence, indent=2) + "\n"
+            )
     finally:
         for client in clients:
             client.close()
         deadline_teardown(
-            nginx, peer, log, expected, nginx.output_path, root / "logs/error.log"
+            nginx,
+            peer,
+            log,
+            expected if inconclusive is None else None,
+            nginx.output_path,
+            root / "logs/error.log",
+            inconclusive=inconclusive,
+            completions=completions,
         )
     print(f"OK: DEADLINE-BASELINE {case}", flush=True)
 
