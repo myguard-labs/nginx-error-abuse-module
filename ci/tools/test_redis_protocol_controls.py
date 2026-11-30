@@ -219,7 +219,7 @@ class DeadlineBaselineControls(unittest.TestCase):
     def test_boundary_release_must_precede_due(self):
         for release in (975, 999):
             deadline_release_on_time(release, release, 1000, True)
-        deadline_release_on_time(1001, 1001, 1000, False)
+        self.assertFalse(deadline_release_on_time(1001, 1001, 1000, False))
         with self.assertRaisesRegex(AssertionError, "attempt inconclusive"):
             deadline_release_on_time(999, 1000, 1000, True)
         for release in (1000, 1001):

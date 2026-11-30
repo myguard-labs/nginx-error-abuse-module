@@ -2652,6 +2652,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 deadline_suffix_dispatch(prefix + expiry + complete, 7, 1000, 2)
         for tail in (
             "EA_DEADLINE expiry owner=2 due=1000 now=999\n" + complete,
+            "EA_DEADLINE expiry owner=2 due=1000 now=1002\n" + complete,
             "EA_DEADLINE expiry owner=2 due=1000 now=1001\n"
             + complete.replace("null=1", "null=0"),
             "EA_DEADLINE expiry owner=2 due=1000 now=1001\n"
@@ -2820,6 +2821,8 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 (2, 1000),
             )
             self.assertTrue(batch.ack.is_set())
+            self.assertTrue(batch.suffix.is_set())
+            self.assertTrue(batch.suffix_permit.is_set())
         for tail in (
             complete.replace("null=1", "null=0"),
             complete.replace("now=1001", "now=999"),
@@ -2831,6 +2834,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "invalid abandoned"):
                 deadline_abandon_attempt(batch, lambda tail=tail: queue + tail, 2, 1000)
             self.assertFalse(batch.ack.is_set())
+            self.assertFalse(batch.suffix_permit.is_set())
 
     def test_deadline_abandon_checks_observed_timer_arms(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
@@ -2918,10 +2922,57 @@ class CoalescedBoundaryControls(unittest.TestCase):
         dispatch = {"id": 8, "now": 990}
         with self.assertRaisesRegex(AssertionError, "outside suffix read"):
             deadline_completion(queue + arm + complete + begin + end, 1, True, dispatch)
+        with self.assertRaisesRegex(AssertionError, "outside suffix read"):
+            deadline_completion(queue + arm + begin + complete + end, 1, True, dispatch)
         result = deadline_completion(
-            queue + arm + begin + complete + end, 1, True, dispatch
+            queue + arm + begin + complete.replace("now=980", "now=990") + end,
+            1,
+            True,
+            dispatch,
         )
-        self.assertEqual(result["allowance_ms"], -20)
+        self.assertEqual(result["allowance_ms"], -10)
+
+    def test_deadline_prefix_callbacks_come_from_complete_frames(self):
+        frames = [
+            CoalescedFrame("script", "1", b"+OK\r\n"),
+            CoalescedFrame("get", "g", b"$-1\r\n"),
+            CoalescedFrame("record", "r", b":1\r\n"),
+        ]
+        self.assertEqual(
+            deadline_prefix_callbacks(frames),
+            [("script", "2", 1, 0), ("get", "g", 4, 0), ("record", "r", 2, 0)],
+        )
+
+    def test_deadline_prefix_barrier_accepts_only_valid_expiry_settlement(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        drain = "EA_DRAIN begin id=7 fd=10 now=990\nEA_DRAIN end id=7 fd=-1\n"
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1001\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
+        self.assertTrue(
+            deadline_prefix_expired(queue + drain + expiry + complete, 7, 2, 1000)
+        )
+        with self.assertRaisesRegex(DeadlineInconclusive, "expired at prefix"):
+            deadline_verify_prefix(
+                "",
+                {},
+                b"",
+                CoalescedFrame("get", "g", b"$-1\r\n"),
+                1,
+                [],
+                {},
+                queue + drain + expiry + complete,
+                {"id": 7},
+                2,
+                1000,
+            )
+        self.assertFalse(deadline_prefix_expired(queue + drain, 7, 2, 1000))
+        for invalid in (
+            expiry.replace("now=1001", "now=999") + complete,
+            expiry + complete.replace("now=1001", "now=1000"),
+            complete + expiry,
+        ):
+            with self.assertRaises(AssertionError):
+                deadline_prefix_expired(queue + drain + invalid, 7, 2, 1000)
 
     def test_deadline_rejects_foreign_timer_owner(self):
         log = (
@@ -3536,7 +3587,12 @@ def deadline_completion(log, identity, boundary, dispatch=None):
     if dispatch is not None:
         after, before = deadline_read_bounds(log, dispatch["id"])
         match = re.search(rf"EA_DEADLINE complete id={identity} [^\n]*", log)
-        if match is None or match.start() < after or match.end() > before:
+        if (
+            match is None
+            or match.start() < after
+            or match.end() > before
+            or row["now"] < dispatch["now"]
+        ):
             raise AssertionError("DEADLINE successful completion outside suffix read")
     allowance = row["now"] - row["due"]
     if boundary:
@@ -3681,6 +3737,7 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None):
                 due,
                 offset + expiry.end(),
                 None if suffix is None else suffix.start(),
+                int(expiry[1]),
             )
         except AssertionError as error:
             raise AssertionError(
@@ -3736,6 +3793,71 @@ def deadline_check_prefix(segment, base, first, frame, split, expected):
     return prefix
 
 
+def deadline_prefix_callbacks(frames):
+    """Derive the callbacks completed by the fully received prefix frames."""
+    reply_kinds = {"script": 1, "get": 4, "record": 2}
+    return [
+        (
+            frame.kind,
+            str(int(frame.identity) + 1) if frame.kind == "script" else frame.identity,
+            reply_kinds[frame.kind],
+            0,
+        )
+        for frame in frames
+    ]
+
+
+def deadline_prefix_expired(log, prefix_drain, identity, due):
+    """Recognize a valid timeout settlement after the witnessed prefix read."""
+    end = re.search(rf"EA_DRAIN end id={prefix_drain} [^\n]*", log)
+    if end is None:
+        raise AssertionError("DEADLINE prefix drain did not finish")
+    tail = log[end.end() :]
+    expiry = re.search(
+        rf"EA_DEADLINE expiry owner={identity} due={due} now=(\d+)", tail
+    )
+    if expiry is None:
+        return False
+    now = int(expiry[1])
+    if now < due:
+        raise AssertionError("DEADLINE invalid expiry at prefix barrier")
+    suffix = re.search(r"EA_DRAIN begin id=\d+ [^\n]*", tail)
+    deadline_late_completion(
+        log,
+        identity,
+        due,
+        end.end() + expiry.end(),
+        None if suffix is None else end.end() + suffix.start(),
+        now,
+    )
+    return True
+
+
+def deadline_verify_prefix(
+    segment,
+    base,
+    first,
+    frame,
+    split,
+    callbacks,
+    prefix,
+    full_log,
+    drain,
+    identity,
+    due,
+):
+    """Recheck the prefix, classifying a validated barrier expiry."""
+    if drain is not None and deadline_prefix_expired(
+        full_log, drain["id"], identity, due
+    ):
+        raise DeadlineInconclusive(
+            "DEADLINE fixture expired at prefix barrier; attempt inconclusive"
+        )
+    current = deadline_check_prefix(segment, base, first, frame, split, callbacks)
+    if current != prefix:
+        raise AssertionError("DEADLINE withheld prefix identity changed")
+
+
 def deadline_permit_suffix(batch, peer, verify, log):
     batch.suffix.set()
     peer.wait(batch.suffix_ready, "DEADLINE suffix gate")
@@ -3757,7 +3879,7 @@ def deadline_stop_after_prefix(proc, log, prefix, peer, verify=None):
         )
         if drain is not None and prefix in drain["readers"]:
             if verify is not None:
-                verify(segment)
+                verify(segment, drain)
             return drain
         return None
 
@@ -3769,6 +3891,8 @@ def deadline_stop_after_prefix(proc, log, prefix, peer, verify=None):
 def deadline_abandon_batch(batch):
     """Release settlement without admitting the next scripted batch."""
     batch.abandoned.set()
+    batch.suffix.set()
+    batch.suffix_permit.set()
     batch.ack.set()
 
 
@@ -3959,9 +4083,15 @@ http {{
             if base["length"] != base["pos"]:
                 raise AssertionError("DEADLINE prior reader not at frame boundary")
             receive = coalesced_release(proc, inode, batch, peer)
+            prefix_callbacks = deadline_prefix_callbacks(batch.frames[:-1])
 
             def prefix_consumed(
-                offset=offset, identity=identity, batch=batch, base=base, frame=frame
+                offset=offset,
+                identity=identity,
+                batch=batch,
+                base=base,
+                frame=frame,
+                prefix_callbacks=prefix_callbacks,
             ):
                 segment = log()[offset:]
                 readers = [r for r in states(segment) if r["where"] == "read"]
@@ -3976,7 +4106,7 @@ http {{
                     first,
                     frame.wire,
                     batch.split,
-                    coalesced_callbacks(segment),
+                    prefix_callbacks,
                     1 if frame.kind == "get" else 0,
                 )
 
@@ -3994,29 +4124,59 @@ http {{
             if prefix["bytes"][-2:] != frame.wire[:1].hex():
                 raise AssertionError("DEADLINE consumed byte milestone mismatch")
             first = b"".join(item.wire for item in batch.frames[:-1])
-            prefix_callbacks = coalesced_callbacks(log()[offset:])
+            barrier = {}
 
             def verify_prefix(
                 segment,
+                observed_drain=None,
                 base=base,
                 first=first,
                 frame=frame,
                 split=batch.split,
                 prefix_callbacks=prefix_callbacks,
                 prefix=prefix,
+                identity=identity,
+                due=queued["due"],
+                barrier=barrier,
             ):
-                current = deadline_check_prefix(
-                    segment, base, first, frame, split, prefix_callbacks
+                drain = (
+                    observed_drain
+                    if observed_drain is not None
+                    else barrier.get("drain")
                 )
-                if current != prefix:
-                    raise AssertionError("DEADLINE withheld prefix identity changed")
+                deadline_verify_prefix(
+                    segment,
+                    base,
+                    first,
+                    frame,
+                    split,
+                    prefix_callbacks,
+                    prefix,
+                    log(),
+                    drain,
+                    identity,
+                    due,
+                )
 
             # Hold the worker while the exact remaining bytes arrive. The
             # boundary target uses the original due time minus its allowance;
             # the traced completion, rather than the wait, proves the result.
-            prefix_drain = deadline_stop_after_prefix(
-                proc, lambda offset=offset: log()[offset:], prefix, peer, verify_prefix
-            )
+            try:
+                prefix_drain = deadline_stop_after_prefix(
+                    proc,
+                    lambda offset=offset: log()[offset:],
+                    prefix,
+                    peer,
+                    verify_prefix,
+                )
+                barrier["drain"] = prefix_drain
+            except DeadlineInconclusive as error:
+                abandoned = deadline_abandon_attempt(
+                    batch, log, identity, queued["due"]
+                )
+                inconclusive = str(error)
+                break
+            barrier_error = None
             try:
                 wait_until(
                     lambda: re.search(
@@ -4026,25 +4186,38 @@ http {{
                     peer,
                     0.5,
                 )
-                deadline_permit_suffix(
-                    batch, peer, verify_prefix, lambda offset=offset: log()[offset:]
-                )
-                peer.wait(batch.suffix_sent, "DEADLINE suffix send")
-                tail_bytes = len(frame.wire) - batch.split
-                tail = wait_until(
-                    lambda inode=inode, tail_bytes=tail_bytes: coalesced_receive_queue(
-                        proc, inode, tail_bytes
-                    ),
-                    "DEADLINE suffix TCP delivery missing",
-                    peer,
-                    0.5,
-                )
-                release = deadline_wait(
-                    queued["due"] - (10 if case == "boundary" else 150)
-                )
+                try:
+                    deadline_permit_suffix(
+                        batch,
+                        peer,
+                        verify_prefix,
+                        lambda offset=offset: log()[offset:],
+                    )
+                except DeadlineInconclusive as error:
+                    barrier_error = error
+                if barrier_error is None:
+                    peer.wait(batch.suffix_sent, "DEADLINE suffix send")
+                    tail_bytes = len(frame.wire) - batch.split
+                    tail = wait_until(
+                        lambda inode=inode, tail_bytes=tail_bytes: (
+                            coalesced_receive_queue(proc, inode, tail_bytes)
+                        ),
+                        "DEADLINE suffix TCP delivery missing",
+                        peer,
+                        0.5,
+                    )
+                    release = deadline_wait(
+                        queued["due"] - (10 if case == "boundary" else 150)
+                    )
             finally:
                 os.kill(int(proc.name), signal.SIGCONT)
                 resumed = time.monotonic_ns() / 1_000_000
+            if barrier_error is not None:
+                abandoned = deadline_abandon_attempt(
+                    batch, log, identity, queued["due"]
+                )
+                inconclusive = str(barrier_error)
+                break
             release_reason = None
             try:
                 on_time = deadline_release_on_time(
