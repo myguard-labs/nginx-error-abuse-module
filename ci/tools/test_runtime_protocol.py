@@ -2527,6 +2527,65 @@ class CoalescedBoundaryControls(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "wrong FIFO callback"):
             coalesced_check_callbacks(callback + callback, expected)
 
+    def test_deadline_rejects_foreign_timer_owner(self):
+        log = (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE arm owner=0 queued=0 due=0 now=0 timer=1000\n"
+            "EA_DEADLINE arm owner=1 queued=0 due=1000 now=150 timer=1000\n"
+            "EA_DEADLINE complete id=1 queued=0 due=1000 now=850 null=0\n"
+        )
+        deadline_completion(log, 1, False)
+        for owner in (0, 2):
+            arm = (
+                f"EA_DEADLINE arm owner={owner} queued=0 due=1000 now=200 timer=1000\n"
+            )
+            with self.assertRaisesRegex(AssertionError, "lost timer ownership"):
+                deadline_completion(
+                    log.replace("EA_DEADLINE complete", arm + "EA_DEADLINE complete"),
+                    1,
+                    False,
+                )
+            deadline_completion(log + arm, 1, False)
+
+    def test_deadline_shutdown_access_ledger(self):
+        batches = [
+            CoalescedBatch(
+                [
+                    CoalescedFrame("get", "deadline-get", b""),
+                    CoalescedFrame("record", "deadline-record", b"", status=404),
+                ]
+            )
+        ]
+        for extra in (
+            None,
+            "deadline-get 200",
+            "deadline-get 429",
+            "deadline-record 404",
+        ):
+            lines = ["deadline-get 200", "deadline-record 404"]
+            nginx, peer = mock.Mock(), mock.Mock()
+            if extra is not None:
+                nginx.stop.side_effect = lambda extra=extra, lines=lines: lines.append(
+                    extra
+                )
+            check = lambda nginx=nginx, peer=peer, lines=lines: deadline_teardown(
+                nginx, peer, lambda: "", [], access=lambda: lines, batches=batches
+            )
+            if extra is None:
+                check()
+            else:
+                with self.assertRaisesRegex(AssertionError, "repeated HTTP completion"):
+                    check()
+        with self.assertRaises(AssertionError):
+            deadline_teardown(
+                mock.Mock(),
+                mock.Mock(),
+                lambda: "",
+                [],
+                access=lambda: ["deadline-get 429", "deadline-record 404"],
+                batches=batches,
+            )
+
     def test_deadline_shutdown_callback_ledger(self):
         callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
         expected = [("get", "3", 4, 0)]
@@ -3008,7 +3067,7 @@ def deadline_owner(log, identity):
     settled = re.search(rf"EA_DEADLINE complete id={identity} ", window)
     if settled is not None:
         window = window[: settled.start()]
-    if any(row["owner"] == 0 for row in deadline_rows(window, "arm")):
+    if any(row["owner"] != identity for row in deadline_rows(window, "arm")):
         raise AssertionError("DEADLINE connected command lost timer ownership")
     queued = queues[0]
     if queued["due"] - queued["queued"] != 1000:
@@ -3117,11 +3176,22 @@ def deadline_abandon_batch(batch):
 
 
 def deadline_teardown(
-    nginx, peer, log, expected, *paths, inconclusive=None, completions=None, posts=None
+    nginx,
+    peer,
+    log,
+    expected,
+    *paths,
+    inconclusive=None,
+    completions=None,
+    posts=None,
+    access=None,
+    batches=(),
 ) -> None:
     def check():
         final = log()
         coalesced_check_callbacks(final, expected)
+        if access is not None:
+            coalesced_check_access(access(), batches)
         if completions is not None and deadline_rows(final, "complete") != completions:
             raise AssertionError("DEADLINE shutdown changed completion ledger")
         if (
@@ -3452,6 +3522,8 @@ http {{
             inconclusive=inconclusive,
             completions=completions,
             posts=posts,
+            access=lambda: (root / "access.log").read_text().splitlines(),
+            batches=batches,
         )
     print(f"OK: DEADLINE-BASELINE {case}", flush=True)
 

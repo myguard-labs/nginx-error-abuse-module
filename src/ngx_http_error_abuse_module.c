@@ -4625,7 +4625,13 @@ ngx_http_error_abuse_redis_command_done(redisAsyncContext *ac, void *reply,
      * independently of the event-loop cache and reject replies at or after
      * the original due time, using nginx's wrap-safe signed difference. */
     ngx_time_update();
-    if ((ngx_msec_int_t) (command->due - ngx_current_msec) <= 0) {
+    if ((ngx_msec_int_t) (command->due - ngx_current_msec) <= 0
+        && !(callback == ngx_http_error_abuse_redis_handshake_callback
+             && reply != NULL
+             && ((redisReply *) reply)->type == REDIS_REPLY_ERROR))
+    {
+        /* AUTH/SELECT rejection must invalidate readiness even if late.
+         * Ordinary request replies, including errors, expire as NULL. */
         reply = NULL;
     }
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)

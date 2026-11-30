@@ -20,11 +20,16 @@ def main():
     source = (ROOT / "src/ngx_http_error_abuse_module.c").read_text()
     start = source.index("static void\nngx_http_error_abuse_redis_command_done(")
     body = source[start : source.index("\n}\n", start) + 3]
+    start = source.index("static void\nngx_http_error_abuse_redis_handshake_callback(")
+    handshake = source[start : source.index("\n}\n", start) + 3]
+    # The handshake's trace snapshots are separate instrumentation; retain its
+    # exact production error path while varying the completion wrapper's trace.
+    handshake = handshake.replace("#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)", "#if 0")
     with tempfile.TemporaryDirectory(prefix="redis-deadline-") as directory:
         build = pathlib.Path(directory)
 
         def run(code, label, width, trace):
-            (build / "redis_deadline.inc").write_text(code)
+            (build / "redis_deadline.inc").write_text(handshake + code)
             binary = build / label
             command = [
                 *shlex.split(os.environ.get("CC", "cc")),
@@ -34,6 +39,7 @@ def main():
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                "-Wno-unused-parameter",  # nginx callbacks may ignore privdata
                 "-fsanitize=undefined",
                 "-fno-sanitize-recover=all",
                 f"-DMSEC_TYPE=uint{width}_t",
@@ -65,16 +71,22 @@ def main():
             mutants = {
                 "missing-expiry": body.replace("reply = NULL;", "/* removed expiry */"),
                 "stale-clock": body.replace("ngx_time_update();", "/* stale clock */"),
+                "missing-handshake-exception": body.replace(
+                    "&& !(callback == ngx_http_error_abuse_redis_handshake_callback",
+                    "&& !(0 && callback == ngx_http_error_abuse_redis_handshake_callback",
+                ),
             }
             for label, code in mutants.items():
                 # Keep the stub referenced when deliberately removing its only call.
                 if label == "stale-clock":
                     code = code.replace("/* stale clock */", "(void) ngx_time_update;")
                 result = run(code, label, 32, 0)
-                if (
-                    result.returncode == 0
-                    or "completion deadline reply classification" not in result.stderr
-                ):
+                expected = (
+                    "handshake error clears ready and disconnects"
+                    if label == "missing-handshake-exception"
+                    else "completion deadline reply classification"
+                )
+                if result.returncode == 0 or expected not in result.stderr:
                     raise AssertionError(f"{label} not observed red")
                 print(f"OK: {label} observed red", flush=True)
             run(body, "restored", 32, 0).check_returncode()
