@@ -3224,6 +3224,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
                     None,
                     inconclusive="late release",
                     abandoned=(1, 1000),
+                    abandoned_get="3",
                     late_release=witness,
                 )
         for invalid in (
@@ -3245,6 +3246,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
                     None,
                     inconclusive="late release",
                     abandoned=(1, 1000),
+                    abandoned_get="3",
                     late_release=witness,
                 )
             self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
@@ -4422,10 +4424,13 @@ def deadline_expiries(log):
     return result
 
 
-def deadline_connection_timeout(log, identity, due, read_local=False):
+def deadline_connection_timeout(
+    log, identity, due, read_local=False, allow_pending=False
+):
     """Validate the oldest owner's timer/read timeout and its FIFO NULL drain."""
     expiries = deadline_expiries(log)
     limit = len(log)
+    unfinished = False
     if read_local:
         if expiries:
             raise AssertionError("DEADLINE invalid abandoned command settlement")
@@ -4451,7 +4456,24 @@ def deadline_connection_timeout(log, identity, due, read_local=False):
         if not begins:
             raise AssertionError("DEADLINE invalid abandoned command settlement")
         begin = begins[-1]
-        after, limit = deadline_read_bounds(log, int(begin[1]))
+        prior_drains = list(re.finditer(r"EA_DRAIN (begin|end) ", log[: begin.start()]))
+        if (
+            prior_drains
+            and prior_drains[-1][1] == "begin"
+            or re.search(rf"EA_DRAIN end id={begin[1]} ", log[: begin.start()])
+        ):
+            raise AssertionError("DEADLINE invalid abandoned command settlement")
+        if allow_pending and not re.search(
+            rf"EA_DRAIN end id={begin[1]} ", log[begin.end() :]
+        ):
+            # Only the final open read can still append its settlement. A new
+            # drain or mismatched end already makes this snapshot invalid.
+            if re.search(r"EA_DRAIN (?:begin|end) ", log[begin.end() :]):
+                raise AssertionError("DEADLINE invalid abandoned command settlement")
+            after = begin.end()
+            unfinished = True
+        else:
+            after, limit = deadline_read_bounds(log, int(begin[1]))
         deadline_late_completion(log, owner, owner_due, after, limit, int(begin[2]))
         start = anchor.start()
         if any(match.end() > limit for match in completions if match.start() >= start):
@@ -4473,20 +4495,24 @@ def deadline_connection_timeout(log, identity, due, read_local=False):
         or (pending[0]["id"], pending[0]["due"]) != (owner, owner_due)
         or now < owner_due
         or not any(row["id"] == identity and row["due"] == due for row in pending)
-        or [row["id"] for row in rows] != [row["id"] for row in pending]
+        or len(rows) > len(pending)
+        or [row["id"] for row in rows]
+        != [row["id"] for row in (pending[: len(rows)] if unfinished else pending)]
         or any(
             (row["queued"], row["due"], row["null"])
             != (queue["queued"], queue["due"], 1)
             or row["now"] < now
-            for queue, row in zip(pending, rows, strict=True)
+            for queue, row in zip(pending[: len(rows)], rows, strict=True)
         )
         or any(right["now"] < left["now"] for left, right in itertools.pairwise(rows))
     ):
         raise AssertionError("DEADLINE invalid abandoned command settlement")
-    return anchor
+    return None if unfinished else anchor
 
 
-def deadline_observed_completion(log, identity, due, require_expiry_settlement=False):
+def deadline_observed_completion(
+    log, identity, due, require_expiry_settlement=False, allow_pending=False
+):
     queues = deadline_rows(log, "queue")
     rows = deadline_rows(log, "complete")
     active = [row for row in queues if row["id"] == identity]
@@ -4499,7 +4525,10 @@ def deadline_observed_completion(log, identity, due, require_expiry_settlement=F
             continue
         row = deadline_rows(match[0], "arm")[0]
         before = log[: match.start()]
-        completed = {item["id"] for item in deadline_rows(before, "complete")}
+        prior_completions = deadline_rows(before, "complete")
+        completed = {item["id"] for item in prior_completions}
+        if any(item["now"] > row["now"] for item in prior_completions):
+            raise AssertionError("DEADLINE invalid abandoned command timer")
         pending = [
             item
             for item in deadline_rows(before, "queue")
@@ -4538,6 +4567,7 @@ def deadline_observed_completion(log, identity, due, require_expiry_settlement=F
             identity,
             due,
             read_local=not require_expiry_settlement and not deadline_expiries(log),
+            allow_pending=allow_pending,
         )
     seen = set()
     for row in rows:
@@ -4554,14 +4584,16 @@ def deadline_observed_completion(log, identity, due, require_expiry_settlement=F
         seen.add(row["id"])
 
 
-def deadline_read_local_timeout(log, identity, due):
-    """A completed native read can expire locally before the timer handler runs."""
+def deadline_read_local_timeout(log, identity, due, allow_pending=False):
+    """Classify a native read timeout; None means its validated drain is open."""
     if not re.search(rf"EA_DEADLINE complete id={identity} ", log):
         return False
     if not re.search(r"EA_DRAIN begin id=\d+ [^\n]*now=\d+", log):
         return False
-    deadline_connection_timeout(log, identity, due, read_local=True)
-    return True
+    settlement = deadline_connection_timeout(
+        log, identity, due, read_local=True, allow_pending=allow_pending
+    )
+    return None if settlement is None else True
 
 
 def deadline_abandon_attempt(batch, log, identity, due):
@@ -4642,7 +4674,11 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None):
         after, before = deadline_read_bounds(log, dispatch["id"])
         expiries = deadline_expiries(log)
         if expiries:
-            if expiries[0].start() < before or coalesced_callbacks(log[after:before]):
+            if (
+                expiries[0].start() < before
+                or coalesced_callbacks(log[after:before])
+                or states(log[after:before])
+            ):
                 raise AssertionError("DEADLINE invalid yielded suffix expiry")
             deadline_connection_timeout(log, identity, due)
         else:
@@ -4795,7 +4831,18 @@ def deadline_classify_prefix_completion(log, drain, prefix, identity, due):
     if not any(row["id"] == identity for row in deadline_rows(log, "complete")):
         return
     if drain is None and prefix is None:
-        deadline_observed_completion(log, identity, due, require_expiry_settlement=True)
+        read_local = not deadline_expiries(log) and deadline_read_local_timeout(
+            log, identity, due, allow_pending=True
+        )
+        deadline_observed_completion(
+            log,
+            identity,
+            due,
+            require_expiry_settlement=read_local is False,
+            allow_pending=read_local is None,
+        )
+        if read_local is None:
+            return
         raise DeadlineInconclusive(
             "DEADLINE fixture expired before prefix read; attempt inconclusive"
         )
@@ -4965,6 +5012,7 @@ def deadline_teardown(
     batches=(),
     drain_id=None,
     abandoned=None,
+    abandoned_get=None,
     late_release=None,
     completed_callbacks=(),
 ) -> None:
@@ -5002,6 +5050,24 @@ def deadline_teardown(
                 deadline_observed_completion(
                     final, *abandoned, require_expiry_settlement=not read_local
                 )
+                if abandoned_get is not None:
+                    # Redis command IDs and HTTP connection IDs are separate.
+                    # Bind the callback to the suffix GET captured by the runner.
+                    callbacks = [
+                        (match, row)
+                        for match, row in coalesced_callback_rows(final)
+                        if row[0] == "get" and row[1] == abandoned_get
+                    ]
+                    completion = re.search(
+                        rf"EA_DEADLINE complete id={abandoned[0]} [^\n]*", final
+                    )
+                    if (
+                        len(callbacks) != 1
+                        or callbacks[0][1][2] != 0
+                        or completion is None
+                        or callbacks[0][0].start() < completion.end()
+                    ):
+                        raise AssertionError("DEADLINE abandoned GET callback mismatch")
         completed_kinds = {row[0] for row in completed_callbacks}
         if [
             row for row in coalesced_callbacks(final) if row[0] in completed_kinds
@@ -5464,6 +5530,11 @@ http {{
             batches=batches,
             drain_id=drain,
             abandoned=abandoned,
+            abandoned_get=(
+                suffix_callback[1]
+                if abandoned is not None and frame.kind == "get"
+                else None
+            ),
             late_release=late_release,
             completed_callbacks=completed_callbacks,
         )
