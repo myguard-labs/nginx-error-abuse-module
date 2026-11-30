@@ -419,11 +419,11 @@ ngx_http_error_abuse_test_drain_snapshot(const char *where, ngx_socket_t fd)
     worker = &ngx_http_error_abuse_redis_worker;
     ngx_log_error(NGX_LOG_NOTICE, worker->log, 0,
                   "EA_DRAIN %s id=%ui fd=%i command=%p timer=%d due=%M "
-                  "reconnect=%p retry=%d", where,
+                  "reconnect=%p retry=%d now=%M", where,
                   ngx_http_error_abuse_test_drain, (ngx_int_t) fd,
                   &worker->adapter.timeout, worker->adapter.timeout.timer_set,
                   worker->adapter.timeout.timer.key, &worker->reconnect,
-                  worker->reconnect.timer_set);
+                  worker->reconnect.timer_set, ngx_current_msec);
 }
 
 /* Two initial SCRIPT callbacks only. Static tokens carry no request/context
@@ -4543,6 +4543,8 @@ ngx_http_error_abuse_redis_read_handler(ngx_event_t *rev)
     ev = c->data;
 
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    /* Witness actual dispatch after SIGCONT, independently of loop cache. */
+    ngx_time_update();
     ngx_http_error_abuse_test_drain++;
     ngx_http_error_abuse_test_drain_snapshot("begin", c->fd);
 #endif
@@ -4597,6 +4599,21 @@ ngx_http_error_abuse_redis_timeout_handler(ngx_event_t *t)
 {
     ngx_http_error_abuse_redis_event_t *ev = t->data;
 
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    ngx_http_error_abuse_redis_command_t *oldest = NULL;
+
+    /* nginx clears an expired timer key before dispatch. The queued command
+     * retains its original owner/due even when expiry precedes suffix read. */
+    if (!ngx_queue_empty(&ev->commands)) {
+        oldest = ngx_queue_data(ngx_queue_head(&ev->commands),
+                               ngx_http_error_abuse_redis_command_t, queue);
+    }
+    ngx_time_update();
+    ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
+                  "EA_DEADLINE expiry owner=%ui due=%M now=%M",
+                  oldest != NULL ? oldest->id : 0,
+                  oldest != NULL ? oldest->due : 0, ngx_current_msec);
+#endif
     if (ev->context != NULL) {
         redisAsyncHandleTimeout(ev->context);
     }
