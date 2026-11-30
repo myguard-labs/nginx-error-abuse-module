@@ -53,11 +53,14 @@ static void *expected_reply;
 static redisAsyncContext context;
 static redisReply payload = {.type=1};
 static void require(int ok, const char *message);
-static int disconnects, free_requests, callback_action;
+static int disconnects, free_requests, callback_action, expected_ready;
+static unsigned reentrant_records;
 static void reset_connection(void)
 {
     context.c.flags = REDIS_IN_CALLBACK;
     disconnects = free_requests = 0;
+    ngx_http_error_abuse_redis_worker.ready = 1;
+    reentrant_records = 0;
 }
 static void redisAsyncDisconnect(redisAsyncContext *ac)
 {
@@ -115,7 +118,14 @@ static void ngx_http_error_abuse_redis_schedule_timer(void *ev, struct timeval t
     require(tv.tv_sec == 1 && tv.tv_usec == 0, "timer timeout preserved");
     schedules++;
 }
-#define ngx_log_error(...) ((void) 0)
+static unsigned handshake_errors;
+static void capture_log(const char *format)
+{
+    if (strstr(format, "Redis handshake (AUTH/SELECT) failed") != NULL) {
+        handshake_errors++;
+    }
+}
+#define ngx_log_error(level, log, err, format, ...) capture_log(format)
 static const char ngx_http_error_abuse_redis_check_script[] = "check";
 static const char ngx_http_error_abuse_redis_record_script[] = "record";
 static unsigned check_loads, record_loads;
@@ -149,6 +159,15 @@ static void ngx_http_error_abuse_redis_check_callback(redisAsyncContext *ac, voi
 {
     require(ac == &context && data == &payload && freed == 1, "check callback ownership");
     require(reply == expected_reply, "check timeout classification");calls++;
+    require(ngx_http_error_abuse_redis_worker.ready == expected_ready,
+            "callback observes readiness before synchronous log phase");
+    if (ngx_http_error_abuse_redis_worker.ready) { reentrant_records++; }
+    if (reply != NULL) {
+        (void) ngx_http_error_abuse_redis_command(ac,
+            ngx_http_error_abuse_redis_handshake_callback, NULL, "SCRIPT LOAD %b",
+            ngx_http_error_abuse_redis_check_script,
+            sizeof(ngx_http_error_abuse_redis_check_script)-1);
+    }
 }
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
 static unsigned ngx_http_error_abuse_test_record_called, ngx_http_error_abuse_test_record_nulls;
@@ -178,6 +197,9 @@ static void callback(redisAsyncContext *ac, void *reply, void *data)
     require(ac == &context && data == &payload, "callback identity preserved");
     require(freed == 1, "token freed before application callback");
     require(reply == expected_reply, "completion deadline reply classification");
+    require(ngx_http_error_abuse_redis_worker.ready == expected_ready,
+            "callback observes readiness before synchronous log phase");
+    if (ngx_http_error_abuse_redis_worker.ready) { reentrant_records++; }
     calls++;
     if (callback_action == 1) { redisAsyncDisconnect(ac); }
     if (callback_action == 2) { redisAsyncFree(ac); }
@@ -195,8 +217,11 @@ static void run(ngx_msec_t due, ngx_msec_t now, int null_input, int late, int pe
     sampled = now; ngx_current_msec = due - 20; /* stale event-loop cache */
     freed = calls = schedules = 0; remaining_commands = pending;
     expected_reply = (null_input || late) ? NULL : &payload;
+    expected_ready = !late;
     ngx_http_error_abuse_redis_command_done(&context, null_input ? NULL : &payload, command);
     require(calls == 1 && freed == 1, "exactly one settlement");
+    require(reentrant_records == (unsigned) expected_ready,
+            "resumed log phase never submits a doomed record");
     require(schedules == pending, "remaining owner rescheduled");
     require(free_requests == ((late && !null_input) || callback_action == 2),
             "late read forces pending NULL drain");
@@ -214,18 +239,20 @@ static void run_handshake(ngx_msec_t now, int type, int null_input)
     command->due = 1000;
     sampled = now; ngx_current_msec = 980;
     reset_connection();
-    freed = 0; remaining_commands = 0;
+    freed = 0; remaining_commands = 0; handshake_errors = 0;
     ngx_http_error_abuse_redis_worker.ready = 1;
     context.data = &ngx_http_error_abuse_redis_worker;
     ngx_http_error_abuse_redis_command_done(&context, null_input ? NULL : &reply, command);
     require(freed == 1, "handshake token freed once");
+    require(handshake_errors == (unsigned) (type == REDIS_REPLY_ERROR && !null_input),
+            "handshake error clears ready and disconnects even at/after due");
     require(free_requests == (now >= 1000 && !null_input),
             "late handshake forces pending NULL drain");
     if (type == REDIS_REPLY_ERROR && !null_input) {
         require(!ngx_http_error_abuse_redis_worker.ready && disconnects == 1,
                 "handshake error clears ready and disconnects even at/after due");
     } else {
-        require(ngx_http_error_abuse_redis_worker.ready
+        require(ngx_http_error_abuse_redis_worker.ready == !(now >= 1000)
                 && disconnects == (now >= 1000 && !null_input),
                 "handshake success/NULL retains connection-level error handling");
     }
@@ -240,9 +267,11 @@ static void run_check_noscript(unsigned now)
     reset_connection();
     freed=calls=0;remaining_commands=0;check_loads=record_loads=0;
     expected_reply=now < 1000 ? &reply : NULL;
+    expected_ready=now < 1000;
     ngx_http_error_abuse_redis_command_done(&context,&reply,command);
     require(freed==1 && calls==1,"check NOSCRIPT exactly one timeout settlement");
-    require(check_loads==(now>=1000) && record_loads==0,"late check cache recovery");
+    require(check_loads==(now<1000) && record_loads==0,"late check never reloads doomed connection");
+    require(reentrant_records==(unsigned)(now<1000),"late check never submits doomed record");
     require(disconnects==(now>=1000) && free_requests==(now>=1000),
             "late check recovery still expires connection");
 }
@@ -273,7 +302,7 @@ static void run_record(unsigned now, int local, int kind, int armed)
     require(disconnects==(late && kind!=4) && free_requests==(late && kind!=4),
             "late record accounting still expires connection");
     require(zone.bans==(unsigned)(kind==0 ? armed : local),"record acknowledgement owns ban accounting");
-    require(record_loads==(kind==1) && !check_loads,"record cache recovery without replay");
+    require(record_loads==(kind==1 && !late) && !check_loads,"record cache recovery without replay");
     require(ngx_http_error_abuse_redis_worker.consecutive_failures==
             (late ? failure_seed+1 : kind==0 || kind==2 ? 0 : kind==1 ? failure_seed : failure_seed+1),
             "record timeout failure classification preserved");
@@ -289,6 +318,8 @@ static void peer_callback(redisAsyncContext *ac, void *reply, void *data)
     int identity = *(int *) data;
     require(ac == &context && identity >= 0 && identity < 2, "peer identity");
     require(reply == NULL, "late owner and future peer both settle NULL");
+    require(!ngx_http_error_abuse_redis_worker.ready,
+            "owner and younger peer observe unavailable connection");
     require(++peer_calls[identity] == 1, "pending peers settle exactly once");
 }
 static void run_peers(int null_input)
@@ -332,6 +363,8 @@ int main(void)
     run(1000, 1000, 0, 1, 0); /* exact boundary */
     run(1000, 1001, 0, 1, 1); /* read dispatch after due */
     run(1000, 999, 1, 0, 1); /* hiredis error stays NULL */
+    run(1000, 1000, 1, 1, 1); /* timer-first NULL at due clears readiness */
+    run(1000, 1001, 1, 1, 1); /* timer-first late NULL clears readiness */
     run(2, (ngx_msec_t) -1, 0, 0, 1); /* future across wrap */
     run((ngx_msec_t) -1, 2, 0, 1, 0); /* expired across wrap */
     for (callback_action=1;callback_action<=2;callback_action++) {
@@ -358,7 +391,7 @@ int main(void)
     run_peers(0);
     run_peers(1);
     puts("OK: late owner/future peer NULL drain and callback-initiated disconnect/free");
-    puts("OK: late NOSCRIPT recovery, record acknowledgement ownership and timeout classification");
+    puts("OK: reconnect-only late NOSCRIPT recovery, record acknowledgement ownership and timeout classification");
     puts("OK: handshake early/boundary/late errors and ordinary late error");
     puts("OK: production completion early/boundary/late/NULL/wrap/ownership");
     return 0;

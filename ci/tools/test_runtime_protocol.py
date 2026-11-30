@@ -2790,7 +2790,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
         queues = "EA_DEADLINE queue id=1 queued=0 due=1000\nEA_DEADLINE queue id=2 queued=10 due=1010\n"
         foreign = "EA_DEADLINE arm owner=2 queued=10 due=1010 now=20 timer=1010\n"
         correct = "EA_DEADLINE arm owner=1 queued=0 due=1000 now=150 timer=1000\nEA_DEADLINE complete id=1 queued=0 due=1000 now=500 null=0\nEA_DEADLINE arm owner=2 queued=10 due=1010 now=500 timer=1010\nEA_DEADLINE complete id=2 queued=10 due=1010 now=900 null=0\n"
-        setup = "EA_DEADLINE arm owner=0 queued=0 due=0 now=10 timer=1000\n"
+        setup = "EA_DEADLINE arm owner=0 queued=0 due=0 now=10 timer=1010\n"
         for identity in (1, 2):
             deadline_completion(queues + setup + correct, identity, False)
         with self.assertRaisesRegex(AssertionError, "lost timer ownership"):
@@ -2951,7 +2951,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
             + "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
         )
         self.assertEqual(
-            deadline_completion(good, 1, True, dispatch, ("get", "3", 4, 0))[
+            deadline_completion(good, 1, True, dispatch, ("get", "3", 4, 0), 5)[
                 "allowance_ms"
             ],
             -1,
@@ -3001,6 +3001,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
             True,
             dispatch,
             expected,
+            5,
         )
         self.assertEqual(result["allowance_ms"], -10)
         for invalid in (
@@ -3033,6 +3034,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
                     True,
                     dispatch,
                     expected,
+                    5,
                 )
 
     def test_deadline_prefix_callbacks_come_from_complete_frames(self):
@@ -3156,6 +3158,205 @@ class CoalescedBoundaryControls(unittest.TestCase):
             with self.subTest(log=invalid), self.assertRaises(AssertionError) as caught:
                 consume(invalid)
             self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_suffix_exact_frame_length(self):
+        queue = "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+        arm = "EA_DEADLINE arm owner=1 queued=0 due=1000 now=850 timer=1000\n"
+        begin = "EA_DRAIN begin id=8 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=990\n"
+        complete = "EA_DEADLINE complete id=1 queued=0 due=1000 now=990 null=0\n"
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        reader = "EA_GET state=read len=133 pos=133 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=242d310d0a now=990\n"
+        end = (
+            "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
+
+        def check(readers):
+            return deadline_completion(
+                queue + arm + begin + complete + callback + readers + end,
+                1,
+                True,
+                {"id": 8, "now": 990},
+                ("get", "3", 4, 0),
+                128 + len(b"$-1\r\n"),
+            )
+
+        self.assertEqual(check(reader)["allowance_ms"], -10)
+        for invalid in (
+            reader.replace("len=133 pos=133", "len=132 pos=132"),
+            reader.replace("len=133 pos=133", "len=134 pos=134"),
+            reader.replace("pos=133", "pos=132"),
+            reader.replace("pending=0", "pending=1"),
+        ):
+            for tail in ("", reader):
+                with (
+                    self.subTest(reader=invalid, tail=tail),
+                    self.assertRaisesRegex(AssertionError, "reader did not settle"),
+                ):
+                    check(invalid + tail)
+
+    def test_deadline_older_owner_expires_watched_command(self):
+        queues = "EA_DEADLINE queue id=1 queued=0 due=1000\nEA_DEADLINE queue id=2 queued=1 due=1001\n"
+        arm = "EA_DEADLINE arm owner=1 queued=0 due=1000 now=150 timer=1000\n"
+        expiry = "EA_DEADLINE expiry owner=1 due=1000 now=1000\n"
+        owner = "EA_DEADLINE complete id=1 queued=0 due=1000 now=1000 null=1\n"
+        watched = "EA_DEADLINE complete id=2 queued=1 due=1001 now=1000 null=1\n"
+        drain = "EA_DRAIN begin id=7 fd=10 now=990\nEA_DRAIN end id=7 fd=-1\n"
+
+        def check(tail):
+            snapshot = queues + arm + tail
+            deadline_observed_completion(
+                snapshot, 2, 1001, require_expiry_settlement=True
+            )
+            with self.assertRaisesRegex(DeadlineInconclusive, "before prefix read"):
+                deadline_acquire_prefix(snapshot, 0, 2, 1001, None, None, None, [])
+
+        check(expiry + owner + watched)
+        log = queues + arm + drain + expiry + owner + watched
+        self.assertTrue(deadline_prefix_expired(log, 7, 2, 1001))
+        with self.assertRaisesRegex(DeadlineInconclusive, "expiry dispatched"):
+            deadline_suffix_dispatch(log, 7, 1001, 2)
+        for tail in (
+            owner + watched,
+            expiry.replace("owner=1", "owner=2") + owner + watched,
+            expiry.replace("due=1000", "due=1001") + owner + watched,
+            expiry.replace("now=1000", "now=999") + owner + watched,
+            expiry + watched + owner,
+            watched + expiry + owner,
+            expiry + owner + watched + watched,
+            expiry + owner + watched.replace("queued=1", "queued=0"),
+            expiry + owner + watched.replace("null=1", "null=0"),
+            expiry + owner + watched.replace("now=1000", "now=999"),
+        ):
+            with self.subTest(tail=tail), self.assertRaises(AssertionError) as caught:
+                check(tail)
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_read_local_abandon_teardown(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        begin = "EA_DRAIN begin id=8 fd=10 now=999\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1000 null=1\n"
+        end = "EA_DRAIN end id=8 fd=-1\n"
+        log = queue + begin + complete + end
+        with self.assertRaisesRegex(DeadlineInconclusive, "read-local timeout"):
+            deadline_teardown(
+                mock.Mock(),
+                mock.Mock(),
+                lambda: log,
+                None,
+                inconclusive="read-local timeout",
+                abandoned=(2, 1000),
+            )
+        for invalid in (
+            log.replace("now=1000", "now=999"),
+            log.replace("null=1", "null=0"),
+            queue + complete + begin + end,
+            queue + begin + end + complete,
+            log + complete,
+        ):
+            with self.subTest(log=invalid), self.assertRaises(AssertionError) as caught:
+                deadline_teardown(
+                    mock.Mock(),
+                    mock.Mock(),
+                    lambda invalid=invalid: invalid,
+                    None,
+                    inconclusive="read-local timeout",
+                    abandoned=(2, 1000),
+                )
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_read_local_younger_peer_drain(self):
+        queues = "EA_DEADLINE queue id=1 queued=0 due=1000\nEA_DEADLINE queue id=2 queued=1 due=1001\n"
+        begin = "EA_DRAIN begin id=8 fd=10 now=999\n"
+        owner = "EA_DEADLINE complete id=1 queued=0 due=1000 now=1000 null=1\n"
+        arm = "EA_DEADLINE arm owner=2 queued=1 due=1001 now=1000 timer=1001\n"
+        peer = "EA_DEADLINE complete id=2 queued=1 due=1001 now=1000 null=1\n"
+        end = "EA_DRAIN end id=8 fd=-1\n"
+
+        def check(log):
+            deadline_observed_completion(log, 2, 1001)
+            for identity, due in ((1, 1000), (2, 1001)):
+                with self.assertRaisesRegex(DeadlineInconclusive, "read-local timeout"):
+                    deadline_teardown(
+                        mock.Mock(),
+                        mock.Mock(),
+                        lambda: log,
+                        None,
+                        inconclusive="read-local timeout",
+                        abandoned=(identity, due),
+                    )
+
+        valid = queues + begin + owner + arm + peer + end
+        check(valid)
+        # The first command owns the expired connection even while the next
+        # command's timer is moved to its future due during the NULL drain.
+        with self.assertRaisesRegex(DeadlineInconclusive, "completion crossed due"):
+            deadline_completion(valid, 2, True, {"id": 8, "now": 999})
+        for invalid in (
+            queues + begin + peer + owner + end,
+            queues + owner + begin + peer + end,
+            queues + begin + owner + end + peer,
+            valid + peer,
+            valid.replace("now=1000 null=1", "now=999 null=1"),
+            valid.replace(
+                "id=1 queued=0 due=1000 now=1000", "id=3 queued=0 due=1000 now=1000"
+            ),
+            valid.replace(
+                "id=2 queued=1 due=1001 now=1000 null=1",
+                "id=2 queued=1 due=1001 now=1000 null=0",
+            ),
+        ):
+            with self.subTest(log=invalid), self.assertRaises(AssertionError) as caught:
+                check(invalid)
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_setup_absolute_key(self):
+        queue = "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+        setup = "EA_DEADLINE arm owner=0 queued=0 due=0 now=10 timer=1010\n"
+        arm = "EA_DEADLINE arm owner=1 queued=0 due=1000 now=150 timer=1000\n"
+        complete = "EA_DEADLINE complete id=1 queued=0 due=1000 now=850 null=0\n"
+        for check in (
+            lambda log: deadline_owner(log, 1),
+            lambda log: deadline_observed_completion(log, 1, 1000),
+        ):
+            check(queue + setup + arm + complete)
+            for invalid in (1000, 1009, 1011):
+                with self.subTest(timer=invalid), self.assertRaises(AssertionError):
+                    check(
+                        queue
+                        + setup.replace("timer=1010", f"timer={invalid}")
+                        + arm
+                        + complete
+                    )
+
+    def test_deadline_prefix_barrier_with_post_drain_null(self):
+        begin = "EA_DRAIN begin id=7 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=990\n"
+        callback = "EA_SCRIPT state=callback gen=1 slot=1 kind=1\n"
+        reader = "EA_GET state=read len=6 pos=6 task=0 pending=1 tokens=1 parked=1 timer=1 bytes=24\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1000\nEA_DEADLINE complete id=2 queued=0 due=1000 now=1000 null=1\nEA_COALESCE get id=1 kind=0 failures=1\n"
+        segment = begin + callback + reader + end + expiry
+        prefix = states(reader)[0]
+        expected = coalesced_callbacks(callback)
+        verify = mock.Mock(
+            side_effect=DeadlineInconclusive("expired at prefix barrier")
+        )
+        with mock.patch.object(os, "kill") as kill:
+            with self.assertRaisesRegex(
+                DeadlineInconclusive, "expired at prefix barrier"
+            ):
+                deadline_stop_after_prefix(
+                    pathlib.Path("/proc/123"),
+                    lambda: segment,
+                    prefix,
+                    mock.Mock(),
+                    verify,
+                    expected,
+                )
+            kill.assert_not_called()
+        self.assertEqual(verify.call_args.args[0], segment)
+        self.assertEqual(verify.call_args.args[1]["id"], 7)
 
     def test_deadline_rejects_foreign_timer_owner(self):
         log = (
@@ -3726,7 +3927,7 @@ def deadline_owner(log, identity):
                 not previous
                 and row["owner"] == 0
                 and match.start() < owned[0].start()
-                and row["timer"] == queues[0]["due"] - queues[0]["queued"]
+                and row["timer"] == row["now"] + queues[0]["due"] - queues[0]["queued"]
             ):
                 continue
             raise AssertionError("DEADLINE connected command lost timer ownership")
@@ -3745,7 +3946,9 @@ def deadline_owner(log, identity):
     return queued, arms
 
 
-def deadline_completion(log, identity, boundary, dispatch=None, callback=None):
+def deadline_completion(
+    log, identity, boundary, dispatch=None, callback=None, expected_length=None
+):
     queued, arms = deadline_owner(log, identity)
     complete = [r for r in deadline_rows(log, "complete") if r["id"] == identity]
     if len(complete) != 1:
@@ -3760,14 +3963,19 @@ def deadline_completion(log, identity, boundary, dispatch=None, callback=None):
     if complete[0]["null"]:
         if dispatch is not None and dispatch["now"] < queued["due"]:
             after, before = deadline_read_bounds(log, dispatch["id"])
-            deadline_late_completion(
-                log,
-                identity,
-                queued["due"],
-                after,
-                before,
-                dispatch["now"],
-            )
+            if row["now"] < queued["due"]:
+                deadline_connection_timeout(
+                    log, identity, queued["due"], read_local=True
+                )
+            else:
+                deadline_late_completion(
+                    log,
+                    identity,
+                    queued["due"],
+                    after,
+                    before,
+                    dispatch["now"],
+                )
             raise DeadlineInconclusive(
                 "DEADLINE boundary completion crossed due; attempt inconclusive"
             )
@@ -3785,7 +3993,12 @@ def deadline_completion(log, identity, boundary, dispatch=None, callback=None):
         if callback is None:
             raise AssertionError("DEADLINE missing expected suffix callback")
         suffix = coalesced_drain(log, [callback], require_settled=True)
-        if suffix is None or suffix["id"] != dispatch["id"]:
+        if (
+            suffix is None
+            or suffix["id"] != dispatch["id"]
+            or expected_length is None
+            or suffix["terminal_reader"]["length"] != expected_length
+        ):
             raise AssertionError("DEADLINE suffix callback reader did not settle")
         body = log[after:before]
         completion = re.search(rf"EA_DEADLINE complete id={identity} [^\n]*", body)
@@ -3867,51 +4080,119 @@ def deadline_attempt_settled(log, prefix_drain, identity):
     return not reads or re.search(rf"EA_DRAIN end id={reads[0]} ", log) is not None
 
 
+def deadline_connection_timeout(log, identity, due, read_local=False):
+    """Validate the oldest owner's timer/read timeout and its FIFO NULL drain."""
+    expiries = list(
+        re.finditer(r"EA_DEADLINE expiry owner=(\d+) due=(\d+) now=(\d+)", log)
+    )
+    limit = len(log)
+    if read_local:
+        if expiries:
+            raise AssertionError("DEADLINE invalid abandoned command settlement")
+        completions = list(re.finditer(r"EA_DEADLINE complete [^\n]*", log))
+        anchor = next(
+            (
+                match
+                for match in completions
+                if (row := deadline_rows(match[0], "complete")[0])["null"] == 1
+                and row["now"] >= row["due"]
+            ),
+            None,
+        )
+        if anchor is None:
+            raise AssertionError("DEADLINE invalid abandoned command settlement")
+        row = deadline_rows(anchor[0], "complete")[0]
+        owner, owner_due, now = row["id"], row["due"], row["now"]
+        begins = list(
+            re.finditer(
+                r"EA_DRAIN begin id=(\d+) [^\n]*now=(\d+)", log[: anchor.start()]
+            )
+        )
+        if not begins:
+            raise AssertionError("DEADLINE invalid abandoned command settlement")
+        begin = begins[-1]
+        after, limit = deadline_read_bounds(log, int(begin[1]))
+        deadline_late_completion(log, owner, owner_due, after, limit, int(begin[2]))
+        start = anchor.start()
+        if any(match.end() > limit for match in completions if match.start() >= start):
+            raise AssertionError("DEADLINE invalid abandoned command settlement")
+    else:
+        if len(expiries) != 1:
+            raise AssertionError("DEADLINE invalid abandoned command settlement")
+        anchor = expiries[0]
+        owner, owner_due, now = map(int, anchor.groups())
+        start = anchor.end()
+    before = log[: anchor.start()]
+    settled = {row["id"] for row in deadline_rows(before, "complete")}
+    pending = [
+        row for row in deadline_rows(before, "queue") if row["id"] not in settled
+    ]
+    rows = deadline_rows(log[start:], "complete")
+    if (
+        not pending
+        or (pending[0]["id"], pending[0]["due"]) != (owner, owner_due)
+        or now < owner_due
+        or not any(row["id"] == identity and row["due"] == due for row in pending)
+        or [row["id"] for row in rows] != [row["id"] for row in pending]
+        or any(
+            (row["queued"], row["due"], row["null"])
+            != (queue["queued"], queue["due"], 1)
+            or row["now"] < now
+            for queue, row in zip(pending, rows, strict=True)
+        )
+        or any(right["now"] < left["now"] for left, right in itertools.pairwise(rows))
+    ):
+        raise AssertionError("DEADLINE invalid abandoned command settlement")
+    return anchor
+
+
 def deadline_observed_completion(log, identity, due, require_expiry_settlement=False):
     queues = deadline_rows(log, "queue")
     rows = deadline_rows(log, "complete")
     active = [row for row in queues if row["id"] == identity]
     if len(active) != 1 or active[0]["due"] != due:
         raise AssertionError("DEADLINE invalid abandoned command settlement")
-    queued = active[0]
     queued_match = re.search(rf"EA_DEADLINE queue id={identity} ", log)
-    owned = list(re.finditer(rf"EA_DEADLINE arm owner={identity} ", log))
     settled = re.search(rf"EA_DEADLINE complete id={identity} ", log)
-    previous = list(
-        re.finditer(r"EA_DEADLINE queue id=(\d+) ", log[: queued_match.start()])
-    )
-    start = queued_match.end()
-    if previous:
-        completed = list(
-            re.finditer(rf"EA_DEADLINE complete id={previous[-1][1]} ", log)
-        )
-        if len(completed) != 1:
-            raise AssertionError("DEADLINE invalid abandoned command timer")
-        start = max(start, completed[0].end())
-    if any(arm.start() < start for arm in owned):
-        raise AssertionError("DEADLINE invalid abandoned command timer")
-    armed = []
-    for match in DEADLINE_ROW.finditer(log, start):
+    for match in DEADLINE_ROW.finditer(log, queued_match.end()):
         if match[1] != "arm":
             continue
         row = deadline_rows(match[0], "arm")[0]
-        if settled is not None and match.start() > settled.start():
-            raise AssertionError("DEADLINE invalid abandoned command timer")
+        before = log[: match.start()]
+        completed = {item["id"] for item in deadline_rows(before, "complete")}
+        pending = [
+            item
+            for item in deadline_rows(before, "queue")
+            if item["id"] not in completed
+        ]
         if row["owner"] == 0:
             if (
-                not previous
-                and (not owned or match.start() < owned[0].start())
-                and row["timer"] == queued["due"] - queued["queued"]
+                not completed
+                and not any(item["owner"] for item in deadline_rows(before, "arm"))
+                and row["timer"] == row["now"] + active[0]["due"] - active[0]["queued"]
             ):
                 continue
             raise AssertionError("DEADLINE invalid abandoned command timer")
-        if row["owner"] != identity or (row["queued"], row["due"], row["timer"]) != (
-            queued["queued"],
-            queued["due"],
-            max(queued["due"], row["now"]),
+        if not pending or (row["owner"], row["queued"], row["due"], row["timer"]) != (
+            pending[0]["id"],
+            pending[0]["queued"],
+            pending[0]["due"],
+            max(pending[0]["due"], row["now"]),
         ):
             raise AssertionError("DEADLINE invalid abandoned command timer")
-        armed.append(row["now"])
+        if settled is not None and row["owner"] == identity:
+            complete = deadline_rows(log[settled.start() :], "complete")[0]
+            if row["now"] > complete["now"]:
+                raise AssertionError("DEADLINE invalid abandoned command settlement")
+    early_null = any(row["null"] and row["now"] < row["due"] for row in rows)
+    if require_expiry_settlement or early_null:
+        deadline_connection_timeout(
+            log,
+            identity,
+            due,
+            read_local=not require_expiry_settlement
+            and "EA_DEADLINE expiry " not in log,
+        )
     seen = set()
     for row in rows:
         owned = [queue for queue in queues if queue["id"] == row["id"]]
@@ -3921,34 +4202,20 @@ def deadline_observed_completion(log, identity, due, require_expiry_settlement=F
             or (row["queued"], row["due"]) != (owned[0]["queued"], owned[0]["due"])
             or row["null"] not in (0, 1)
             or row["now"] < owned[0]["queued"]
-            or (row["id"] == identity and any(now > row["now"] for now in armed))
-            or (row["null"] and row["now"] < row["due"])
             or (not row["null"] and row["now"] >= row["due"])
         ):
             raise AssertionError("DEADLINE invalid abandoned command settlement")
         seen.add(row["id"])
-    if require_expiry_settlement:
-        expiries = list(
-            re.finditer(
-                rf"EA_DEADLINE expiry owner={identity} due={due} now=(\d+)", log
-            )
-        )
-        completions = list(
-            re.finditer(rf"EA_DEADLINE complete id={identity} [^\n]*", log)
-        )
-        owned_rows = [row for row in rows if row["id"] == identity]
-        if len(expiries) != 1 or (
-            expiries
-            and (
-                int(expiries[0][1]) < due
-                or len(completions) != 1
-                or len(owned_rows) != 1
-                or owned_rows[0]["null"] != 1
-                or owned_rows[0]["now"] < int(expiries[0][1])
-                or completions[0].start() < expiries[0].end()
-            )
-        ):
-            raise AssertionError("DEADLINE invalid abandoned command settlement")
+
+
+def deadline_read_local_timeout(log, identity, due):
+    """A completed native read can expire locally before the timer handler runs."""
+    if not re.search(rf"EA_DEADLINE complete id={identity} ", log):
+        return False
+    if not re.search(r"EA_DRAIN begin id=\d+ [^\n]*now=\d+", log):
+        return False
+    deadline_connection_timeout(log, identity, due, read_local=True)
+    return True
 
 
 def deadline_abandon_attempt(batch, log, identity, due):
@@ -3963,23 +4230,17 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None):
     suffix = next((row for row in begins if int(row[1]) > prefix_drain), None)
     prefix_end = re.search(rf"EA_DRAIN end id={prefix_drain} ", log)
     offset = prefix_end.end() if prefix_end is not None else 0
-    expiry = re.search(
-        rf"EA_DEADLINE expiry owner={identity} due={due} now=(\d+)", log[offset:]
-    )
+    expiry = re.search(r"EA_DEADLINE expiry owner=\d+ due=\d+ now=(\d+)", log[offset:])
     if expiry is not None and (
         suffix is None or offset + expiry.start() < suffix.start()
     ):
-        if int(expiry[1]) < due:
-            raise AssertionError("DEADLINE invalid expiry before suffix dispatch")
         try:
-            deadline_late_completion(
-                log,
-                identity,
-                due,
-                offset + expiry.end(),
-                None if suffix is None else suffix.start(),
-                int(expiry[1]),
+            deadline_observed_completion(
+                log, identity, due, require_expiry_settlement=True
             )
+            complete = re.search(rf"EA_DEADLINE complete id={identity} ", log)
+            if suffix is not None and complete.start() >= suffix.start():
+                raise AssertionError("DEADLINE expiry settled after suffix dispatch")
         except AssertionError as error:
             raise AssertionError(
                 "DEADLINE invalid expiry before suffix dispatch"
@@ -4058,13 +4319,11 @@ def deadline_prefix_expired(log, prefix_drain, identity, due, allow_pending=Fals
     if end is None:
         raise AssertionError("DEADLINE prefix drain did not finish")
     tail = log[end.end() :]
-    expiry = re.search(
-        rf"EA_DEADLINE expiry owner={identity} due={due} now=(\d+)", tail
-    )
+    expiry = re.search(r"EA_DEADLINE expiry owner=\d+ due=\d+ now=(\d+)", tail)
     if expiry is None:
         return False
     now = int(expiry[1])
-    if now < due:
+    if now < int(re.search(r"due=(\d+)", expiry[0])[1]):
         raise AssertionError("DEADLINE invalid expiry at prefix barrier")
     suffix = re.search(r"EA_DRAIN begin id=\d+ [^\n]*", tail)
     limit = len(tail) if suffix is None else suffix.start()
@@ -4079,14 +4338,13 @@ def deadline_prefix_expired(log, prefix_drain, identity, due, allow_pending=Fals
         raise DeadlineSettlementPending(
             "DEADLINE expiry settlement pending at prefix barrier"
         )
-    deadline_late_completion(
-        log,
-        identity,
-        due,
-        end.end() + expiry.end(),
-        None if suffix is None else end.end() + suffix.start(),
-        now,
-    )
+    try:
+        deadline_observed_completion(log, identity, due, require_expiry_settlement=True)
+    except AssertionError as error:
+        raise AssertionError("DEADLINE invalid late timeout settlement") from error
+    completion = re.search(rf"EA_DEADLINE complete id={identity} ", tail)
+    if completion is None or not expiry.end() <= completion.start() < limit:
+        raise AssertionError("DEADLINE invalid late timeout settlement")
     return True
 
 
@@ -4205,7 +4463,9 @@ def deadline_permit_suffix(batch, peer, verify, log):
     batch.suffix_permit.set()
 
 
-def deadline_stop_after_prefix(proc, log, prefix, peer, verify=None):
+def deadline_stop_after_prefix(
+    proc, log, prefix, peer, verify=None, prefix_callbacks=()
+):
     """Finish the witnessed read dispatch before stopping the owned worker.
 
     The read snapshot precedes the handler's return. Stopping at that snapshot
@@ -4215,7 +4475,7 @@ def deadline_stop_after_prefix(proc, log, prefix, peer, verify=None):
     def finished():
         segment = log()
         drain = coalesced_prefix_drain(
-            segment, coalesced_callbacks(segment), prefix["tokens"]
+            segment, list(prefix_callbacks), prefix["tokens"]
         )
         if drain is not None and prefix in drain["readers"]:
             if verify is not None:
@@ -4279,8 +4539,12 @@ def deadline_teardown(
         final = log()
         deadline_check_log(final, inconclusive is not None)
         if abandoned is not None:
+            read_local = (
+                "EA_DEADLINE expiry " not in final
+                and deadline_read_local_timeout(final, *abandoned)
+            )
             deadline_observed_completion(
-                final, *abandoned, require_expiry_settlement=True
+                final, *abandoned, require_expiry_settlement=not read_local
             )
         if expected is None:
             return
@@ -4535,6 +4799,7 @@ http {{
                     prefix,
                     peer,
                     verify_prefix,
+                    prefix_callbacks,
                 )
                 barrier["drain"] = prefix_drain
             except DeadlineInconclusive as error:
@@ -4627,6 +4892,7 @@ http {{
                     case == "boundary",
                     dispatch,
                     suffix_callback,
+                    base["length"] + len(first) + len(frame.wire),
                 )
             except DeadlineInconclusive as error:
                 reason = str(error)

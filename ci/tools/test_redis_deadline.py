@@ -121,20 +121,44 @@ def main():
                     "late read forces pending NULL drain",
                 ),
                 (
-                    "missing-late-check-recovery",
+                    "missing-readiness-clear",
                     body.replace(
-                        "if (timed_out && callback == ngx_http_error_abuse_redis_check_callback",
-                        "if (0 && timed_out && callback == ngx_http_error_abuse_redis_check_callback",
+                        "ngx_http_error_abuse_redis_worker.ready = 0;", "(void) ac;"
                     ),
                     records,
-                    "late check cache recovery",
+                    "callback observes readiness before synchronous log phase",
                 ),
                 (
-                    "missing-late-record-recovery",
+                    "missing-null-readiness-clear",
+                    body.replace(
+                        "    if (timed_out) {\n        /* A resumed request",
+                        "    if (timed_out && original_reply != NULL) {\n        /* A resumed request",
+                    ),
+                    records,
+                    "callback observes readiness before synchronous log phase",
+                ),
+                (
+                    "doomed-late-check-reload",
+                    body.replace(
+                        "        callback(ac, reply, data);",
+                        """        if (timed_out && original_reply != NULL
+            && callback == ngx_http_error_abuse_redis_check_callback) {
+            (void) ngx_http_error_abuse_redis_command(ac,
+                ngx_http_error_abuse_redis_handshake_callback, NULL,
+                "SCRIPT LOAD %b", ngx_http_error_abuse_redis_check_script,
+                sizeof(ngx_http_error_abuse_redis_check_script)-1);
+        }
+        callback(ac, reply, data);""",
+                    ),
+                    records,
+                    "late check never reloads doomed connection",
+                ),
+                (
+                    "doomed-late-record-reload",
                     body,
                     records.replace(
-                        "if (reply->type == REDIS_REPLY_ERROR && reply->str",
                         "if (!timed_out && reply->type == REDIS_REPLY_ERROR && reply->str",
+                        "if (reply->type == REDIS_REPLY_ERROR && reply->str",
                     ),
                     "record cache recovery without replay",
                 ),
