@@ -170,6 +170,47 @@ class DeadlineBaselineControls(unittest.TestCase):
                 queue + arm + complete.replace("now=995", "now=989"), 2, 1000
             )
 
+    def test_abandoned_completion_rejects_premature_arm_and_early_expiry(self):
+        predecessor = (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=2 queued=1 due=2000\n"
+        )
+        arm = "EA_DEADLINE arm owner=2 queued=1 due=2000 now=900 timer=2000\n"
+        settled = (
+            "EA_DEADLINE complete id=1 queued=0 due=1000 now=1000 null=1\n"
+            "EA_DEADLINE complete id=2 queued=1 due=2000 now=1500 null=0\n"
+        )
+        with self.assertRaisesRegex(AssertionError, "invalid abandoned command timer"):
+            deadline_observed_completion(predecessor + arm + settled, 2, 2000)
+        deadline_observed_completion(
+            predecessor
+            + settled[: settled.index("\n") + 1]
+            + arm
+            + settled[settled.index("\n") + 1 :],
+            2,
+            2000,
+        )
+
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        arm = "EA_DEADLINE arm owner=2 queued=0 due=1000 now=900 timer=1000\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1000 null=1\n"
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=999\n"
+        with self.assertRaisesRegex(
+            AssertionError, "invalid abandoned command settlement"
+        ):
+            deadline_observed_completion(
+                queue + arm + expiry + complete,
+                2,
+                1000,
+                require_expiry_settlement=True,
+            )
+        deadline_observed_completion(
+            queue + arm + expiry.replace("now=999", "now=1000") + complete,
+            2,
+            1000,
+            require_expiry_settlement=True,
+        )
+
     def test_unique_success_and_complete_identity(self):
         complete = "EA_DEADLINE complete id=1 queued=0 due=1000 now=850 null=0\n"
         for log in (

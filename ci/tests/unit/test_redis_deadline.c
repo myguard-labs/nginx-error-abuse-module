@@ -181,6 +181,7 @@ static void run_check_noscript(unsigned now)
 }
 static void run_record(unsigned now, int local, int kind, int armed)
 {
+    const unsigned failure_seed=7;
     redisReply fields[4]={{.type=REDIS_REPLY_INTEGER,.integer=1},{.type=REDIS_REPLY_INTEGER,.integer=10},{.type=REDIS_REPLY_INTEGER,.integer=10000},{.type=REDIS_REPLY_INTEGER,.integer=armed}};
     redisReply *elements[4]={&fields[0],&fields[1],&fields[2],&fields[3]};
     redisReply reply={.type=REDIS_REPLY_ARRAY,.elements=4,.element=elements};
@@ -194,7 +195,7 @@ static void run_record(unsigned now, int local, int kind, int armed)
     command->queue.linked=1;command->callback=local ? ngx_http_error_abuse_redis_record_local_callback : ngx_http_error_abuse_redis_record_callback;
     command->data=&zone;command->due=1000;sampled=now;
     freed=0;remaining_commands=0;check_loads=record_loads=0;
-    ngx_http_error_abuse_redis_worker.consecutive_failures=0;
+    ngx_http_error_abuse_redis_worker.consecutive_failures=failure_seed;
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
     expected_reported=(late || kind==4) ? NULL : &reply;
     ngx_http_error_abuse_test_record_called=ngx_http_error_abuse_test_record_nulls=0;
@@ -203,7 +204,9 @@ static void run_record(unsigned now, int local, int kind, int armed)
     require(freed==1,"record token freed exactly once");
     require(zone.bans==(unsigned)(kind==0 ? armed : local),"record acknowledgement owns ban accounting");
     require(record_loads==(kind==1) && !check_loads,"record cache recovery without replay");
-    require(ngx_http_error_abuse_redis_worker.consecutive_failures==(unsigned)(late || kind==3 || kind==4),"record timeout failure classification preserved");
+    require(ngx_http_error_abuse_redis_worker.consecutive_failures==
+            (late ? failure_seed+1 : kind==0 || kind==2 ? 0 : kind==1 ? failure_seed : failure_seed+1),
+            "record timeout failure classification preserved");
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
     require(ngx_http_error_abuse_test_record_called==1 && ngx_http_error_abuse_test_record_nulls==(unsigned)(late || kind==4),"one classified record callback");
 #endif

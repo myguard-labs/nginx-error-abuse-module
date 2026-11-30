@@ -3856,6 +3856,8 @@ def deadline_observed_completion(log, identity, due, require_expiry_settlement=F
         if len(completed) != 1:
             raise AssertionError("DEADLINE invalid abandoned command timer")
         start = max(start, completed[0].end())
+    if any(arm.start() < start for arm in owned):
+        raise AssertionError("DEADLINE invalid abandoned command timer")
     armed = []
     for match in DEADLINE_ROW.finditer(log, start):
         if match[1] != "arm":
@@ -3906,7 +3908,8 @@ def deadline_observed_completion(log, identity, due, require_expiry_settlement=F
         if len(expiries) != 1 or (
             expiries
             and (
-                len(completions) != 1
+                int(expiries[0][1]) < due
+                or len(completions) != 1
                 or len(owned_rows) != 1
                 or owned_rows[0]["null"] != 1
                 or owned_rows[0]["now"] < int(expiries[0][1])
