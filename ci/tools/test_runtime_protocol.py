@@ -1552,6 +1552,9 @@ class CoalescedPeer(RecordPeer):
             self.gate(batch.release, "release")
             if self.stopping.is_set():
                 return
+            if batch.abandoned.is_set():
+                abandoned = True
+                break
             wire = b"".join(frame.wire for frame in batch.frames)
             if batch.split:
                 cut = len(wire) - len(batch.frames[-1].wire) + batch.split
@@ -1828,7 +1831,7 @@ def coalesced_receive_queue(proc, inode, expected):
     return None
 
 
-def coalesced_release(proc, inode, batch, peer, sockets=()):
+def coalesced_release(proc, inode, batch, peer, sockets=(), *, before_release=None):
     """Hold the owned worker until TCP has delivered the complete sent prefix."""
     pid = int(proc.name)
     if not 1 < pid <= 2147483647:
@@ -1848,6 +1851,8 @@ def coalesced_release(proc, inode, batch, peer, sockets=()):
         )
         if select.select([client for client, _ in sockets], [], [], 0)[0]:
             raise AssertionError("COALESCE parked GET readable before release")
+        if before_release is not None:
+            before_release()
         batch.release.set()
         peer.wait(batch.sent, "COALESCE one write")
         return wait_until(
@@ -4487,7 +4492,7 @@ def deadline_observed_completion(log, identity, due, require_expiry_settlement=F
     active = [row for row in queues if row["id"] == identity]
     if len(active) != 1 or active[0]["due"] != due:
         raise AssertionError("DEADLINE invalid abandoned command settlement")
-    queued_match = re.search(rf"EA_DEADLINE queue id={identity} ", log)
+    queued_match = re.search(r"EA_DEADLINE queue id=\d+ ", log)
     settled = re.search(rf"EA_DEADLINE complete id={identity} ", log)
     for match in DEADLINE_ROW.finditer(log, queued_match.end()):
         if match[1] != "arm":
@@ -4751,6 +4756,40 @@ def deadline_wait_prefix_settlement(log, peer, prefix_drain, identity, due):
     )
 
 
+def deadline_release_prefix(proc, inode, batch, peer, log, identity, due):
+    """Classify an expired connection at the stop barrier before writing bytes."""
+
+    def before_release():
+        snapshot = log()
+        if deadline_expiries(snapshot) and not any(
+            row["id"] == identity for row in deadline_rows(snapshot, "complete")
+        ):
+            raise DeadlineSettlementPending(
+                "DEADLINE expiry settlement pending before prefix write"
+            )
+        deadline_classify_prefix_completion(snapshot, None, None, identity, due)
+
+    try:
+        return coalesced_release(
+            proc, inode, batch, peer, before_release=before_release
+        )
+    except DeadlineSettlementPending as error:
+        # The stop may interrupt the timer handler before its NULL callbacks.
+        # coalesced_release resumes the worker even when the barrier raises.
+        wait_until(
+            lambda: any(
+                row["id"] == identity for row in deadline_rows(log(), "complete")
+            ),
+            "DEADLINE expiry settlement missing before prefix write",
+            peer,
+            0.5,
+        )
+        deadline_classify_prefix_completion(log(), None, None, identity, due)
+        raise AssertionError(
+            "DEADLINE missing pre-prefix timeout settlement"
+        ) from error
+
+
 def deadline_classify_prefix_completion(log, drain, prefix, identity, due):
     """Classify settlement observed while acquiring a complete prefix witness."""
     if not any(row["id"] == identity for row in deadline_rows(log, "complete")):
@@ -4885,6 +4924,7 @@ def deadline_stop_after_prefix(
 def deadline_abandon_batch(batch):
     """Release settlement without admitting the next scripted batch."""
     batch.abandoned.set()
+    batch.release.set()
     batch.suffix.set()
     batch.suffix_permit.set()
     batch.ack.set()
@@ -4926,6 +4966,7 @@ def deadline_teardown(
     drain_id=None,
     abandoned=None,
     late_release=None,
+    completed_callbacks=(),
 ) -> None:
     def check():
         final = log()
@@ -4961,6 +5002,11 @@ def deadline_teardown(
                 deadline_observed_completion(
                     final, *abandoned, require_expiry_settlement=not read_local
                 )
+        completed_kinds = {row[0] for row in completed_callbacks}
+        if [
+            row for row in coalesced_callbacks(final) if row[0] in completed_kinds
+        ] != list(completed_callbacks):
+            raise AssertionError("DEADLINE shutdown changed completed callback ledger")
         if expected is None:
             return
         if drain_id is not None:
@@ -5023,6 +5069,7 @@ def test_deadline_baseline(binary, module, root, port, case):
     clients = []
     evidence = []
     expected = []
+    completed_callbacks = []
     completions = None
     posts = None
     inconclusive = None
@@ -5133,7 +5180,6 @@ http {{
                     0,
                 )
             )
-            receive = coalesced_release(proc, inode, batch, peer)
             prefix_callbacks = deadline_prefix_callbacks(batch.frames[:-1])
 
             def prefix_consumed(
@@ -5150,6 +5196,9 @@ http {{
                 )
 
             try:
+                receive = deadline_release_prefix(
+                    proc, inode, batch, peer, log, identity, queued["due"]
+                )
                 prefix = wait_until(
                     prefix_consumed, "DEADLINE consumed prefix missing", peer, 0.5
                 )
@@ -5349,6 +5398,7 @@ http {{
                     **completion,
                 }
             )
+            completed_callbacks.extend([*prefix_callbacks, suffix_callback])
             batch.ack.set()
         else:
             drain = int(re.findall(r"EA_DRAIN end id=(\d+)", log())[-1])
@@ -5415,6 +5465,7 @@ http {{
             drain_id=drain,
             abandoned=abandoned,
             late_release=late_release,
+            completed_callbacks=completed_callbacks,
         )
     print(f"OK: DEADLINE-BASELINE {case}", flush=True)
 

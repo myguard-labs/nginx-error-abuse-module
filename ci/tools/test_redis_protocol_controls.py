@@ -25,6 +25,7 @@ from test_runtime_protocol import (
     CoalescedBoundaryControls,  # noqa: F401 - unittest discovers imported cases
     CoalescedFrame,
     CoalescedPeer,
+    DeadlineInconclusive,
     ErrorContext,
     RecordPeer,
     RecordReply,
@@ -53,8 +54,10 @@ from test_runtime_protocol import (
     deadline_observed_completion,
     deadline_owner,
     deadline_release_on_time,
+    deadline_release_prefix,
     deadline_rows,
     deadline_stop_after_prefix,
+    deadline_teardown,
     error_snapshot_evidence,
     integer_reply,
     read_record_command,
@@ -148,7 +151,14 @@ class DeadlineBaselineControls(unittest.TestCase):
         second = CoalescedBatch([CoalescedFrame("script", "1", b"+OK\r\n")])
         peer = CoalescedPeer(check, record, [first, second], ack_timeout=0.01)
         first.release.set()
-        deadline_abandon_batch(first)
+        original_gate = peer.gate
+
+        def gate(event, label):
+            if label == "prefix-consumed":
+                deadline_abandon_batch(first)
+            original_gate(event, label)
+
+        peer.gate = gate
         request = command(b"SCRIPT", b"LOAD", check)
         stream = io.BytesIO(request)
         peer.serve(stream)
@@ -159,6 +169,23 @@ class DeadlineBaselineControls(unittest.TestCase):
         self.assertFalse(peer.stopping.is_set())
         self.assertEqual(peer.history, [[b"SCRIPT", b"LOAD", check]])
         self.assertEqual(stream.getvalue(), request + b"+")
+
+    def test_deadline_pre_prefix_abandon_unblocks_without_write(self):
+        first = CoalescedBatch([CoalescedFrame("script", "0", b"+OK\r\n")], 1)
+        second = CoalescedBatch([CoalescedFrame("script", "1", b"+OK\r\n")])
+        peer = CoalescedPeer(b"check", b"record", [first, second], ack_timeout=0.01)
+        deadline_abandon_batch(first)
+        request = command(b"SCRIPT", b"LOAD", b"check")
+        stream = io.BytesIO(request)
+        peer.serve(stream)
+        self.assertTrue(first.release.is_set())
+        self.assertTrue(first.ack.is_set())
+        self.assertFalse(first.sent.is_set())
+        self.assertFalse(first.suffix_sent.is_set())
+        self.assertFalse(second.queued.is_set())
+        self.assertFalse(peer.stopping.is_set())
+        self.assertEqual(peer.history, [[b"SCRIPT", b"LOAD", b"check"]])
+        self.assertEqual(stream.getvalue(), request)
 
     def test_abandoned_completion_follows_latest_owned_arm(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
@@ -212,6 +239,181 @@ class DeadlineBaselineControls(unittest.TestCase):
             1000,
             require_expiry_settlement=True,
         )
+
+    @staticmethod
+    def connection_timeout_log():
+        return (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE arm owner=0 queued=0 due=0 now=0 timer=1000\n"
+            "EA_DEADLINE arm owner=1 queued=0 due=1000 now=1 timer=1000\n"
+            "EA_DEADLINE queue id=2 queued=10 due=1010\n"
+            "EA_DEADLINE arm owner=1 queued=0 due=1000 now=10 timer=1000\n"
+            "EA_DEADLINE expiry owner=1 due=1000 now=1100\n"
+            "EA_DEADLINE complete id=1 queued=0 due=1000 now=1100 null=1\n"
+            "EA_DEADLINE complete id=2 queued=10 due=1010 now=1100 null=1\n"
+        )
+
+    def test_deadline_old_owner_arm_before_younger_enqueue(self):
+        log = self.connection_timeout_log()
+        deadline_observed_completion(log, 2, 1010, require_expiry_settlement=True)
+        for field in ("timer=1000", "due=1000", "queued=0", "owner=1"):
+            bad = log.replace(
+                "arm owner=1 queued=0 due=1000 now=1 timer=1000",
+                "arm owner=1 queued=0 due=1000 now=1 timer=1000".replace(
+                    field,
+                    {
+                        "timer=1000": "timer=1100",
+                        "due=1000": "due=1100",
+                        "queued=0": "queued=1",
+                        "owner=1": "owner=2",
+                    }[field],
+                ),
+            )
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(
+                    AssertionError, "invalid abandoned command timer"
+                ),
+            ):
+                deadline_observed_completion(
+                    bad, 2, 1010, require_expiry_settlement=True
+                )
+        # A successful predecessor hands the timer to the younger owner.
+        handoff = (
+            log[: log.index("EA_DEADLINE expiry")]
+            .replace(
+                "EA_DEADLINE queue id=2",
+                "EA_DEADLINE complete id=1 queued=0 due=1000 now=5 null=0\n"
+                "EA_DEADLINE queue id=2",
+            )
+            .replace("now=10 timer=1000", "now=10 timer=1010")
+            .replace(
+                "arm owner=1 queued=0 due=1000 now=10",
+                "arm owner=2 queued=10 due=1010 now=10",
+            )
+            + "EA_DEADLINE complete id=2 queued=10 due=1010 now=1009 null=0\n"
+        )
+        deadline_observed_completion(handoff, 2, 1010)
+
+    def test_deadline_completed_callbacks_survive_later_inconclusive(self):
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        record = "EA_COALESCE record id=1 kind=0 failures=1\n"
+        expected = [("get", "3", 4, 0)]
+        for extra in ("", callback, callback.replace("kind=4", "kind=0")):
+            lines = [callback]
+            nginx, peer = mock.Mock(), mock.Mock()
+            nginx.stop.side_effect = lambda extra=extra, lines=lines: lines.extend(
+                [record, extra]
+            )
+
+            def check(nginx=nginx, peer=peer, lines=lines):
+                deadline_teardown(
+                    nginx,
+                    peer,
+                    lambda: "".join(lines),
+                    None,
+                    inconclusive="later record expired",
+                    completed_callbacks=expected,
+                )
+
+            if extra:
+                with self.assertRaisesRegex(
+                    AssertionError, "completed callback ledger"
+                ):
+                    check()
+            else:
+                with self.assertRaisesRegex(
+                    DeadlineInconclusive, "later record expired"
+                ):
+                    check()
+
+    def test_deadline_prefix_stop_barrier_owned_expiry(self):
+        settled = self.connection_timeout_log()
+        partial = settled[: settled.index("EA_DEADLINE complete")]
+        for initial in (settled, partial):
+            batch = CoalescedBatch([CoalescedFrame("get", "3", b"$-1\r\n")], 1)
+            current = [initial]
+            signals = []
+
+            def kill(pid, sig, signals=signals, current=current):
+                self.assertEqual(pid, 123)
+                signals.append(sig)
+                if sig == signal.SIGCONT:
+                    current[0] = settled
+
+            with (
+                mock.patch("test_runtime_protocol.os.kill", side_effect=kill),
+                mock.patch("pathlib.Path.read_text", return_value="State: T\n"),
+                mock.patch("test_runtime_protocol.coalesced_receive_queue") as receive,
+                self.assertRaisesRegex(DeadlineInconclusive, "expired before prefix"),
+            ):
+                deadline_release_prefix(
+                    pathlib.Path("/proc/123"),
+                    "socket:[1]",
+                    batch,
+                    mock.Mock(),
+                    lambda current=current: current[0],
+                    2,
+                    1010,
+                )
+            self.assertEqual(signals, [signal.SIGSTOP, signal.SIGCONT])
+            self.assertFalse(batch.release.is_set())
+            receive.assert_not_called()
+
+    def test_deadline_prefix_stop_barrier_strict_without_settlement(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        success = queue + "EA_DEADLINE complete id=2 queued=0 due=1000 now=999 null=0\n"
+        malformed = self.connection_timeout_log().replace("null=1", "null=0")
+        for log in (queue, success, malformed):
+            batch = CoalescedBatch([CoalescedFrame("get", "3", b"$-1\r\n")], 1)
+            peer = mock.Mock()
+            with (
+                mock.patch("test_runtime_protocol.os.kill"),
+                mock.patch("pathlib.Path.read_text", return_value="State: T\n"),
+                mock.patch("test_runtime_protocol.coalesced_receive_queue") as receive,
+            ):
+                if log == queue:
+                    receive.return_value = {"queued": 1}
+                    self.assertEqual(
+                        deadline_release_prefix(
+                            pathlib.Path("/proc/123"),
+                            "socket:[1]",
+                            batch,
+                            peer,
+                            lambda log=log: log,
+                            2,
+                            1000,
+                        ),
+                        {"queued": 1},
+                    )
+                    receive.assert_called_once()
+                    self.assertTrue(batch.release.is_set())
+                    receive.side_effect = AssertionError("missing receive queue")
+                    with self.assertRaisesRegex(
+                        AssertionError, "missing receive queue"
+                    ):
+                        deadline_release_prefix(
+                            pathlib.Path("/proc/123"),
+                            "socket:[1]",
+                            batch,
+                            peer,
+                            lambda log=log: log,
+                            2,
+                            1000,
+                        )
+                else:
+                    with self.assertRaisesRegex(AssertionError, "invalid abandoned"):
+                        deadline_release_prefix(
+                            pathlib.Path("/proc/123"),
+                            "socket:[1]",
+                            batch,
+                            peer,
+                            lambda log=log: log,
+                            2,
+                            1010 if log == malformed else 1000,
+                        )
+                    receive.assert_not_called()
+                    self.assertFalse(batch.release.is_set())
 
     def test_unique_success_and_complete_identity(self):
         complete = "EA_DEADLINE complete id=1 queued=0 due=1000 now=850 null=0\n"
