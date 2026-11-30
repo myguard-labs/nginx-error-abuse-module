@@ -184,7 +184,9 @@ class DeadlineBaselineControls(unittest.TestCase):
             deadline_observed_completion(predecessor + arm + settled, 2, 2000)
         deadline_observed_completion(
             predecessor
-            + settled[: settled.index("\n") + 1]
+            + settled[: settled.index("\n") + 1].replace(
+                "now=1000 null=1", "now=999 null=0"
+            )
             + arm
             + settled[settled.index("\n") + 1 :],
             2,

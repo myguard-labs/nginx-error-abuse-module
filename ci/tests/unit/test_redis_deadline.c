@@ -182,8 +182,9 @@ static void ngx_http_error_abuse_test_record_snapshot(const char *where, int loc
 #endif
 /* Execute the extracted production read adapter against explicit API edges. */
 typedef struct { void *data, *log; int fd; } ngx_connection_t;
-static ngx_http_error_abuse_redis_command_t read_oldest;
-#define ngx_queue_head(head) (&read_oldest.queue)
+static ngx_http_error_abuse_redis_command_t read_oldest, read_next;
+static ngx_http_error_abuse_redis_command_t *read_head;
+#define ngx_queue_head(head) (&read_head->queue)
 #define ngx_queue_data(q, type, member) ((type *) (q))
 #define NGX_OK 0
 static unsigned reads, readable_polls, read_mode;
@@ -196,7 +197,7 @@ static void redisAsyncHandleRead(redisAsyncContext *ac)
         ngx_http_error_abuse_redis_worker.adapter.context = NULL;
     } else if (read_mode == 2 && reads == 1) {
         /* On-time completion transfers ownership to a younger queued peer. */
-        read_oldest.due += 2;
+        read_head = &read_next;
     }
     require(reads < 8, "read loop yields at oldest deadline");
 }
@@ -395,6 +396,8 @@ static void run_read(ngx_msec_t due, ngx_msec_t now, unsigned mode,
     ngx_event_t rev = {.data=&connection};
     ev->context = &context;
     read_oldest.due = due;
+    read_next.due = due + 2;
+    read_head = &read_oldest;
     remaining_commands = pending;
     sampled = now;
     ngx_current_msec = now - 20;

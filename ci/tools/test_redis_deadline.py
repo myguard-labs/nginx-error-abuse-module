@@ -98,6 +98,24 @@ def main():
             ):
                 raise AssertionError("missing-read-yield not observed red")
             print("OK: missing-read-yield observed red", flush=True)
+            # Cache only the command pointer, preserving all other guards.
+            read_variant = read_handler.replace(
+                "    while (ev->context != NULL) {",
+                "    oldest = ngx_queue_data(ngx_queue_head(&ev->commands),\n"
+                "                            ngx_http_error_abuse_redis_command_t, queue);\n"
+                "    while (ev->context != NULL) {",
+            ).replace(
+                "            oldest = ngx_queue_data(ngx_queue_head(&ev->commands),\n"
+                "                                   ngx_http_error_abuse_redis_command_t, queue);",
+                "            /* mutated: cached command pointer */",
+            )
+            result = run(body, "cached-read-head", 32, 0)
+            if (
+                result.returncode == 0
+                or "read loop yields at oldest deadline" not in result.stderr
+            ):
+                raise AssertionError("cached-read-head not observed red")
+            print("OK: cached-read-head observed red", flush=True)
             read_variant = read_handler
             mutants = {
                 "missing-expiry": body.replace("reply = NULL;", "/* removed expiry */"),

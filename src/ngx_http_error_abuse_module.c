@@ -4557,6 +4557,13 @@ ngx_http_error_abuse_redis_read_handler(ngx_event_t *rev)
             oldest = ngx_queue_data(ngx_queue_head(&ev->commands),
                                    ngx_http_error_abuse_redis_command_t, queue);
             if ((ngx_msec_int_t) (oldest->due - ngx_current_msec) <= 0) {
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+                ngx_log_error(NGX_LOG_NOTICE,
+                              ngx_http_error_abuse_redis_worker.log, 0,
+                              "EA_DRAIN yield id=%ui owner=%ui due=%M now=%M",
+                              ngx_http_error_abuse_test_drain, oldest->id,
+                              oldest->due, ngx_current_msec);
+#endif
                 break;
             }
         }
