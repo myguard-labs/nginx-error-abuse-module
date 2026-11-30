@@ -5,12 +5,22 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/time.h>
 
 typedef MSEC_TYPE ngx_msec_t;
 typedef MSEC_INT_TYPE ngx_msec_int_t;
 typedef struct { void *data; } redisAsyncContext;
-typedef struct { int type; char *str; size_t len; } redisReply;
+typedef struct redisReply {
+    int type; char *str; size_t len; long long integer;
+    size_t elements; struct redisReply **element;
+} redisReply;
+typedef int ngx_flag_t;
+typedef struct { unsigned bans; } ngx_http_error_abuse_zone_t;
+#define REDIS_REPLY_ARRAY 2
+#define REDIS_REPLY_INTEGER 3
+#define REDIS_OK 0
+#define ngx_strncmp strncmp
 #define REDIS_REPLY_ERROR 6
 typedef void redisCallbackFn(redisAsyncContext *, void *, void *);
 typedef struct { int linked; } ngx_queue_t;
@@ -22,16 +32,17 @@ typedef struct {
     unsigned id;
 } ngx_http_error_abuse_redis_command_t;
 typedef struct { ngx_queue_t commands; } ngx_http_error_abuse_redis_event_t;
+typedef struct { unsigned timeout; } test_conf_t;
 typedef struct { ngx_http_error_abuse_redis_event_t adapter;
-    struct { unsigned timeout; } *conf; void *log;
-    int ready;
+    test_conf_t *conf; void *log;
+    int ready; unsigned consecutive_failures;
 } ngx_http_error_abuse_redis_worker_t;
 static ngx_http_error_abuse_redis_worker_t ngx_http_error_abuse_redis_worker;
 static ngx_msec_t ngx_current_msec, sampled;
 static int freed, calls, schedules, remaining_commands;
 static void *expected_reply;
 static redisAsyncContext context;
-static redisReply payload = {1, NULL, 0};
+static redisReply payload = {.type=1};
 static void require(int ok, const char *message);
 static int disconnects;
 static void redisAsyncDisconnect(redisAsyncContext *ac)
@@ -67,6 +78,48 @@ static void ngx_http_error_abuse_redis_schedule_timer(void *ev, struct timeval t
     schedules++;
 }
 #define ngx_log_error(...) ((void) 0)
+static const char ngx_http_error_abuse_redis_check_script[] = "check";
+static const char ngx_http_error_abuse_redis_record_script[] = "record";
+static unsigned check_loads, record_loads;
+static void ngx_http_error_abuse_redis_handshake_callback(redisAsyncContext *, void *, void *);
+static void ngx_http_error_abuse_redis_record_callback(redisAsyncContext *, void *, void *);
+static void ngx_http_error_abuse_redis_record_local_callback(redisAsyncContext *, void *, void *);
+/* The extracted paths submit only SCRIPT LOAD; model that exact boundary. */
+static int ngx_http_error_abuse_redis_command(redisAsyncContext *ac,
+    redisCallbackFn *cb, void *data, const char *format,
+    const char *script, size_t length)
+{
+    require(ac == &context && cb == ngx_http_error_abuse_redis_handshake_callback && data == NULL,
+            "script recovery callback identity");
+    require(!strcmp(format, "SCRIPT LOAD %b"), "cache recovery never replays a record");
+    if (script == ngx_http_error_abuse_redis_check_script) {
+        require(length == sizeof(ngx_http_error_abuse_redis_check_script)-1, "check script length");check_loads++;
+    } else {
+        require(script == ngx_http_error_abuse_redis_record_script && length == sizeof(ngx_http_error_abuse_redis_record_script)-1, "record script identity/length");record_loads++;
+    }
+    return REDIS_OK;
+}
+static int ngx_time(void) { return 100; }
+static void ngx_http_error_abuse_redis_record_failure(int now)
+{
+    require(now == 100, "failure timestamp");ngx_http_error_abuse_redis_worker.consecutive_failures++;
+}
+static void ngx_http_error_abuse_stats_count_ban(ngx_http_error_abuse_zone_t *zone) { zone->bans++; }
+static void ngx_http_error_abuse_redis_check_callback(redisAsyncContext *ac, void *reply, void *data)
+{
+    require(ac == &context && data == &payload && freed == 1, "check callback ownership");
+    require(reply == expected_reply, "check timeout classification");calls++;
+}
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+static unsigned ngx_http_error_abuse_test_record_called, ngx_http_error_abuse_test_record_nulls;
+static void *expected_reported;
+static uint64_t ngx_http_error_abuse_test_record_bans(ngx_http_error_abuse_zone_t *zone) { return zone->bans; }
+static void ngx_http_error_abuse_test_record_snapshot(const char *where, int local, void *reported, uint64_t before, uint64_t after)
+{
+    (void) where; (void) local; (void) before; (void) after;
+    require(reported == expected_reported, "record trace retains timeout classification");
+}
+#endif
 #include "redis_deadline.inc"
 static void callback(redisAsyncContext *ac, void *reply, void *data)
 {
@@ -93,7 +146,7 @@ static void run(ngx_msec_t due, ngx_msec_t now, int null_input, int late, int pe
 }
 static void run_handshake(ngx_msec_t now, int type, int null_input)
 {
-    redisReply reply = {type, NULL, 0};
+    redisReply reply = {.type=type};
     ngx_http_error_abuse_redis_command_t *command = calloc(1, sizeof(*command));
     if (command == NULL) { fputs("FAIL: fixture allocation\n", stderr); exit(1); }
     command->queue.linked = 1;
@@ -113,9 +166,51 @@ static void run_handshake(ngx_msec_t now, int type, int null_input)
                 "handshake success/NULL retains connection-level error handling");
     }
 }
+static void run_check_noscript(unsigned now)
+{
+    redisReply reply = {.type=REDIS_REPLY_ERROR, .str="NOSCRIPT missing", .len=16};
+    ngx_http_error_abuse_redis_command_t *command = calloc(1, sizeof(*command));
+    if (command == NULL) { fputs("FAIL: fixture allocation\n", stderr);exit(1); }
+    command->queue.linked=1;command->callback=ngx_http_error_abuse_redis_check_callback;
+    command->data=&payload;command->due=1000;sampled=now;
+    freed=calls=0;remaining_commands=0;check_loads=record_loads=0;
+    expected_reply=now < 1000 ? &reply : NULL;
+    ngx_http_error_abuse_redis_command_done(&context,&reply,command);
+    require(freed==1 && calls==1,"check NOSCRIPT exactly one timeout settlement");
+    require(check_loads==(now>=1000) && record_loads==0,"late check cache recovery");
+}
+static void run_record(unsigned now, int local, int kind, int armed)
+{
+    redisReply fields[4]={{.type=REDIS_REPLY_INTEGER,.integer=1},{.type=REDIS_REPLY_INTEGER,.integer=10},{.type=REDIS_REPLY_INTEGER,.integer=10000},{.type=REDIS_REPLY_INTEGER,.integer=armed}};
+    redisReply *elements[4]={&fields[0],&fields[1],&fields[2],&fields[3]};
+    redisReply reply={.type=REDIS_REPLY_ARRAY,.elements=4,.element=elements};
+    ngx_http_error_abuse_zone_t zone={0};
+    int late=now>=1000;
+    if (kind==1) { reply.type=REDIS_REPLY_ERROR;reply.str="NOSCRIPT missing";reply.len=16; }
+    if (kind==2) { reply.elements=2; } /* legacy acknowledgement */
+    if (kind==3) { elements[3]=NULL; } /* malformed acknowledgement */
+    ngx_http_error_abuse_redis_command_t *command=calloc(1,sizeof(*command));
+    if (command==NULL) { fputs("FAIL: fixture allocation\n",stderr);exit(1); }
+    command->queue.linked=1;command->callback=local ? ngx_http_error_abuse_redis_record_local_callback : ngx_http_error_abuse_redis_record_callback;
+    command->data=&zone;command->due=1000;sampled=now;
+    freed=0;remaining_commands=0;check_loads=record_loads=0;
+    ngx_http_error_abuse_redis_worker.consecutive_failures=0;
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    expected_reported=(late || kind==4) ? NULL : &reply;
+    ngx_http_error_abuse_test_record_called=ngx_http_error_abuse_test_record_nulls=0;
+#endif
+    ngx_http_error_abuse_redis_command_done(&context,kind==4 ? NULL : &reply,command);
+    require(freed==1,"record token freed exactly once");
+    require(zone.bans==(unsigned)(kind==0 ? armed : local),"record acknowledgement owns ban accounting");
+    require(record_loads==(kind==1) && !check_loads,"record cache recovery without replay");
+    require(ngx_http_error_abuse_redis_worker.consecutive_failures==(unsigned)(late || kind==3 || kind==4),"record timeout failure classification preserved");
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    require(ngx_http_error_abuse_test_record_called==1 && ngx_http_error_abuse_test_record_nulls==(unsigned)(late || kind==4),"one classified record callback");
+#endif
+}
 int main(void)
 {
-    static typeof(*ngx_http_error_abuse_redis_worker.conf) conf = {1000};
+    static test_conf_t conf = {1000};
     ngx_http_error_abuse_redis_worker.conf = &conf;
     run(1000, 999, 0, 0, 0); /* one ms remains */
     run(1000, 1000, 0, 1, 0); /* exact boundary */
@@ -130,6 +225,16 @@ int main(void)
         run_handshake(now, 1, 0);
         run_handshake(now, REDIS_REPLY_ERROR, 1);
     }
+    for (unsigned now=999;now<=1001;now++) {
+        run_check_noscript(now);
+        for (int local=0;local<=1;local++) {
+            for (int kind=0;kind<=4;kind++) {
+                run_record(now,local,kind,0);
+                run_record(now,local,kind,1);
+            }
+        }
+    }
+    puts("OK: late NOSCRIPT recovery, record acknowledgement ownership and timeout classification");
     puts("OK: handshake early/boundary/late errors and ordinary late error");
     puts("OK: production completion early/boundary/late/NULL/wrap/ownership");
     return 0;

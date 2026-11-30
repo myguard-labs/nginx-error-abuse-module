@@ -22,14 +22,23 @@ def main():
     body = source[start : source.index("\n}\n", start) + 3]
     start = source.index("static void\nngx_http_error_abuse_redis_handshake_callback(")
     handshake = source[start : source.index("\n}\n", start) + 3]
+    records = ""
+    for name in (
+        "record_callback_impl",
+        "record_done",
+        "record_callback",
+        "record_local_callback",
+    ):
+        start = source.index(f"static void\nngx_http_error_abuse_redis_{name}(")
+        records += source[start : source.index("\n}\n", start) + 3]
     # The handshake's trace snapshots are separate instrumentation; retain its
     # exact production error path while varying the completion wrapper's trace.
     handshake = handshake.replace("#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)", "#if 0")
     with tempfile.TemporaryDirectory(prefix="redis-deadline-") as directory:
         build = pathlib.Path(directory)
 
-        def run(code, label, width, trace):
-            (build / "redis_deadline.inc").write_text(handshake + code)
+        def run(code, label, width, trace, record_code=records):
+            (build / "redis_deadline.inc").write_text(handshake + record_code + code)
             binary = build / label
             command = [
                 *shlex.split(os.environ.get("CC", "cc")),
@@ -86,6 +95,49 @@ def main():
                     if label == "missing-handshake-exception"
                     else "completion deadline reply classification"
                 )
+                if result.returncode == 0 or expected not in result.stderr:
+                    raise AssertionError(f"{label} not observed red")
+                print(f"OK: {label} observed red", flush=True)
+            focused = (
+                (
+                    "missing-late-check-recovery",
+                    body.replace(
+                        "if (timed_out && callback == ngx_http_error_abuse_redis_check_callback",
+                        "if (0 && timed_out && callback == ngx_http_error_abuse_redis_check_callback",
+                    ),
+                    records,
+                    "late check cache recovery",
+                ),
+                (
+                    "missing-late-record-recovery",
+                    body,
+                    records.replace(
+                        "if (reply->type == REDIS_REPLY_ERROR && reply->str",
+                        "if (!timed_out && reply->type == REDIS_REPLY_ERROR && reply->str",
+                    ),
+                    "record cache recovery without replay",
+                ),
+                (
+                    "discarded-record-ack",
+                    body.replace(
+                        "ngx_http_error_abuse_redis_record_done(ac, original_reply, data,",
+                        "ngx_http_error_abuse_redis_record_done(ac, NULL, data,",
+                    ),
+                    records,
+                    "record acknowledgement owns ban accounting",
+                ),
+                (
+                    "lost-record-timeout",
+                    body.replace(
+                        "callback == ngx_http_error_abuse_redis_record_local_callback, 1);",
+                        "callback == ngx_http_error_abuse_redis_record_local_callback, 0);",
+                    ),
+                    records,
+                    "record timeout failure classification preserved",
+                ),
+            )
+            for label, code, record_code, expected in focused:
+                result = run(code, label, 32, 0, record_code)
                 if result.returncode == 0 or expected not in result.stderr:
                     raise AssertionError(f"{label} not observed red")
                 print(f"OK: {label} observed red", flush=True)
