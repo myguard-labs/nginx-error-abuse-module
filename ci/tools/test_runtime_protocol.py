@@ -1565,9 +1565,10 @@ class CoalescedPeer(RecordPeer):
                 self.gate(batch.suffix_permit, "suffix-write permission")
                 if self.stopping.is_set():
                     return
-                stream.write(wire[cut:])
-                stream.flush()
-                self.notify(batch.suffix_sent)
+                if not batch.abandoned.is_set():
+                    stream.write(wire[cut:])
+                    stream.flush()
+                    self.notify(batch.suffix_sent)
             else:
                 stream.write(wire)
                 stream.flush()
@@ -2974,6 +2975,35 @@ class CoalescedBoundaryControls(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 deadline_prefix_expired(queue + drain + invalid, 7, 2, 1000)
 
+    def test_deadline_prefix_acquisition_classifies_expiry_settlement(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        drain_log = "EA_DRAIN begin id=7 fd=10 now=990\nEA_DRAIN end id=7 fd=-1\n"
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1001\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
+        prefix = {"tokens": 1}
+        drain = {"id": 7, "readers": [prefix]}
+        self.assertEqual(
+            deadline_prefix_before_completion(drain_log + expiry + complete, 2, 1000),
+            drain_log,
+        )
+        self.assertEqual(
+            deadline_prefix_before_completion(drain_log + complete + expiry, 2, 1000),
+            drain_log,
+        )
+        self.assertEqual(
+            deadline_prefix_before_completion(drain_log + expiry, 2, 1000),
+            drain_log + expiry,
+        )
+        deadline_classify_prefix_completion(queue + drain_log, drain, prefix, 2, 1000)
+        with self.assertRaisesRegex(DeadlineInconclusive, "prefix acquisition"):
+            deadline_classify_prefix_completion(
+                queue + drain_log + expiry + complete, drain, prefix, 2, 1000
+            )
+        with self.assertRaisesRegex(AssertionError, "callback before complete"):
+            deadline_classify_prefix_completion(
+                queue + drain_log + complete, drain, prefix, 2, 1000
+            )
+
     def test_deadline_rejects_foreign_timer_owner(self):
         log = (
             "EA_DEADLINE queue id=1 queued=0 due=1000\n"
@@ -3674,6 +3704,7 @@ def deadline_observed_completion(log, identity, due):
         if len(completed) != 1:
             raise AssertionError("DEADLINE invalid abandoned command timer")
         start = max(start, completed[0].end())
+    armed = []
     for match in DEADLINE_ROW.finditer(log, start):
         if match[1] != "arm":
             continue
@@ -3694,6 +3725,7 @@ def deadline_observed_completion(log, identity, due):
             max(queued["due"], row["now"]),
         ):
             raise AssertionError("DEADLINE invalid abandoned command timer")
+        armed.append(row["now"])
     seen = set()
     for row in rows:
         owned = [queue for queue in queues if queue["id"] == row["id"]]
@@ -3703,6 +3735,7 @@ def deadline_observed_completion(log, identity, due):
             or (row["queued"], row["due"]) != (owned[0]["queued"], owned[0]["due"])
             or row["null"] not in (0, 1)
             or row["now"] < owned[0]["queued"]
+            or (row["id"] == identity and any(now > row["now"] for now in armed))
             or (row["null"] and row["now"] < row["due"])
             or (not row["null"] and row["now"] >= row["due"])
         ):
@@ -3831,6 +3864,35 @@ def deadline_prefix_expired(log, prefix_drain, identity, due):
         now,
     )
     return True
+
+
+def deadline_classify_prefix_completion(log, drain, prefix, identity, due):
+    """Classify settlement observed while acquiring a complete prefix witness."""
+    if not any(row["id"] == identity for row in deadline_rows(log, "complete")):
+        return
+    if (
+        drain is not None
+        and prefix in drain["readers"]
+        and deadline_prefix_expired(log, drain["id"], identity, due)
+    ):
+        raise DeadlineInconclusive(
+            "DEADLINE fixture expired during prefix acquisition; attempt inconclusive"
+        )
+    raise AssertionError("DEADLINE callback before complete frame")
+
+
+def deadline_prefix_before_completion(segment, identity, due):
+    """Return the prefix-read portion before expiry settlement changes callbacks."""
+    complete = re.search(rf"EA_DEADLINE complete id={identity} ", segment)
+    if complete is None:
+        return segment
+    limit = complete.start()
+    expiry = re.search(
+        rf"EA_DEADLINE expiry owner={identity} due={due} now=\d+", segment
+    )
+    if expiry is not None:
+        limit = min(limit, expiry.start())
+    return segment[:limit]
 
 
 def deadline_verify_prefix(
@@ -4092,16 +4154,19 @@ http {{
                 base=base,
                 frame=frame,
                 prefix_callbacks=prefix_callbacks,
+                due=queued["due"],
             ):
-                segment = log()[offset:]
-                readers = [r for r in states(segment) if r["where"] == "read"]
+                snapshot = log()
+                segment = snapshot[offset:]
+                prefix_segment = deadline_prefix_before_completion(
+                    segment, identity, due
+                )
+                readers = [r for r in states(prefix_segment) if r["where"] == "read"]
                 if not readers or readers[-1]["pending"] != 1:
                     return None
-                if any(r["id"] == identity for r in deadline_rows(log(), "complete")):
-                    raise AssertionError("DEADLINE callback before complete frame")
                 first = b"".join(item.wire for item in batch.frames[:-1])
-                return coalesced_prefix(
-                    segment,
+                prefix = coalesced_prefix(
+                    prefix_segment,
                     base,
                     first,
                     frame.wire,
@@ -4109,10 +4174,28 @@ http {{
                     prefix_callbacks,
                     1 if frame.kind == "get" else 0,
                 )
+                if prefix is None:
+                    return None
+                drain = coalesced_prefix_drain(
+                    prefix_segment,
+                    coalesced_callbacks(prefix_segment),
+                    prefix["tokens"],
+                )
+                deadline_classify_prefix_completion(
+                    snapshot, drain, prefix, identity, due
+                )
+                return prefix
 
-            prefix = wait_until(
-                prefix_consumed, "DEADLINE consumed prefix missing", peer, 0.5
-            )
+            try:
+                prefix = wait_until(
+                    prefix_consumed, "DEADLINE consumed prefix missing", peer, 0.5
+                )
+            except DeadlineInconclusive as error:
+                abandoned = deadline_abandon_attempt(
+                    batch, log, identity, queued["due"]
+                )
+                inconclusive = str(error)
+                break
             queued, arms = deadline_owner(log(), identity)
             preceding_scripts = [
                 deadline_completion(log(), r["id"], False)

@@ -50,6 +50,7 @@ from test_runtime_protocol import (
     coalesced_teardown,
     deadline_abandon_batch,
     deadline_completion,
+    deadline_observed_completion,
     deadline_owner,
     deadline_release_on_time,
     deadline_rows,
@@ -143,17 +144,31 @@ class DeadlineBaselineControls(unittest.TestCase):
 
     def test_abandoned_batch_releases_only_current_gate(self):
         check, record = b"check", b"record"
-        first = CoalescedBatch([CoalescedFrame("script", "0", b"+OK\r\n")])
+        first = CoalescedBatch([CoalescedFrame("script", "0", b"+OK\r\n")], 1)
         second = CoalescedBatch([CoalescedFrame("script", "1", b"+OK\r\n")])
         peer = CoalescedPeer(check, record, [first, second], ack_timeout=0.01)
         first.release.set()
         deadline_abandon_batch(first)
-        stream = io.BytesIO(command(b"SCRIPT", b"LOAD", check))
+        request = command(b"SCRIPT", b"LOAD", check)
+        stream = io.BytesIO(request)
         peer.serve(stream)
         self.assertTrue(first.ack.is_set())
+        self.assertTrue(first.suffix_ready.is_set())
+        self.assertFalse(first.suffix_sent.is_set())
         self.assertFalse(second.queued.is_set())
         self.assertFalse(peer.stopping.is_set())
         self.assertEqual(peer.history, [[b"SCRIPT", b"LOAD", check]])
+        self.assertEqual(stream.getvalue(), request + b"+")
+
+    def test_abandoned_completion_follows_latest_owned_arm(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        arm = "EA_DEADLINE arm owner=2 queued=0 due=1000 now=990 timer=1000\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=995 null=0\n"
+        deadline_observed_completion(queue + arm + complete, 2, 1000)
+        with self.assertRaisesRegex(AssertionError, "invalid abandoned"):
+            deadline_observed_completion(
+                queue + arm + complete.replace("now=995", "now=989"), 2, 1000
+            )
 
     def test_unique_success_and_complete_identity(self):
         complete = "EA_DEADLINE complete id=1 queued=0 due=1000 now=850 null=0\n"
