@@ -14,6 +14,7 @@ typedef MSEC_INT_TYPE ngx_msec_int_t;
 typedef struct {
     struct { ngx_msec_t key; } timer;
     unsigned timer_set;
+    void *data;
 } ngx_event_t;
 #define REDIS_DISCONNECTING 0x4
 #define REDIS_FREEING 0x8
@@ -39,7 +40,7 @@ typedef struct {
     ngx_msec_t queued, due;
     unsigned id;
 } ngx_http_error_abuse_redis_command_t;
-typedef struct { ngx_queue_t commands; } ngx_http_error_abuse_redis_event_t;
+typedef struct { ngx_queue_t commands; redisAsyncContext *context; } ngx_http_error_abuse_redis_event_t;
 typedef struct { unsigned timeout; } test_conf_t;
 typedef struct { ngx_http_error_abuse_redis_event_t adapter;
     test_conf_t *conf; void *log;
@@ -178,6 +179,41 @@ static void ngx_http_error_abuse_test_record_snapshot(const char *where, int loc
     (void) where; (void) local; (void) before; (void) after;
     require(reported == expected_reported, "record trace retains timeout classification");
 }
+#endif
+/* Execute the extracted production read adapter against explicit API edges. */
+typedef struct { void *data, *log; int fd; } ngx_connection_t;
+static ngx_http_error_abuse_redis_command_t read_oldest;
+#define ngx_queue_head(head) (&read_oldest.queue)
+#define ngx_queue_data(q, type, member) ((type *) (q))
+#define NGX_OK 0
+static unsigned reads, readable_polls, read_mode;
+static void redisAsyncHandleRead(redisAsyncContext *ac)
+{
+    require(ac == &context, "read uses live context");
+    reads++;
+    sampled++;
+    if (read_mode == 1) {
+        ngx_http_error_abuse_redis_worker.adapter.context = NULL;
+    } else if (read_mode == 2 && reads == 1) {
+        /* On-time completion transfers ownership to a younger queued peer. */
+        read_oldest.due += 2;
+    }
+    require(reads < 8, "read loop yields at oldest deadline");
+}
+static int ngx_http_error_abuse_platform_socket_readable(int fd, void *log)
+{
+    (void) log;
+    require(fd == 10 && ngx_http_error_abuse_redis_worker.adapter.context != NULL,
+            "released connection never polled");
+    readable_polls++;
+    return read_mode == 3 ? -1 : NGX_OK;
+}
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+static unsigned ngx_http_error_abuse_test_drain;
+static unsigned ngx_http_error_abuse_test_get_tokens, ngx_http_error_abuse_test_get_parked;
+static void ngx_http_error_abuse_test_drain_snapshot(const char *where, int fd) { (void) where; (void) fd; }
+static void ngx_http_error_abuse_test_script_snapshot(const char *where, int slot, void *reply) { (void) where; (void) slot; (void) reply; }
+static void ngx_http_error_abuse_test_get_snapshot(void *ev, const char *where) { (void) ev; (void) where; (void) ngx_http_error_abuse_test_get_tokens; (void) ngx_http_error_abuse_test_get_parked; }
 #endif
 #include "redis_deadline.inc"
 static void run_timer_update(ngx_msec_t now, ngx_msec_t key, int armed,
@@ -351,6 +387,23 @@ static void run_peers(int null_input)
     require(free_requests == !null_input && disconnects == !null_input,
             "NULL error drain never starts another free/disconnect");
 }
+static void run_read(ngx_msec_t due, ngx_msec_t now, unsigned mode,
+                     unsigned expected_reads, int pending)
+{
+    ngx_http_error_abuse_redis_event_t *ev = &ngx_http_error_abuse_redis_worker.adapter;
+    ngx_connection_t connection = {.data=ev, .fd=10};
+    ngx_event_t rev = {.data=&connection};
+    ev->context = &context;
+    read_oldest.due = due;
+    remaining_commands = pending;
+    sampled = now;
+    ngx_current_msec = now - 20;
+    reads = readable_polls = 0;
+    read_mode = mode;
+    ngx_http_error_abuse_redis_read_handler(&rev);
+    require(reads == expected_reads, "read loop yields at oldest deadline");
+    require(mode != 1 || readable_polls == 0, "released connection never polled");
+}
 int main(void)
 {
     static test_conf_t conf = {1000};
@@ -388,6 +441,15 @@ int main(void)
             }
         }
     }
+    run_read(1000, 999, 0, 1, 1); /* continuous incomplete reply */
+    run_read(1000, 1000, 0, 0, 1); /* exact due yields before recv */
+    run_read(1000, 1001, 0, 0, 1); /* late dispatch */
+    run_read(1000, 999, 1, 1, 1); /* reentrant cleanup */
+    run_read(1000, 999, 2, 3, 1); /* on-time next-owner transfer */
+    run_read(1000, 1000, 3, 1, 0); /* ownerless idle read */
+    run_read(2, (ngx_msec_t) -1, 0, 3, 1); /* future across wrap */
+    run_read((ngx_msec_t) -1, 2, 0, 0, 1); /* expired across wrap */
+    puts("OK: actual adapter yields at due while readable; on-time next owner and cleanup");
     run_peers(0);
     run_peers(1);
     puts("OK: late owner/future peer NULL drain and callback-initiated disconnect/free");

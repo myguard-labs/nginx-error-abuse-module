@@ -38,13 +38,16 @@ def main():
     # The handshake's trace snapshots are separate instrumentation; retain its
     # exact production error path while varying the completion wrapper's trace.
     handshake = handshake.replace("#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)", "#if 0")
+    start = source.index("static void\nngx_http_error_abuse_redis_read_handler(")
+    read_handler = source[start : source.index("\n}\n", start) + 3]
     with tempfile.TemporaryDirectory(prefix="redis-deadline-") as directory:
         build = pathlib.Path(directory)
         timer_variant = timer_update
+        read_variant = read_handler
 
         def run(code, label, width, trace, record_code=records):
             (build / "redis_deadline.inc").write_text(
-                timer_variant + handshake + record_code + code
+                timer_variant + handshake + record_code + code + read_variant
             )
             binary = build / label
             command = [
@@ -84,6 +87,18 @@ def main():
             for trace in (0, 1):
                 run(body, f"green-{width}-{trace}", width, trace).check_returncode()
         if args.negative_controls:
+            read_variant = read_handler.replace(
+                "if ((ngx_msec_int_t) (oldest->due - ngx_current_msec) <= 0)",
+                "if (0 && (ngx_msec_int_t) (oldest->due - ngx_current_msec) <= 0)",
+            )
+            result = run(body, "missing-read-yield", 32, 0)
+            if (
+                result.returncode == 0
+                or "read loop yields at oldest deadline" not in result.stderr
+            ):
+                raise AssertionError("missing-read-yield not observed red")
+            print("OK: missing-read-yield observed red", flush=True)
+            read_variant = read_handler
             mutants = {
                 "missing-expiry": body.replace("reply = NULL;", "/* removed expiry */"),
                 "stale-clock": body.replace("ngx_time_update();", "/* stale clock */"),

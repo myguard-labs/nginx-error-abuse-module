@@ -4538,6 +4538,7 @@ ngx_http_error_abuse_redis_read_handler(ngx_event_t *rev)
 {
     ngx_connection_t                    *c;
     ngx_http_error_abuse_redis_event_t  *ev;
+    ngx_http_error_abuse_redis_command_t *oldest;
 
     c = rev->data;
     ev = c->data;
@@ -4549,6 +4550,16 @@ ngx_http_error_abuse_redis_read_handler(ngx_event_t *rev)
     ngx_http_error_abuse_test_drain_snapshot("begin", c->fd);
 #endif
     while (ev->context != NULL) {
+        /* A readable incomplete reply must not monopolize the event loop
+         * beyond its command deadline. The armed timer owns settlement. */
+        ngx_time_update();
+        if (!ngx_queue_empty(&ev->commands)) {
+            oldest = ngx_queue_data(ngx_queue_head(&ev->commands),
+                                   ngx_http_error_abuse_redis_command_t, queue);
+            if ((ngx_msec_int_t) (oldest->due - ngx_current_msec) <= 0) {
+                break;
+            }
+        }
         redisAsyncHandleRead(ev->context);
 
         if (ev->context == NULL) {
