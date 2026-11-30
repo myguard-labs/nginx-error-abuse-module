@@ -120,7 +120,13 @@ class DeadlineBaselineControls(unittest.TestCase):
                 deadline_owner(self.log().replace(old, new), 1)
         with self.assertRaisesRegex(AssertionError, "enqueue duration"):
             deadline_owner(
-                self.log().replace("queue id=1 queued=0", "queue id=1 queued=1"), 1
+                self.log()
+                .replace("queue id=1 queued=0", "queue id=1 queued=1")
+                .replace(
+                    "owner=0 queued=0 due=0 now=0 timer=1000",
+                    "owner=0 queued=0 due=0 now=0 timer=999",
+                ),
+                1,
             )
         self.assertEqual(deadline_rows(self.log(), "idle"), [{"owner": 0, "now": 850}])
 

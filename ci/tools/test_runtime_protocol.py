@@ -2563,6 +2563,16 @@ class CoalescedBoundaryControls(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "lost timer ownership"):
                 deadline_completion(log.replace(marker, bad + marker), identity, False)
 
+        with self.assertRaisesRegex(AssertionError, "lost timer ownership"):
+            deadline_completion(
+                (setup + second).replace(
+                    "owner=0 queued=0 due=0 now=0 timer=1000",
+                    "owner=0 queued=0 due=0 now=0 timer=1100",
+                ),
+                1,
+                False,
+            )
+
     def test_deadline_activity_requires_log_order(self):
         queue = "EA_DEADLINE queue id=1 queued=0 due=1000\n"
         arm = "EA_DEADLINE arm owner=1 queued=0 due=1000 now=850 timer=1000\n"
@@ -2724,6 +2734,16 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 deadline_suffix_dispatch(
                     queue + suffix + invalid + "EA_DRAIN end id=8 fd=-1\n", 7, 1000, 2
                 )
+        with self.assertRaisesRegex(AssertionError, "invalid late timeout"):
+            deadline_suffix_dispatch(
+                queue
+                + "EA_DRAIN begin id=8 fd=10 now=1002\n"
+                + complete
+                + "EA_DRAIN end id=8 fd=-1\n",
+                7,
+                1000,
+                2,
+            )
 
     def test_deadline_inconclusive_checks_diagnostics(self):
         warning = "2026/11/30 05:00:00 [warn] 1#1: *2 error_abuse: Redis check failed (consecutive=1)\n"
@@ -2760,7 +2780,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
         queues = "EA_DEADLINE queue id=1 queued=0 due=1000\nEA_DEADLINE queue id=2 queued=10 due=1010\n"
         foreign = "EA_DEADLINE arm owner=2 queued=10 due=1010 now=20 timer=1010\n"
         correct = "EA_DEADLINE arm owner=1 queued=0 due=1000 now=150 timer=1000\nEA_DEADLINE complete id=1 queued=0 due=1000 now=500 null=0\nEA_DEADLINE arm owner=2 queued=10 due=1010 now=500 timer=1010\nEA_DEADLINE complete id=2 queued=10 due=1010 now=900 null=0\n"
-        setup = "EA_DEADLINE arm owner=0 queued=0 due=0 now=10 timer=2000\n"
+        setup = "EA_DEADLINE arm owner=0 queued=0 due=0 now=10 timer=1000\n"
         for identity in (1, 2):
             deadline_completion(queues + setup + correct, identity, False)
         with self.assertRaisesRegex(AssertionError, "lost timer ownership"):
@@ -2812,6 +2832,27 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 deadline_abandon_attempt(batch, lambda tail=tail: queue + tail, 2, 1000)
             self.assertFalse(batch.ack.is_set())
 
+    def test_deadline_abandon_checks_observed_timer_arms(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        arm = "EA_DEADLINE arm owner=2 queued=0 due=1000 now=850 timer=1000\n"
+        foreign = arm.replace("owner=2", "owner=3")
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
+        for invalid in (
+            queue + foreign,
+            queue + arm + foreign,
+            queue + arm + arm.replace("timer=1000", "timer=1100"),
+            queue + arm + complete + arm,
+        ):
+            batch = CoalescedBatch([])
+            with self.assertRaisesRegex(AssertionError, "invalid abandoned"):
+                deadline_abandon_attempt(
+                    batch,
+                    lambda invalid=invalid: invalid,
+                    2,
+                    1000,
+                )
+            self.assertFalse(batch.ack.is_set())
+
     def test_deadline_abandon_checks_shutdown_settlements(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
         for null in (0, 1):
@@ -2845,6 +2886,8 @@ class CoalescedBoundaryControls(unittest.TestCase):
         dispatch = {"id": 8, "now": 999}
         with self.assertRaisesRegex(DeadlineInconclusive, "completion crossed due"):
             deadline_completion(log, 1, True, dispatch)
+        with self.assertRaisesRegex(DeadlineInconclusive, "completion crossed due"):
+            deadline_completion(log, 1, False, dispatch)
         good = log.replace("now=1000 null=1", "now=999 null=0")
         self.assertEqual(
             deadline_completion(good, 1, True, dispatch)["allowance_ms"], -1
@@ -2865,6 +2908,20 @@ class CoalescedBoundaryControls(unittest.TestCase):
             with self.assertRaises(AssertionError) as caught:
                 deadline_completion(invalid, 1, True, dispatch)
             self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_successful_completion_stays_in_suffix_drain(self):
+        queue = "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+        arm = "EA_DEADLINE arm owner=1 queued=0 due=1000 now=850 timer=1000\n"
+        complete = "EA_DEADLINE complete id=1 queued=0 due=1000 now=980 null=0\n"
+        begin = "EA_DRAIN begin id=8 fd=10 now=990\n"
+        end = "EA_DRAIN end id=8 fd=-1\n"
+        dispatch = {"id": 8, "now": 990}
+        with self.assertRaisesRegex(AssertionError, "outside suffix read"):
+            deadline_completion(queue + arm + complete + begin + end, 1, True, dispatch)
+        result = deadline_completion(
+            queue + arm + begin + complete + end, 1, True, dispatch
+        )
+        self.assertEqual(result["allowance_ms"], -20)
 
     def test_deadline_rejects_foreign_timer_owner(self):
         log = (
@@ -3426,7 +3483,12 @@ def deadline_owner(log, identity):
             continue
         row = deadline_rows(match[0], "arm")[0]
         if row["owner"] != identity:
-            if not previous and row["owner"] == 0 and match.start() < owned[0].start():
+            if (
+                not previous
+                and row["owner"] == 0
+                and match.start() < owned[0].start()
+                and row["timer"] == queues[0]["due"] - queues[0]["queued"]
+            ):
                 continue
             raise AssertionError("DEADLINE connected command lost timer ownership")
     arms = deadline_rows(log[start:stop], "arm")
@@ -3457,13 +3519,25 @@ def deadline_completion(log, identity, boundary, dispatch=None):
     if any(arm["now"] > row["now"] for arm in arms):
         raise AssertionError("DEADLINE activity refresh followed completion")
     if complete[0]["null"]:
-        if boundary and dispatch is not None and dispatch["now"] < queued["due"]:
+        if dispatch is not None and dispatch["now"] < queued["due"]:
             after, before = deadline_read_bounds(log, dispatch["id"])
-            deadline_late_completion(log, identity, queued["due"], after, before)
+            deadline_late_completion(
+                log,
+                identity,
+                queued["due"],
+                after,
+                before,
+                dispatch["now"],
+            )
             raise DeadlineInconclusive(
                 "DEADLINE boundary completion crossed due; attempt inconclusive"
             )
         raise AssertionError("DEADLINE missing exactly one successful completion")
+    if dispatch is not None:
+        after, before = deadline_read_bounds(log, dispatch["id"])
+        match = re.search(rf"EA_DEADLINE complete id={identity} [^\n]*", log)
+        if match is None or match.start() < after or match.end() > before:
+            raise AssertionError("DEADLINE successful completion outside suffix read")
     allowance = row["now"] - row["due"]
     if boundary:
         # Resume 10 ms before due; only the actual traced completion proves
@@ -3477,7 +3551,7 @@ def deadline_completion(log, identity, boundary, dispatch=None):
     return {"queue": queued, "arms": arms, "complete": row, "allowance_ms": allowance}
 
 
-def deadline_late_completion(log, identity, due, after=0, before=None):
+def deadline_late_completion(log, identity, due, after=0, before=None, dispatched=0):
     rows = [row for row in deadline_rows(log, "complete") if row["id"] == identity]
     queues = [row for row in deadline_rows(log, "queue") if row["id"] == identity]
     matches = list(re.finditer(rf"EA_DEADLINE complete id={identity} [^\n]*", log))
@@ -3489,7 +3563,7 @@ def deadline_late_completion(log, identity, due, after=0, before=None):
         or (rows[0]["queued"], rows[0]["due"]) != (queues[0]["queued"], due)
         or queues[0]["due"] != due
         or rows[0]["null"] != 1
-        or rows[0]["now"] < due
+        or rows[0]["now"] < max(due, dispatched)
         or matches[0].start() < after
         or matches[0].end() > limit
     ):
@@ -3529,6 +3603,41 @@ def deadline_observed_completion(log, identity, due):
     active = [row for row in queues if row["id"] == identity]
     if len(active) != 1 or active[0]["due"] != due:
         raise AssertionError("DEADLINE invalid abandoned command settlement")
+    queued = active[0]
+    queued_match = re.search(rf"EA_DEADLINE queue id={identity} ", log)
+    owned = list(re.finditer(rf"EA_DEADLINE arm owner={identity} ", log))
+    settled = re.search(rf"EA_DEADLINE complete id={identity} ", log)
+    previous = list(
+        re.finditer(r"EA_DEADLINE queue id=(\d+) ", log[: queued_match.start()])
+    )
+    start = queued_match.end()
+    if previous:
+        completed = list(
+            re.finditer(rf"EA_DEADLINE complete id={previous[-1][1]} ", log)
+        )
+        if len(completed) != 1:
+            raise AssertionError("DEADLINE invalid abandoned command timer")
+        start = max(start, completed[0].end())
+    for match in DEADLINE_ROW.finditer(log, start):
+        if match[1] != "arm":
+            continue
+        row = deadline_rows(match[0], "arm")[0]
+        if settled is not None and match.start() > settled.start():
+            raise AssertionError("DEADLINE invalid abandoned command timer")
+        if row["owner"] == 0:
+            if (
+                not previous
+                and (not owned or match.start() < owned[0].start())
+                and row["timer"] == queued["due"] - queued["queued"]
+            ):
+                continue
+            raise AssertionError("DEADLINE invalid abandoned command timer")
+        if row["owner"] != identity or (row["queued"], row["due"], row["timer"]) != (
+            queued["queued"],
+            queued["due"],
+            max(queued["due"], row["now"]),
+        ):
+            raise AssertionError("DEADLINE invalid abandoned command timer")
     seen = set()
     for row in rows:
         owned = [queue for queue in queues if queue["id"] == row["id"]]
@@ -3588,7 +3697,7 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None):
     dispatch = {"id": int(suffix[1]), "now": int(clock[1])}
     if dispatch["now"] >= due:
         after, before = deadline_read_bounds(log, dispatch["id"])
-        deadline_late_completion(log, identity, due, after, before)
+        deadline_late_completion(log, identity, due, after, before, dispatch["now"])
         raise DeadlineInconclusive(
             "DEADLINE suffix read dispatched late; attempt inconclusive"
         )
