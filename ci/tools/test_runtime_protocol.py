@@ -2893,9 +2893,20 @@ class CoalescedBoundaryControls(unittest.TestCase):
             deadline_completion(log, 1, True, dispatch)
         with self.assertRaisesRegex(DeadlineInconclusive, "completion crossed due"):
             deadline_completion(log, 1, False, dispatch)
-        good = log.replace("now=1000 null=1", "now=999 null=0")
+        good = (
+            queue
+            + arm
+            + "EA_DRAIN begin id=8 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=999\n"
+            + "EA_COALESCE get id=3 kind=4 failures=0\n"
+            + complete.replace("now=1000 null=1", "now=999 null=0")
+            + "EA_GET state=read len=5 pos=5 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=242d310d0a now=999\n"
+            + "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
         self.assertEqual(
-            deadline_completion(good, 1, True, dispatch)["allowance_ms"], -1
+            deadline_completion(good, 1, True, dispatch, ("get", "3", 4, 0))[
+                "allowance_ms"
+            ],
+            -1,
         )
         for invalid in (
             log.replace("null=1", "null=0"),
@@ -2918,20 +2929,51 @@ class CoalescedBoundaryControls(unittest.TestCase):
         queue = "EA_DEADLINE queue id=1 queued=0 due=1000\n"
         arm = "EA_DEADLINE arm owner=1 queued=0 due=1000 now=850 timer=1000\n"
         complete = "EA_DEADLINE complete id=1 queued=0 due=1000 now=980 null=0\n"
-        begin = "EA_DRAIN begin id=8 fd=10 now=990\n"
-        end = "EA_DRAIN end id=8 fd=-1\n"
+        begin = "EA_DRAIN begin id=8 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=990\n"
+        callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
+        reader = "EA_GET state=read len=5 pos=5 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=242d310d0a now=990\n"
+        end = (
+            "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
         dispatch = {"id": 8, "now": 990}
+        expected = ("get", "3", 4, 0)
         with self.assertRaisesRegex(AssertionError, "outside suffix read"):
             deadline_completion(queue + arm + complete + begin + end, 1, True, dispatch)
         with self.assertRaisesRegex(AssertionError, "outside suffix read"):
             deadline_completion(queue + arm + begin + complete + end, 1, True, dispatch)
         result = deadline_completion(
-            queue + arm + begin + complete.replace("now=980", "now=990") + end,
+            queue
+            + arm
+            + begin
+            + callback
+            + complete.replace("now=980", "now=990")
+            + reader
+            + end,
             1,
             True,
             dispatch,
+            expected,
         )
         self.assertEqual(result["allowance_ms"], -10)
+        for invalid in (
+            reader.replace("parked=0", "parked=1"),
+            reader.replace("pending=0", "pending=1"),
+            reader.replace("task=0", "task=1"),
+        ):
+            with self.assertRaisesRegex(AssertionError, "reader did not settle"):
+                deadline_completion(
+                    queue
+                    + arm
+                    + begin
+                    + callback
+                    + complete.replace("now=980", "now=990")
+                    + invalid
+                    + end,
+                    1,
+                    True,
+                    dispatch,
+                    expected,
+                )
 
     def test_deadline_prefix_callbacks_come_from_complete_frames(self):
         frames = [
@@ -2967,6 +3009,10 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 1000,
             )
         self.assertFalse(deadline_prefix_expired(queue + drain, 7, 2, 1000))
+        with self.assertRaisesRegex(DeadlineSettlementPending, "settlement pending"):
+            deadline_prefix_expired(
+                queue + drain + expiry, 7, 2, 1000, allow_pending=True
+            )
         for invalid in (
             expiry.replace("now=1001", "now=999") + complete,
             expiry + complete.replace("now=1001", "now=1000"),
@@ -2974,6 +3020,21 @@ class CoalescedBoundaryControls(unittest.TestCase):
         ):
             with self.assertRaises(AssertionError):
                 deadline_prefix_expired(queue + drain + invalid, 7, 2, 1000)
+
+    def test_deadline_pending_prefix_expiry_waits_for_owned_settlement(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        drain = "EA_DRAIN begin id=7 fd=10 now=990\nEA_DRAIN end id=7 fd=-1\n"
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1001\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
+        settled = queue + drain + expiry + complete
+        snapshots = iter([queue + drain + expiry, settled, settled])
+        peer = mock.Mock()
+        with self.assertRaisesRegex(DeadlineInconclusive, "expired at prefix"):
+            deadline_wait_prefix_settlement(lambda: next(snapshots), peer, 7, 2, 1000)
+        self.assertGreaterEqual(peer.check.call_count, 1)
+        invalid = queue + drain + expiry + complete.replace("null=1", "null=0")
+        with self.assertRaisesRegex(AssertionError, "invalid late timeout"):
+            deadline_wait_prefix_settlement(lambda: invalid, peer, 7, 2, 1000)
 
     def test_deadline_prefix_acquisition_classifies_expiry_settlement(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
@@ -3160,6 +3221,11 @@ class CoalescedBoundaryControls(unittest.TestCase):
             deadline_permit_suffix(batch, peer, verify, lambda: "fresh")
         self.assertFalse(batch.suffix_permit.is_set())
         verify.assert_called_once_with("fresh")
+        verify.reset_mock()
+        verify.side_effect = DeadlineSettlementPending("expiry settlement pending")
+        with self.assertRaisesRegex(DeadlineSettlementPending, "settlement pending"):
+            deadline_permit_suffix(batch, peer, verify, lambda: "fresh")
+        self.assertFalse(batch.suffix_permit.is_set())
         verify.reset_mock(side_effect=True)
         deadline_permit_suffix(batch, peer, verify, lambda: "fresh")
         self.assertTrue(batch.suffix_permit.is_set())
@@ -3587,7 +3653,7 @@ def deadline_owner(log, identity):
     return queued, arms
 
 
-def deadline_completion(log, identity, boundary, dispatch=None):
+def deadline_completion(log, identity, boundary, dispatch=None, callback=None):
     queued, arms = deadline_owner(log, identity)
     complete = [r for r in deadline_rows(log, "complete") if r["id"] == identity]
     if len(complete) != 1:
@@ -3624,6 +3690,11 @@ def deadline_completion(log, identity, boundary, dispatch=None):
             or row["now"] < dispatch["now"]
         ):
             raise AssertionError("DEADLINE successful completion outside suffix read")
+        if callback is None:
+            raise AssertionError("DEADLINE missing expected suffix callback")
+        suffix = coalesced_drain(log, [callback], require_settled=True)
+        if suffix is None or suffix["id"] != dispatch["id"]:
+            raise AssertionError("DEADLINE suffix callback reader did not settle")
     allowance = row["now"] - row["due"]
     if boundary:
         # Resume 10 ms before due; only the actual traced completion proves
@@ -3805,6 +3876,10 @@ class DeadlineInconclusive(AssertionError):
     """The runner released an attempt too late to measure the deadline."""
 
 
+class DeadlineSettlementPending(AssertionError):
+    """A valid expiry is waiting for its owned NULL completion row."""
+
+
 def deadline_release_on_time(release_ms, resumed_ms, due_ms, boundary):
     """Classify late whole attempts; retain the strict boundary requirement."""
     if release_ms >= due_ms or resumed_ms >= due_ms:
@@ -3840,7 +3915,7 @@ def deadline_prefix_callbacks(frames):
     ]
 
 
-def deadline_prefix_expired(log, prefix_drain, identity, due):
+def deadline_prefix_expired(log, prefix_drain, identity, due, allow_pending=False):
     """Recognize a valid timeout settlement after the witnessed prefix read."""
     end = re.search(rf"EA_DRAIN end id={prefix_drain} [^\n]*", log)
     if end is None:
@@ -3855,6 +3930,18 @@ def deadline_prefix_expired(log, prefix_drain, identity, due):
     if now < due:
         raise AssertionError("DEADLINE invalid expiry at prefix barrier")
     suffix = re.search(r"EA_DRAIN begin id=\d+ [^\n]*", tail)
+    limit = len(tail) if suffix is None else suffix.start()
+    if (
+        re.search(
+            rf"EA_DEADLINE complete id={identity} [^\n]*",
+            tail[expiry.end() : limit],
+        )
+        is None
+        and allow_pending
+    ):
+        raise DeadlineSettlementPending(
+            "DEADLINE expiry settlement pending at prefix barrier"
+        )
     deadline_late_completion(
         log,
         identity,
@@ -3864,6 +3951,21 @@ def deadline_prefix_expired(log, prefix_drain, identity, due):
         now,
     )
     return True
+
+
+def deadline_wait_prefix_settlement(log, peer, prefix_drain, identity, due):
+    """Wait after worker resume, then validate and classify its owned expiry."""
+    wait_until(
+        lambda: any(row["id"] == identity for row in deadline_rows(log(), "complete")),
+        "DEADLINE expiry settlement missing after worker resume",
+        peer,
+        0.5,
+    )
+    if not deadline_prefix_expired(log(), prefix_drain, identity, due):
+        raise AssertionError("DEADLINE pending prefix expiry disappeared")
+    raise DeadlineInconclusive(
+        "DEADLINE fixture expired at prefix barrier; attempt inconclusive"
+    )
 
 
 def deadline_classify_prefix_completion(log, drain, prefix, identity, due):
@@ -3907,10 +4009,11 @@ def deadline_verify_prefix(
     drain,
     identity,
     due,
+    allow_pending=False,
 ):
     """Recheck the prefix, classifying a validated barrier expiry."""
     if drain is not None and deadline_prefix_expired(
-        full_log, drain["id"], identity, due
+        full_log, drain["id"], identity, due, allow_pending
     ):
         raise DeadlineInconclusive(
             "DEADLINE fixture expired at prefix barrier; attempt inconclusive"
@@ -3941,7 +4044,10 @@ def deadline_stop_after_prefix(proc, log, prefix, peer, verify=None):
         )
         if drain is not None and prefix in drain["readers"]:
             if verify is not None:
-                verify(segment, drain)
+                try:
+                    verify(segment, drain)
+                except DeadlineSettlementPending:
+                    return None
             return drain
         return None
 
@@ -4144,6 +4250,32 @@ http {{
             )
             if base["length"] != base["pos"]:
                 raise AssertionError("DEADLINE prior reader not at frame boundary")
+            suffix_callback = (
+                ("script", str(int(frame.identity) + 1), 1, 0)
+                if frame.kind == "script"
+                else (
+                    "get",
+                    next(
+                        value
+                        for event, value in reversed(events(snapshot))
+                        if event == "park"
+                    ),
+                    4,
+                    0,
+                )
+                if frame.kind == "get"
+                else (
+                    "record",
+                    str(
+                        1
+                        + sum(
+                            row[0] == "record" for row in coalesced_callbacks(snapshot)
+                        )
+                    ),
+                    2,
+                    0,
+                )
+            )
             receive = coalesced_release(proc, inode, batch, peer)
             prefix_callbacks = deadline_prefix_callbacks(batch.frames[:-1])
 
@@ -4239,6 +4371,7 @@ http {{
                     drain,
                     identity,
                     due,
+                    True,
                 )
 
             # Hold the worker while the exact remaining bytes arrive. The
@@ -4278,6 +4411,8 @@ http {{
                     )
                 except DeadlineInconclusive as error:
                     barrier_error = error
+                except DeadlineSettlementPending as error:
+                    barrier_error = error
                 if barrier_error is None:
                     peer.wait(batch.suffix_sent, "DEADLINE suffix send")
                     tail_bytes = len(frame.wire) - batch.split
@@ -4295,6 +4430,13 @@ http {{
             finally:
                 os.kill(int(proc.name), signal.SIGCONT)
                 resumed = time.monotonic_ns() / 1_000_000
+            if isinstance(barrier_error, DeadlineSettlementPending):
+                try:
+                    deadline_wait_prefix_settlement(
+                        log, peer, prefix_drain["id"], identity, queued["due"]
+                    )
+                except DeadlineInconclusive as error:
+                    barrier_error = error
             if barrier_error is not None:
                 abandoned = deadline_abandon_attempt(
                     batch, log, identity, queued["due"]
@@ -4329,7 +4471,11 @@ http {{
                     log(), prefix_drain["id"], queued["due"], identity
                 )
                 completion = deadline_completion(
-                    log(), identity, case == "boundary", dispatch
+                    log(),
+                    identity,
+                    case == "boundary",
+                    dispatch,
+                    suffix_callback,
                 )
             except DeadlineInconclusive as error:
                 reason = str(error)
