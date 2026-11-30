@@ -1499,6 +1499,7 @@ class CoalescedBatch:
     suffix_permit: threading.Event = dataclasses.field(default_factory=threading.Event)
     suffix_sent: threading.Event = dataclasses.field(default_factory=threading.Event)
     ack: threading.Event = dataclasses.field(default_factory=threading.Event)
+    abandoned: threading.Event = dataclasses.field(default_factory=threading.Event)
 
 
 class CoalescedPeer(RecordPeer):
@@ -1572,6 +1573,8 @@ class CoalescedPeer(RecordPeer):
                 self.notify(batch.sent)
             self.gate(batch.ack, "settlement")
             if self.stopping.is_set():
+                return
+            if batch.abandoned.is_set():
                 return
         # Keep the original connection alive for the adapter's idle timer.
         if stream.read(1) and not self.stopping.is_set():
@@ -2552,6 +2555,22 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 nginx, peer, lambda: "".join(lines), expected, completions=completions
             )
 
+    def test_deadline_shutdown_script_post_ledger(self):
+        post = (
+            "EA_SCRIPT state=post "
+            + " ".join(f"{key}=1" for key in FIELDS)
+            + " bytes=61\n"
+        )
+        lines = [post]
+        posts = script_states(post)
+        nginx, peer = mock.Mock(), mock.Mock()
+        deadline_teardown(nginx, peer, lambda: "".join(lines), [], posts=posts)
+        nginx.stop.side_effect = lambda: lines.append(post)
+        with self.assertRaisesRegex(
+            AssertionError, "shutdown changed SCRIPT post ledger"
+        ):
+            deadline_teardown(nginx, peer, lambda: "".join(lines), [], posts=posts)
+
     def test_deadline_inconclusive_preserves_teardown_failure(self):
         nginx, peer = mock.Mock(), mock.Mock()
         with self.assertRaisesRegex(DeadlineInconclusive, "late"):
@@ -2982,6 +3001,15 @@ def deadline_owner(log, identity):
     arms = [r for r in deadline_rows(log, "arm") if r["owner"] == identity]
     if len(queues) != 1 or not arms:
         raise AssertionError("DEADLINE missing unique queue/timer owner")
+    # The first owned arm witnesses connection establishment. Before it,
+    # hiredis may legitimately arm an ownerless connection timeout.
+    connected = re.search(rf"EA_DEADLINE arm owner={identity} ", log)
+    window = log[connected.start() :]
+    settled = re.search(rf"EA_DEADLINE complete id={identity} ", window)
+    if settled is not None:
+        window = window[: settled.start()]
+    if any(row["owner"] == 0 for row in deadline_rows(window, "arm")):
+        raise AssertionError("DEADLINE connected command lost timer ownership")
     queued = queues[0]
     if queued["due"] - queued["queued"] != 1000:
         raise AssertionError("DEADLINE enqueue duration drift")
@@ -3082,14 +3110,25 @@ def deadline_stop_after_prefix(proc, log, prefix, peer, verify=None):
     return drain
 
 
+def deadline_abandon_batch(batch):
+    """Release settlement without admitting the next scripted batch."""
+    batch.abandoned.set()
+    batch.ack.set()
+
+
 def deadline_teardown(
-    nginx, peer, log, expected, *paths, inconclusive=None, completions=None
+    nginx, peer, log, expected, *paths, inconclusive=None, completions=None, posts=None
 ) -> None:
     def check():
         final = log()
         coalesced_check_callbacks(final, expected)
         if completions is not None and deadline_rows(final, "complete") != completions:
             raise AssertionError("DEADLINE shutdown changed completion ledger")
+        if (
+            posts is not None
+            and [row for row in script_states(final) if row["where"] == "post"] != posts
+        ):
+            raise AssertionError("DEADLINE shutdown changed SCRIPT post ledger")
 
     coalesced_teardown(
         nginx,
@@ -3139,6 +3178,7 @@ def test_deadline_baseline(binary, module, root, port, case):
     evidence = []
     expected = []
     completions = None
+    posts = None
     inconclusive = None
     log_path = root / "logs/error.log"
 
@@ -3311,9 +3351,10 @@ http {{
                 )
             except DeadlineInconclusive as error:
                 inconclusive = str(error)
-                break
+                on_time = False
             if not on_time:
-                inconclusive = "DEADLINE whole release was late"
+                inconclusive = inconclusive or "DEADLINE whole release was late"
+                deadline_abandon_batch(batch)
                 break
             wait_until(
                 lambda identity=identity: any(
@@ -3385,9 +3426,14 @@ http {{
                 )
             if any(r["null"] for r in completions):
                 raise AssertionError("DEADLINE unexpected timeout settlement")
+            settled_log = log()
             assert_ledger(
-                log(), [(i, 1, digest(s)) for i, s in enumerate((check, record), 1)]
+                settled_log,
+                [(i, 1, digest(s)) for i, s in enumerate((check, record), 1)],
             )
+            posts = [
+                row for row in script_states(settled_log) if row["where"] == "post"
+            ]
             coalesced_check_log(log(), 0)
             peer.check()
             (root / "deadline-evidence.json").write_text(
@@ -3405,6 +3451,7 @@ http {{
             root / "logs/error.log",
             inconclusive=inconclusive,
             completions=completions,
+            posts=posts,
         )
     print(f"OK: DEADLINE-BASELINE {case}", flush=True)
 

@@ -48,6 +48,7 @@ from test_runtime_protocol import (
     coalesced_receive_queue,
     coalesced_release,
     coalesced_teardown,
+    deadline_abandon_batch,
     deadline_completion,
     deadline_owner,
     deadline_release_on_time,
@@ -122,6 +123,31 @@ class DeadlineBaselineControls(unittest.TestCase):
                 self.log().replace("queue id=1 queued=0", "queue id=1 queued=1"), 1
             )
         self.assertEqual(deadline_rows(self.log(), "idle"), [{"owner": 0, "now": 850}])
+
+    def test_connected_ownerless_arm_rejected(self):
+        log = self.log()
+        deadline_completion(log, 1, False)
+        orphan = "EA_DEADLINE arm owner=0 queued=0 due=0 now=200 timer=1200\n"
+        with self.assertRaisesRegex(AssertionError, "lost timer ownership"):
+            deadline_completion(
+                log.replace("EA_DEADLINE complete", orphan + "EA_DEADLINE complete"),
+                1,
+                False,
+            )
+
+    def test_abandoned_batch_releases_only_current_gate(self):
+        check, record = b"check", b"record"
+        first = CoalescedBatch([CoalescedFrame("script", "0", b"+OK\r\n")])
+        second = CoalescedBatch([CoalescedFrame("script", "1", b"+OK\r\n")])
+        peer = CoalescedPeer(check, record, [first, second], ack_timeout=0.01)
+        first.release.set()
+        deadline_abandon_batch(first)
+        stream = io.BytesIO(command(b"SCRIPT", b"LOAD", check))
+        peer.serve(stream)
+        self.assertTrue(first.ack.is_set())
+        self.assertFalse(second.queued.is_set())
+        self.assertFalse(peer.stopping.is_set())
+        self.assertEqual(peer.history, [[b"SCRIPT", b"LOAD", check]])
 
     def test_unique_success_and_complete_identity(self):
         complete = "EA_DEADLINE complete id=1 queued=0 due=1000 now=850 null=0\n"
