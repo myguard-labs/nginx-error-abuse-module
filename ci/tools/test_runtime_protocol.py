@@ -1598,19 +1598,27 @@ class CoalescedPeer(RecordPeer):
         super().stop()
 
 
+COALESCED_CALLBACK = re.compile(
+    r"EA_SCRIPT state=callback gen=\d+ slot=(\d+).*? kind=(\d+)"
+    r"|EA_COALESCE (get|record) id=(\d+) kind=(\d+) failures=(\d+)"
+)
+
+
+def coalesced_callback_rows(log):
+    """Return callback matches with their normalized ledger rows."""
+    rows = []
+    for match in COALESCED_CALLBACK.finditer(log):
+        if match[1] is not None:
+            row = ("script", match[1], int(match[2]), 0)
+        else:
+            row = (match[3], match[4], int(match[5]), int(match[6]))
+        rows.append((match, row))
+    return rows
+
+
 def coalesced_callbacks(log):
     """One unified ordered ledger, including native reply type and failure state."""
-    rows = []
-    pattern = re.compile(
-        r"EA_SCRIPT state=callback gen=\d+ slot=(\d+).*? kind=(\d+)"
-        r"|EA_COALESCE (get|record) id=(\d+) kind=(\d+) failures=(\d+)"
-    )
-    for match in pattern.finditer(log):
-        if match[1] is not None:
-            rows.append(("script", match[1], int(match[2]), 0))
-        else:
-            rows.append((match[3], match[4], int(match[5]), int(match[6])))
-    return rows
+    return [row for _, row in coalesced_callback_rows(log)]
 
 
 def coalesced_check_callbacks(log, expected):
@@ -2860,11 +2868,13 @@ class CoalescedBoundaryControls(unittest.TestCase):
 
     def test_deadline_abandon_checks_shutdown_settlements(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
         for null in (0, 1):
             lines = [queue]
             nginx, peer = mock.Mock(), mock.Mock()
             nginx.stop.side_effect = lambda lines=lines, null=null: lines.append(
-                f"EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null={null}\n"
+                expiry
+                + f"EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null={null}\n"
             )
             error, message = (
                 (DeadlineInconclusive, "late release")
@@ -2880,6 +2890,44 @@ class CoalescedBoundaryControls(unittest.TestCase):
                     inconclusive="late release",
                     abandoned=(2, 1000),
                 )
+
+    def test_deadline_abandon_requires_expiry_settlement_at_shutdown(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
+
+        for tail in (
+            "",
+            expiry,
+            complete + expiry,
+            expiry + expiry + complete,
+            expiry.replace("now=1000", "now=1002") + complete,
+        ):
+            lines = [queue]
+            nginx, peer = mock.Mock(), mock.Mock()
+            nginx.stop.side_effect = lambda lines=lines, tail=tail: lines.append(tail)
+            with self.assertRaisesRegex(AssertionError, "invalid abandoned"):
+                deadline_teardown(
+                    nginx,
+                    peer,
+                    lambda lines=lines: "".join(lines),
+                    None,
+                    inconclusive="late release",
+                    abandoned=(2, 1000),
+                )
+
+        lines = [queue]
+        nginx, peer = mock.Mock(), mock.Mock()
+        nginx.stop.side_effect = lambda: lines.append(expiry + complete)
+        with self.assertRaisesRegex(DeadlineInconclusive, "late release"):
+            deadline_teardown(
+                nginx,
+                peer,
+                lambda: "".join(lines),
+                None,
+                inconclusive="late release",
+                abandoned=(2, 1000),
+            )
 
     def test_deadline_boundary_preemption_null(self):
         queue = "EA_DEADLINE queue id=1 queued=0 due=1000\n"
@@ -2897,8 +2945,8 @@ class CoalescedBoundaryControls(unittest.TestCase):
             queue
             + arm
             + "EA_DRAIN begin id=8 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=999\n"
-            + "EA_COALESCE get id=3 kind=4 failures=0\n"
             + complete.replace("now=1000 null=1", "now=999 null=0")
+            + "EA_COALESCE get id=3 kind=4 failures=0\n"
             + "EA_GET state=read len=5 pos=5 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=242d310d0a now=999\n"
             + "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
         )
@@ -2945,8 +2993,8 @@ class CoalescedBoundaryControls(unittest.TestCase):
             queue
             + arm
             + begin
-            + callback
             + complete.replace("now=980", "now=990")
+            + callback
             + reader
             + end,
             1,
@@ -2965,10 +3013,22 @@ class CoalescedBoundaryControls(unittest.TestCase):
                     queue
                     + arm
                     + begin
-                    + callback
                     + complete.replace("now=980", "now=990")
+                    + callback
                     + invalid
                     + end,
+                    1,
+                    True,
+                    dispatch,
+                    expected,
+                )
+        for invalid in (
+            callback + complete.replace("now=980", "now=990") + reader,
+            complete.replace("now=980", "now=990") + reader + callback + reader,
+        ):
+            with self.assertRaisesRegex(AssertionError, "completion/callback order"):
+                deadline_completion(
+                    queue + arm + begin + invalid + end,
                     1,
                     True,
                     dispatch,
@@ -3695,6 +3755,27 @@ def deadline_completion(log, identity, boundary, dispatch=None, callback=None):
         suffix = coalesced_drain(log, [callback], require_settled=True)
         if suffix is None or suffix["id"] != dispatch["id"]:
             raise AssertionError("DEADLINE suffix callback reader did not settle")
+        body = log[after:before]
+        completion = re.search(rf"EA_DEADLINE complete id={identity} [^\n]*", body)
+        callbacks = [
+            callback_match
+            for callback_match, callback_row in coalesced_callback_rows(body)
+            if callback_row == callback
+        ]
+        if completion is None or len(callbacks) != 1:
+            raise AssertionError("DEADLINE suffix completion/callback order drift")
+        callback_match = callbacks[0]
+        reader = re.search(r"EA_GET state=read[^\n]*", body[callback_match.end() :])
+        if (
+            completion.end() > callback_match.start()
+            or re.search(
+                r"EA_GET state=read[^\n]*",
+                body[completion.end() : callback_match.start()],
+            )
+            is not None
+            or reader is None
+        ):
+            raise AssertionError("DEADLINE suffix completion/callback order drift")
     allowance = row["now"] - row["due"]
     if boundary:
         # Resume 10 ms before due; only the actual traced completion proves
@@ -3754,7 +3835,7 @@ def deadline_attempt_settled(log, prefix_drain, identity):
     return not reads or re.search(rf"EA_DRAIN end id={reads[0]} ", log) is not None
 
 
-def deadline_observed_completion(log, identity, due):
+def deadline_observed_completion(log, identity, due, require_expiry_settlement=False):
     queues = deadline_rows(log, "queue")
     rows = deadline_rows(log, "complete")
     active = [row for row in queues if row["id"] == identity]
@@ -3812,6 +3893,27 @@ def deadline_observed_completion(log, identity, due):
         ):
             raise AssertionError("DEADLINE invalid abandoned command settlement")
         seen.add(row["id"])
+    if require_expiry_settlement:
+        expiries = list(
+            re.finditer(
+                rf"EA_DEADLINE expiry owner={identity} due={due} now=(\d+)", log
+            )
+        )
+        completions = list(
+            re.finditer(rf"EA_DEADLINE complete id={identity} [^\n]*", log)
+        )
+        owned_rows = [row for row in rows if row["id"] == identity]
+        if len(expiries) != 1 or (
+            expiries
+            and (
+                len(completions) != 1
+                or len(owned_rows) != 1
+                or owned_rows[0]["null"] != 1
+                or owned_rows[0]["now"] < int(expiries[0][1])
+                or completions[0].start() < expiries[0].end()
+            )
+        ):
+            raise AssertionError("DEADLINE invalid abandoned command settlement")
 
 
 def deadline_abandon_attempt(batch, log, identity, due):
@@ -4104,7 +4206,9 @@ def deadline_teardown(
         final = log()
         deadline_check_log(final, inconclusive is not None)
         if abandoned is not None:
-            deadline_observed_completion(final, *abandoned)
+            deadline_observed_completion(
+                final, *abandoned, require_expiry_settlement=True
+            )
         if expected is None:
             return
         if drain_id is not None:
