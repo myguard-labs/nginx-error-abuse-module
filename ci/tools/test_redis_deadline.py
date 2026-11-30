@@ -18,6 +18,10 @@ def main():
     parser.add_argument("--negative-controls", action="store_true")
     args = parser.parse_args()
     source = (ROOT / "src/ngx_http_error_abuse_module.c").read_text()
+    start = source.index(
+        "static ngx_inline void\nngx_http_error_abuse_redis_update_timer("
+    )
+    timer_update = source[start : source.index("\n}\n", start) + 3]
     start = source.index("static void\nngx_http_error_abuse_redis_command_done(")
     body = source[start : source.index("\n}\n", start) + 3]
     start = source.index("static void\nngx_http_error_abuse_redis_handshake_callback(")
@@ -36,9 +40,12 @@ def main():
     handshake = handshake.replace("#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)", "#if 0")
     with tempfile.TemporaryDirectory(prefix="redis-deadline-") as directory:
         build = pathlib.Path(directory)
+        timer_variant = timer_update
 
         def run(code, label, width, trace, record_code=records):
-            (build / "redis_deadline.inc").write_text(handshake + record_code + code)
+            (build / "redis_deadline.inc").write_text(
+                timer_variant + handshake + record_code + code
+            )
             binary = build / label
             command = [
                 *shlex.split(os.environ.get("CC", "cc")),
@@ -141,6 +148,15 @@ def main():
                 if result.returncode == 0 or expected not in result.stderr:
                     raise AssertionError(f"{label} not observed red")
                 print(f"OK: {label} observed red", flush=True)
+            timer_mutant = timer_update.replace(
+                "timer->timer.key == key", "timer->timer.key != key"
+            )
+            timer_variant = timer_mutant
+            result = run(body, "timer-same-key-update", 32, 0)
+            if result.returncode == 0 or "timer tree changes only" not in result.stderr:
+                raise AssertionError("timer-same-key-update not observed red")
+            print("OK: timer-same-key-update observed red", flush=True)
+            timer_variant = timer_update
             run(body, "restored", 32, 0).check_returncode()
 
 

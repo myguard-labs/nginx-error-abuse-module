@@ -4778,6 +4778,20 @@ ngx_http_error_abuse_redis_command_argv(redisAsyncContext *ac,
 
 /* hiredis refreshes on read/write activity; only connection establishment
  * uses a relative timer. Connected commands always use the oldest deadline. */
+static ngx_inline void
+ngx_http_error_abuse_redis_update_timer(ngx_event_t *timer, ngx_msec_t delay)
+{
+    ngx_msec_t key = ngx_current_msec + delay;
+
+    if (timer->timer_set && timer->timer.key == key) {
+        return;
+    }
+    if (timer->timer_set) {
+        ngx_del_timer(timer);
+    }
+    ngx_add_timer(timer, delay);
+}
+
 static void
 ngx_http_error_abuse_redis_schedule_timer(void *privdata, struct timeval tv)
 {
@@ -4806,10 +4820,7 @@ ngx_http_error_abuse_redis_schedule_timer(void *privdata, struct timeval tv)
         remaining = (ngx_msec_int_t) (oldest->due - ngx_current_msec);
         t = remaining > 0 ? (ngx_msec_t) remaining : 0;
     }
-    if (ev->timeout.timer_set) {
-        ngx_del_timer(&ev->timeout);
-    }
-    ngx_add_timer(&ev->timeout, t);
+    ngx_http_error_abuse_redis_update_timer(&ev->timeout, t);
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
     ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
                   "EA_DEADLINE arm owner=%ui queued=%M due=%M now=%M timer=%M",

@@ -10,6 +10,11 @@
 
 typedef MSEC_TYPE ngx_msec_t;
 typedef MSEC_INT_TYPE ngx_msec_int_t;
+#define ngx_inline inline
+typedef struct {
+    struct { ngx_msec_t key; } timer;
+    unsigned timer_set;
+} ngx_event_t;
 typedef struct { void *data; } redisAsyncContext;
 typedef struct redisReply {
     int type; char *str; size_t len; long long integer;
@@ -40,6 +45,7 @@ typedef struct { ngx_http_error_abuse_redis_event_t adapter;
 static ngx_http_error_abuse_redis_worker_t ngx_http_error_abuse_redis_worker;
 static ngx_msec_t ngx_current_msec, sampled;
 static int freed, calls, schedules, remaining_commands;
+static int timer_adds, timer_deletes;
 static void *expected_reply;
 static redisAsyncContext context;
 static redisReply payload = {.type=1};
@@ -57,6 +63,19 @@ static void require(int ok, const char *message)
     if (!ok) { fprintf(stderr, "FAIL: %s\n", message); exit(1); }
 }
 static void ngx_time_update(void) { ngx_current_msec = sampled; }
+static void ngx_del_timer(ngx_event_t *timer)
+{
+    require(timer->timer_set, "delete only an armed timer");
+    timer->timer_set = 0;
+    timer_deletes++;
+}
+static void ngx_add_timer(ngx_event_t *timer, ngx_msec_t delay)
+{
+    require(!timer->timer_set, "add only an unarmed timer");
+    timer->timer.key = ngx_current_msec + delay;
+    timer->timer_set = 1;
+    timer_adds++;
+}
 static void ngx_queue_remove(ngx_queue_t *queue)
 {
     require(queue->linked, "token linked exactly once"); queue->linked = 0;
@@ -121,6 +140,18 @@ static void ngx_http_error_abuse_test_record_snapshot(const char *where, int loc
 }
 #endif
 #include "redis_deadline.inc"
+static void run_timer_update(ngx_msec_t now, ngx_msec_t key, int armed,
+                             ngx_msec_t delay, int deletes, int adds)
+{
+    ngx_event_t timer = {.timer = {.key = key}, .timer_set = (unsigned) armed};
+    ngx_current_msec = now;
+    timer_adds = timer_deletes = 0;
+    ngx_http_error_abuse_redis_update_timer(&timer, delay);
+    require(timer.timer_set, "timer armed after update");
+    require(timer.timer.key == now + delay, "timer keeps requested absolute key");
+    require(timer_deletes == deletes && timer_adds == adds,
+            "timer tree changes only when absolute key changes");
+}
 static void callback(redisAsyncContext *ac, void *reply, void *data)
 {
     require(ac == &context && data == &payload, "callback identity preserved");
@@ -215,6 +246,10 @@ int main(void)
 {
     static test_conf_t conf = {1000};
     ngx_http_error_abuse_redis_worker.conf = &conf;
+    run_timer_update(100, 0, 0, 25, 0, 1);       /* initially unarmed */
+    run_timer_update(100, 125, 1, 25, 0, 0);     /* same absolute key */
+    run_timer_update(100, 124, 1, 25, 1, 1);     /* changed absolute key */
+    run_timer_update((ngx_msec_t) -5, 2, 1, 8, 1, 1); /* wrap-safe key */
     run(1000, 999, 0, 0, 0); /* one ms remains */
     run(1000, 1000, 0, 1, 0); /* exact boundary */
     run(1000, 1001, 0, 1, 1); /* read dispatch after due */
