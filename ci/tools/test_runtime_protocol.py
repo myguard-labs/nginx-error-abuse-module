@@ -1849,10 +1849,10 @@ def coalesced_release(proc, inode, batch, peer, sockets=(), *, before_release=No
             peer,
             0.6,
         )
-        if select.select([client for client, _ in sockets], [], [], 0)[0]:
-            raise AssertionError("COALESCE parked GET readable before release")
         if before_release is not None:
             before_release()
+        if select.select([client for client, _ in sockets], [], [], 0)[0]:
+            raise AssertionError("COALESCE parked GET readable before release")
         batch.release.set()
         peer.wait(batch.sent, "COALESCE one write")
         return wait_until(
@@ -4234,6 +4234,7 @@ def deadline_owner(log, identity):
         re.finditer(r"EA_DEADLINE queue id=(\d+) ", log[: queued_match.start()])
     )
     start = queued_match.end()
+    oldest_ms = queues[0]["queued"]
     if previous:
         completed = list(
             re.finditer(rf"EA_DEADLINE complete id={previous[-1][1]} ", log)
@@ -4241,6 +4242,8 @@ def deadline_owner(log, identity):
         if len(completed) != 1:
             raise AssertionError("DEADLINE previous command did not settle uniquely")
         start = max(queued_match.end(), completed[0].end())
+        predecessor = deadline_rows(log[completed[0].start() :], "complete")[0]
+        oldest_ms = max(oldest_ms, predecessor["now"])
     if any(arm.start() < start for arm in owned):
         raise AssertionError("DEADLINE command armed before becoming oldest")
     stop = settled.start() if settled is not None else len(log)
@@ -4263,6 +4266,8 @@ def deadline_owner(log, identity):
     if queued["due"] - queued["queued"] != 1000:
         raise AssertionError("DEADLINE enqueue duration drift")
     for arm in arms:
+        if arm["now"] < oldest_ms:
+            raise AssertionError("DEADLINE command armed before becoming oldest")
         if (arm["queued"], arm["due"], arm["timer"]) != (
             queued["queued"],
             queued["due"],
@@ -4676,6 +4681,7 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None):
         if expiries:
             if (
                 expiries[0].start() < before
+                or int(expiries[0][3]) < dispatch["now"]
                 or coalesced_callbacks(log[after:before])
                 or states(log[after:before])
             ):
@@ -4804,6 +4810,10 @@ def deadline_release_prefix(proc, inode, batch, peer, log, identity, due):
                 "DEADLINE expiry settlement pending before prefix write"
             )
         deadline_classify_prefix_completion(snapshot, None, None, identity, due)
+        if inode is None:
+            raise AssertionError(
+                "DEADLINE missing established Redis socket before prefix write"
+            )
 
     try:
         return coalesced_release(
@@ -5015,6 +5025,7 @@ def deadline_teardown(
     abandoned_get=None,
     late_release=None,
     completed_callbacks=(),
+    completed_batches=(),
 ) -> None:
     def check():
         final = log()
@@ -5074,6 +5085,8 @@ def deadline_teardown(
         ] != list(completed_callbacks):
             raise AssertionError("DEADLINE shutdown changed completed callback ledger")
         if expected is None:
+            if access is not None:
+                coalesced_check_access(access(), completed_batches)
             return
         if drain_id is not None:
             coalesced_require_final_idle(final, drain_id)
@@ -5136,6 +5149,7 @@ def test_deadline_baseline(binary, module, root, port, case):
     evidence = []
     expected = []
     completed_callbacks = []
+    completed_batches = []
     completions = None
     posts = None
     inconclusive = None
@@ -5204,11 +5218,14 @@ http {{
                     "DEADLINE monotonic queue clock mismatch/late setup"
                 )
             inode = next(
-                f"socket:[{fields[9]}]"
-                for line in (proc / "net/tcp").read_text().splitlines()[1:]
-                if (fields := line.split())
-                and int(fields[2].split(":")[1], 16) == peer.port
-                and fields[3] == "01"
+                (
+                    f"socket:[{fields[9]}]"
+                    for line in (proc / "net/tcp").read_text().splitlines()[1:]
+                    if (fields := line.split())
+                    and int(fields[2].split(":")[1], 16) == peer.port
+                    and fields[3] == "01"
+                ),
+                None,
             )
             deadline_wait(queued["queued"] + 150)
             snapshot = log()
@@ -5465,6 +5482,7 @@ http {{
                 }
             )
             completed_callbacks.extend([*prefix_callbacks, suffix_callback])
+            completed_batches.append(batch)
             batch.ack.set()
         else:
             drain = int(re.findall(r"EA_DRAIN end id=(\d+)", log())[-1])
@@ -5537,6 +5555,7 @@ http {{
             ),
             late_release=late_release,
             completed_callbacks=completed_callbacks,
+            completed_batches=completed_batches,
         )
     print(f"OK: DEADLINE-BASELINE {case}", flush=True)
 

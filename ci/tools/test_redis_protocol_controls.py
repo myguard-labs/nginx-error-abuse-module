@@ -15,6 +15,7 @@ import threading
 import unittest
 from unittest import mock
 
+import test_runtime_protocol as protocol
 from test_redis_get_controls import command
 from test_runtime_get import Reply, block_key, digest, scripts, states
 from test_runtime_protocol import (
@@ -79,6 +80,257 @@ from test_runtime_protocol import (
 
 
 class DeadlineBaselineControls(unittest.TestCase):
+    def test_deadline_readable_stop_classifies_before_rejecting(self):
+        settled = self.connection_timeout_log()
+        for snapshot in (
+            settled,
+            settled.replace("now=1100", "now=1000"),
+            settled.replace("owner=1 due=1000 now=1100", "owner=2 due=1000 now=1100"),
+            settled.replace("null=1", "null=0"),
+            "",
+        ):
+            batch = CoalescedBatch([CoalescedFrame("get", "x", b"$-1\r\n")], 1)
+            client = mock.Mock()
+            calls = []
+
+            def classify(snapshot=snapshot, calls=calls):
+                calls.append("classify")
+                protocol.deadline_classify_prefix_completion(
+                    snapshot, None, None, 2, 1010
+                )
+
+            def readable(*_args, calls=calls, client=client):
+                calls.append("readable")
+                return [client], [], []
+
+            with (
+                mock.patch("test_runtime_protocol.os.kill") as kill,
+                mock.patch("pathlib.Path.read_text", return_value="State: T\n"),
+                mock.patch("test_runtime_protocol.select.select", side_effect=readable),
+                mock.patch("test_runtime_protocol.coalesced_receive_queue") as receive,
+            ):
+                if snapshot in (settled, settled.replace("now=1100", "now=1000")):
+                    with self.assertRaisesRegex(
+                        DeadlineInconclusive, "expired before prefix"
+                    ):
+                        coalesced_release(
+                            pathlib.Path("/proc/123"),
+                            "socket:[1]",
+                            batch,
+                            mock.Mock(),
+                            [(client, None)],
+                            before_release=classify,
+                        )
+                else:
+                    with self.assertRaises(AssertionError) as caught:
+                        coalesced_release(
+                            pathlib.Path("/proc/123"),
+                            "socket:[1]",
+                            batch,
+                            mock.Mock(),
+                            [(client, None)],
+                            before_release=classify,
+                        )
+                    self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+                self.assertEqual(
+                    calls, ["classify", "readable"] if not snapshot else ["classify"]
+                )
+                self.assertFalse(batch.release.is_set())
+                receive.assert_not_called()
+                self.assertEqual(
+                    kill.call_args_list,
+                    [mock.call(123, signal.SIGSTOP), mock.call(123, signal.SIGCONT)],
+                )
+
+    def test_deadline_success_handoff_clock_lower_bound(self):
+        queues = (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=2 queued=1 due=1001\n"
+        )
+        complete = "EA_DEADLINE complete id=1 queued=0 due=1000 now=500 null=0\n"
+        arm = "EA_DEADLINE arm owner=2 queued=1 due=1001 now=500 timer=1001\n"
+        for now in (500, 501, 1001, 1002):
+            deadline_owner(
+                queues
+                + complete
+                + arm.replace("now=500", f"now={now}").replace(
+                    "timer=1001", f"timer={max(1001, now)}"
+                ),
+                2,
+            )
+        for bad in (
+            arm.replace("now=500", "now=499"),
+            arm.replace("owner=2", "owner=1"),
+            arm.replace("timer=1001", "timer=1501"),
+        ):
+            with self.subTest(arm=bad), self.assertRaises(AssertionError):
+                deadline_owner(queues + complete + bad, 2)
+
+    def test_deadline_late_dispatch_expiry_clock_lower_bound(self):
+        head = "EA_DEADLINE queue id=2 queued=0 due=1000\nEA_DRAIN begin id=8 fd=10 now=1002\n"
+        end = "EA_DRAIN end id=8 fd=-1\n"
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1002\n"
+        completion = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1003 null=1\n"
+        for now in (1002, 1003):
+            with self.assertRaisesRegex(DeadlineInconclusive, "dispatched late"):
+                deadline_suffix_dispatch(
+                    head + end + expiry.replace("now=1002", f"now={now}") + completion,
+                    7,
+                    1000,
+                    2,
+                )
+        for bad in (
+            head + end + expiry.replace("now=1002", "now=1001") + completion,
+            head + end + expiry.replace("owner=2", "owner=3") + completion,
+            head + end + expiry + completion.replace("null=1", "null=0"),
+            head
+            + "EA_COALESCE get id=3 kind=0 failures=0\n"
+            + end
+            + expiry
+            + completion,
+            head
+            + "EA_GET state=read len=1 pos=1 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=24\n"
+            + end
+            + expiry
+            + completion,
+            head + end,
+        ):
+            with self.subTest(log=bad), self.assertRaises(AssertionError) as caught:
+                deadline_suffix_dispatch(bad, 7, 1000, 2)
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_completed_access_survives_later_inconclusive(self):
+        completed = CoalescedBatch([CoalescedFrame("get", "done", b"$-1\r\n")])
+        unfinished = CoalescedBatch(
+            [CoalescedFrame("record", "unfinished", b":1\r\n", status=404)]
+        )
+        for changed in (
+            ["done 200"],
+            ["done 200", "unfinished 404"],
+            ["done 200", "done 200"],
+            ["done 404"],
+            [],
+        ):
+            lines = ["done 200"]
+            nginx, peer = mock.Mock(), mock.Mock()
+            nginx.stop.side_effect = lambda changed=changed, lines=lines: (
+                lines.__setitem__(slice(None), changed)
+            )
+            with (
+                self.subTest(access=changed),
+                self.assertRaises(AssertionError) as caught,
+            ):
+                deadline_teardown(
+                    nginx,
+                    peer,
+                    lambda: "",
+                    None,
+                    inconclusive="unfinished record",
+                    access=lambda lines=lines: lines,
+                    batches=[completed, unfinished],
+                    completed_batches=[completed],
+                )
+            if changed in (["done 200"], ["done 200", "unfinished 404"]):
+                self.assertIsInstance(caught.exception, DeadlineInconclusive)
+            else:
+                self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+                self.assertIn("HTTP completion", str(caught.exception))
+        # Unfinished and unstarted batches need no HTTP row.
+        with self.assertRaises(DeadlineInconclusive):
+            deadline_teardown(
+                mock.Mock(),
+                mock.Mock(),
+                lambda: "",
+                None,
+                inconclusive="unfinished get",
+                access=list,
+                completed_batches=[],
+            )
+
+    def test_deadline_missing_socket_classifies_before_prefix(self):
+        settled = self.connection_timeout_log()
+        for snapshot in (
+            settled,
+            settled.replace("owner=1 due=1000 now=1100", "owner=2 due=1000 now=1100"),
+            settled.replace("null=1", "null=0"),
+            settled[: settled.index("EA_DEADLINE expiry")],
+        ):
+            peer, nginx = mock.Mock(), mock.Mock()
+            peer.port = 12345
+            nginx.process.pid = 122
+            batches = []
+            factory = CoalescedBatch
+
+            def batch(*args, factory=factory, batches=batches, **kwargs):
+                item = factory(*args, **kwargs)
+                batches.append(item)
+                return item
+
+            def read(path, *_args, snapshot=snapshot, **_kwargs):
+                if path.name == "children":
+                    return "123"
+                if path.name == "tcp":
+                    return "header\n"
+                if path.name == "status":
+                    return "State: T\n"
+                if path.name == "error.log":
+                    return snapshot
+                return ""
+
+            with (
+                self.subTest(log=snapshot),
+                mock.patch(
+                    "test_runtime_protocol.scripts", return_value=(b"check", b"record")
+                ),
+                mock.patch("test_runtime_protocol.CoalescedBatch", side_effect=batch),
+                mock.patch("test_runtime_protocol.CoalescedPeer", return_value=peer),
+                mock.patch("test_runtime_protocol.Nginx", return_value=nginx),
+                mock.patch("test_runtime_protocol.fetch"),
+                mock.patch("test_runtime_protocol.deadline_wait"),
+                mock.patch("test_runtime_protocol.time.monotonic", return_value=0.010),
+                mock.patch("test_runtime_protocol.os.kill"),
+                mock.patch("pathlib.Path.mkdir"),
+                mock.patch("pathlib.Path.write_text"),
+                mock.patch("pathlib.Path.read_text", autospec=True, side_effect=read),
+                mock.patch("test_runtime_protocol.coalesced_receive_queue") as receive,
+                mock.patch("test_runtime_protocol.deadline_teardown") as teardown,
+                mock.patch(
+                    "test_runtime_protocol.deadline_abandon_attempt",
+                    wraps=protocol.deadline_abandon_attempt,
+                ) as abandon,
+            ):
+                if snapshot == settled:
+                    protocol.test_deadline_baseline(
+                        pathlib.Path("nginx"),
+                        pathlib.Path("module"),
+                        pathlib.Path("/unused"),
+                        18968,
+                        "whole",
+                    )
+                    self.assertIn(
+                        "expired before prefix",
+                        teardown.call_args.kwargs["inconclusive"],
+                    )
+                    abandon.assert_called_once()
+                    self.assertTrue(batches[0].abandoned.is_set())
+                    self.assertFalse(batches[0].sent.is_set())
+                else:
+                    with self.assertRaises(AssertionError) as caught:
+                        protocol.test_deadline_baseline(
+                            pathlib.Path("nginx"),
+                            pathlib.Path("module"),
+                            pathlib.Path("/unused"),
+                            18968,
+                            "whole",
+                        )
+                    self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+                    abandon.assert_not_called()
+                    self.assertFalse(batches[0].release.is_set())
+                self.assertFalse(batches[1].queued.is_set())
+                self.assertFalse(batches[2].queued.is_set())
+                self.assertFalse(batches[1].release.is_set())
+                receive.assert_not_called()
+
     @staticmethod
     def log(now=850):
         return (
