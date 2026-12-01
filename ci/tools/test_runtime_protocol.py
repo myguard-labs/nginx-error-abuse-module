@@ -15,6 +15,7 @@ import dataclasses
 import io
 import itertools
 import json
+import math
 import os
 import pathlib
 import re
@@ -4562,11 +4563,16 @@ def deadline_observed_completion(
             ):
                 continue
             raise AssertionError("DEADLINE invalid abandoned command timer")
-        if not pending or (row["owner"], row["queued"], row["due"], row["timer"]) != (
-            pending[0]["id"],
-            pending[0]["queued"],
-            pending[0]["due"],
-            max(pending[0]["due"], row["now"]),
+        if (
+            not pending
+            or row["now"] < pending[0]["queued"]
+            or (row["owner"], row["queued"], row["due"], row["timer"])
+            != (
+                pending[0]["id"],
+                pending[0]["queued"],
+                pending[0]["due"],
+                max(pending[0]["due"], row["now"]),
+            )
         ):
             raise AssertionError("DEADLINE invalid abandoned command timer")
         owned_completions = [item for item in rows if item["id"] == row["owner"]]
@@ -4621,7 +4627,7 @@ def deadline_abandon_attempt(batch, log, identity, due):
     return identity, due
 
 
-def deadline_suffix_dispatch(log, prefix_drain, due, identity=None):
+def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=None):
     """Require the first new read dispatch, using its fresh native clock."""
     begins = list(re.finditer(r"EA_DRAIN begin id=(\d+) [^\n]*", log))
     suffix = next((row for row in begins if int(row[1]) > prefix_drain), None)
@@ -4651,6 +4657,9 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None):
     if clock is None:
         raise AssertionError("DEADLINE missing fresh suffix dispatch clock")
     dispatch = {"id": int(suffix[1]), "now": int(clock[1])}
+    # Native CLOCK_MONOTONIC samples truncate nanoseconds to whole ms.
+    if release_ms is not None and dispatch["now"] < math.floor(release_ms):
+        raise AssertionError("DEADLINE suffix dispatch preceded release")
     after, before = (
         deadline_read_bounds(log, dispatch["id"])
         if re.search(rf"EA_DRAIN end id={dispatch['id']} ", log)
@@ -4934,6 +4943,24 @@ def deadline_prefix_before_completion(segment, identity, due):
     return segment[:limit]
 
 
+def deadline_prefix_refresh(log, identity, drain):
+    """Attribute the watched owner's refresh to the selected prefix read."""
+    queued, _ = deadline_owner(log, identity)
+    after, before = deadline_read_bounds(log, drain["id"])
+    begin = re.search(rf"EA_DRAIN begin id={drain['id']} [^\n]*now=(\d+)", log)
+    arms = [
+        row
+        for row in deadline_rows(log[after:before], "arm")
+        if row["owner"] == identity
+    ]
+    if (
+        begin is None
+        or not arms
+        or any(arm["now"] < max(queued["queued"] + 150, int(begin[1])) for arm in arms)
+    ):
+        raise AssertionError("DEADLINE prefix refresh not attributable")
+
+
 def deadline_verify_prefix(
     full_log,
     offset,
@@ -5043,6 +5070,7 @@ def deadline_teardown(
     drain_id=None,
     abandoned=None,
     abandoned_get=None,
+    abandoned_record=None,
     late_release=None,
     completed_callbacks=(),
     completed_batches=(),
@@ -5063,7 +5091,11 @@ def deadline_teardown(
                 and rows[0]["null"] == 0
             ):
                 dispatch = deadline_suffix_dispatch(
-                    final, late_release["prefix_drain"], abandoned[1], abandoned[0]
+                    final,
+                    late_release["prefix_drain"],
+                    abandoned[1],
+                    abandoned[0],
+                    late_release.get("release_ms"),
                 )
                 deadline_completion(
                     final,
@@ -5082,6 +5114,7 @@ def deadline_teardown(
                             late_release["prefix_drain"],
                             abandoned[1],
                             abandoned[0],
+                            late_release.get("release_ms"),
                         )
                     except DeadlineInconclusive:
                         # The saved late release is still inconclusive after
@@ -5093,13 +5126,17 @@ def deadline_teardown(
                 deadline_observed_completion(
                     final, *abandoned, require_expiry_settlement=not read_local
                 )
-                if abandoned_get is not None:
-                    # Redis command IDs and HTTP connection IDs are separate.
-                    # Bind the callback to the suffix GET captured by the runner.
+                for kind, callback_id in (
+                    ("get", abandoned_get),
+                    ("record", abandoned_record),
+                ):
+                    if callback_id is None:
+                        continue
+                    # Command IDs and application callback IDs are separate.
                     callbacks = [
                         (match, row)
                         for match, row in coalesced_callback_rows(final)
-                        if row[0] == "get" and row[1] == abandoned_get
+                        if row[:2] == (kind, callback_id)
                     ]
                     completion = re.search(
                         rf"EA_DEADLINE complete id={abandoned[0]} [^\n]*", final
@@ -5110,10 +5147,14 @@ def deadline_teardown(
                         or completion is None
                         or callbacks[0][0].start() < completion.end()
                     ):
-                        raise AssertionError("DEADLINE abandoned GET callback mismatch")
+                        raise AssertionError(
+                            f"DEADLINE abandoned {kind.upper()} callback mismatch"
+                        )
         completed_kinds = {row[0] for row in completed_callbacks}
         if [
-            row for row in coalesced_callbacks(final) if row[0] in completed_kinds
+            row
+            for row in coalesced_callbacks(final)
+            if row[0] in completed_kinds and row[:2] != ("record", abandoned_record)
         ] != list(completed_callbacks):
             raise AssertionError("DEADLINE shutdown changed completed callback ledger")
         if expected is None:
@@ -5284,9 +5325,10 @@ http {{
                 else (
                     "record",
                     str(
-                        1
-                        + sum(
-                            row[0] == "record" for row in coalesced_callbacks(snapshot)
+                        next(
+                            row["id"]
+                            for row in reversed(record_states(snapshot))
+                            if row["where"] == "queue"
                         )
                     ),
                     2,
@@ -5328,14 +5370,12 @@ http {{
                 )
                 inconclusive = str(error)
                 break
-            queued, arms = deadline_owner(log(), identity)
+            queued, _ = deadline_owner(log(), identity)
             preceding_scripts = [
                 deadline_completion(log(), r["id"], False)
                 for r in deadline_rows(log(), "queue")
                 if frame.kind == "script" and r["id"] != identity
             ]
-            if arms[-1]["now"] < queued["queued"] + 150:
-                raise AssertionError("DEADLINE prefix refresh not attributable")
             if prefix["bytes"][-2:] != frame.wire[:1].hex():
                 raise AssertionError("DEADLINE consumed byte milestone mismatch")
             first = b"".join(item.wire for item in batch.frames[:-1])
@@ -5374,6 +5414,8 @@ http {{
                     due,
                     True,
                 )
+                if drain is not None:
+                    deadline_prefix_refresh(snapshot, identity, drain)
 
             # Hold the worker while the exact remaining bytes arrive. The
             # boundary target uses the original due time minus its allowance;
@@ -5458,6 +5500,7 @@ http {{
                 reason = release_reason or "DEADLINE whole release was late"
                 late_release = {
                     "prefix_drain": prefix_drain["id"],
+                    "release_ms": release,
                     "callback": suffix_callback,
                     "length": base["length"] + len(first) + len(frame.wire),
                 }
@@ -5476,7 +5519,7 @@ http {{
             )
             try:
                 dispatch = deadline_suffix_dispatch(
-                    log(), prefix_drain["id"], queued["due"], identity
+                    log(), prefix_drain["id"], queued["due"], identity, release
                 )
                 completion = deadline_completion(
                     log(),
@@ -5588,6 +5631,11 @@ http {{
             abandoned_get=(
                 suffix_callback[1]
                 if abandoned is not None and frame.kind == "get"
+                else None
+            ),
+            abandoned_record=(
+                suffix_callback[1]
+                if abandoned is not None and frame.kind == "record"
                 else None
             ),
             late_release=late_release,
