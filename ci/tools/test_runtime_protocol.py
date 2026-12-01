@@ -4524,6 +4524,10 @@ def deadline_connection_timeout(
             unfinished = True
         else:
             after, limit = deadline_read_bounds(log, int(begin[1]))
+        # A due yield breaks the native loop before another hiredis call.
+        # Even an open snapshot cannot settle NULL from that same read.
+        if re.search(r"EA_DRAIN yield[^\n]*", log[after : anchor.start()]):
+            raise AssertionError("DEADLINE read-local settlement after due yield")
         deadline_late_completion(log, owner, owner_due, after, limit, int(begin[2]))
         start = anchor.start()
         if any(match.end() > limit for match in completions if match.start() >= start):
@@ -4679,6 +4683,14 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=N
             for arm in deadline_rows(log[: suffix.start()], "arm")
         ):
             raise AssertionError("DEADLINE prefix refresh followed suffix dispatch")
+        prefix_begin = re.search(rf"EA_DRAIN begin id={prefix_drain} [^\n]*", log)
+        if prefix_begin is not None and prefix_end is not None:
+            prefix_yields = re.finditer(
+                rf"EA_DRAIN yield id={prefix_drain} owner=\d+ due=\d+ now=(\d+)",
+                log[prefix_begin.end() : prefix_end.start()],
+            )
+            if any(int(row[1]) > dispatch["now"] for row in prefix_yields):
+                raise AssertionError("DEADLINE prefix yield followed suffix dispatch")
         # Native CLOCK_MONOTONIC samples truncate nanoseconds to whole ms.
         if release_ms is not None and dispatch["now"] < math.floor(release_ms):
             raise AssertionError("DEADLINE suffix dispatch preceded release")
@@ -5080,11 +5092,25 @@ def deadline_prefix_before_completion(segment, identity, due):
 def deadline_prefix_yield(log, drain):
     """Check a yield after any consumed prefix, without requiring settlement yet."""
     after, before = deadline_read_bounds(log, drain["id"])
+    begin = re.search(rf"EA_DRAIN begin id={drain['id']} [^\n]*", log)
+    clock = re.search(r" now=(\d+)(?:\s|$)", begin[0])
+    entered = log[: begin.start()]
+    completed_at_entry = {row["id"] for row in deadline_rows(entered, "complete")}
+    pending_at_entry = [
+        row
+        for row in deadline_rows(entered, "queue")
+        if row["id"] not in completed_at_entry
+    ]
+    if (
+        clock is not None
+        and pending_at_entry
+        and int(clock[1]) >= pending_at_entry[0]["due"]
+        and (states(log[after:before]) or coalesced_callbacks(log[after:before]))
+    ):
+        raise AssertionError("DEADLINE prefix reader entered at or after oldest due")
     yields = list(re.finditer(r"EA_DRAIN yield[^\n]*", log[after:before]))
     if not yields:
         return
-    begin = re.search(rf"EA_DRAIN begin id={drain['id']} [^\n]*", log)
-    clock = re.search(r" now=(\d+)(?:\s|$)", begin[0])
     row = re.fullmatch(
         rf"EA_DRAIN yield id={drain['id']} owner=(\d+) due=(\d+) now=(\d+)",
         yields[0][0],
@@ -5335,6 +5361,17 @@ def deadline_teardown(
                     late_release["length"],
                 )
                 deadline_observed_completion(final, *abandoned)
+                keys = ("id", "queued", "due")
+                if [
+                    tuple(row.get(key) for key in keys)
+                    for row in deadline_rows(final, "queue")
+                ] != [
+                    tuple(row.get(key) for key in keys)
+                    for row in deadline_rows(final, "complete")
+                ]:
+                    raise AssertionError(
+                        "DEADLINE saved successful queue ledger changed"
+                    )
                 callback = late_release["callback"]
                 if [
                     row for row in coalesced_callbacks(final) if row[:2] == callback[:2]
