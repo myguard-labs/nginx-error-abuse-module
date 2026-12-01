@@ -80,6 +80,340 @@ from test_runtime_protocol import (
 
 
 class DeadlineBaselineControls(unittest.TestCase):
+    def test_deadline_suffix_timeout_belongs_to_selected_drain(self):
+        queues = (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=2 queued=1 due=1001\n"
+            "EA_DEADLINE arm owner=1 queued=0 due=1000 now=1 timer=1000\n"
+        )
+        owner = "EA_DEADLINE complete id=1 queued=0 due=1000 now=999 null=0\n"
+        younger_arm = "EA_DEADLINE arm owner=2 queued=1 due=1001 now=999 timer=1001\n"
+        begin = "EA_DRAIN begin id=8 fd=10 now=999\n"
+        end = "EA_DRAIN end id=8 fd=-1\n"
+        older_null = owner.replace("now=999 null=0", "now=1000 null=1")
+        younger_null = "EA_DEADLINE complete id=2 queued=1 due=1001 now=1000 null=1\n"
+        # A younger NULL can precede its own due when the older owner expires.
+        valid = (
+            queues
+            + begin
+            + older_null
+            + younger_arm.replace("now=999", "now=1000")
+            + younger_null
+            + end
+        )
+        with self.assertRaises(DeadlineInconclusive):
+            deadline_completion(valid, 2, False, {"id": 8, "now": 999})
+        wrong_drain = (
+            queues
+            + begin
+            + end
+            + begin.replace("id=8", "id=9").replace("now=999", "now=1000")
+            + older_null
+            + younger_arm.replace("now=999", "now=1000")
+            + younger_null
+            + end.replace("id=8", "id=9")
+        )
+        for bad, dispatch in (
+            (wrong_drain, {"id": 8, "now": 999}),
+            (valid, {"id": 8, "now": 1001}),
+            (queues + older_null + younger_null + begin + end, {"id": 8, "now": 999}),
+            (valid.replace(end, "EA_DRAIN end id=9 fd=-1\n"), {"id": 8, "now": 999}),
+        ):
+            with (
+                self.subTest(log=bad, dispatch=dispatch),
+                self.assertRaises(AssertionError) as caught,
+            ):
+                deadline_completion(bad, 2, False, dispatch)
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+        late = (
+            queues
+            + owner
+            + younger_arm
+            + begin
+            + younger_null.replace("now=1000", "now=1001")
+            + end
+        )
+        with self.assertRaises(DeadlineInconclusive):
+            deadline_completion(late, 2, False, {"id": 8, "now": 999})
+
+    def test_deadline_abandon_rejects_all_queue_duration_drift(self):
+        valid = self.connection_timeout_log()
+        deadline_observed_completion(valid, 2, 1010, require_expiry_settlement=True)
+        protocol.deadline_connection_timeout(valid, 2, 1010)
+        for bad, identity, due in (
+            (
+                valid.replace("due=1000", "due=1100").replace(
+                    "timer=1000", "timer=1100"
+                ),
+                2,
+                1010,
+            ),
+            (valid.replace("due=1010", "due=1110"), 2, 1110),
+            (
+                (
+                    "EA_DEADLINE queue id=9 queued=0 due=1100\n"
+                    "EA_DEADLINE complete id=9 queued=0 due=1100 now=1 null=0\n"
+                )
+                + valid,
+                2,
+                1010,
+            ),
+            (valid + "EA_DEADLINE queue id=3 queued=1100 due=2200\n", 2, 1010),
+            (
+                (
+                    "EA_DEADLINE queue id=1 queued=0 due=1100\n"
+                    "EA_DEADLINE arm owner=1 queued=0 due=1100 now=1 timer=1100\n"
+                    "EA_DEADLINE expiry owner=1 due=1100 now=1100\n"
+                    "EA_DEADLINE complete id=1 queued=0 due=1100 now=1100 null=1\n"
+                ),
+                1,
+                1100,
+            ),
+        ):
+            with self.subTest(log=bad):
+                with self.assertRaisesRegex(AssertionError, "duration drift"):
+                    deadline_observed_completion(
+                        bad, identity, due, require_expiry_settlement=True
+                    )
+                with self.assertRaisesRegex(AssertionError, "duration drift"):
+                    protocol.deadline_connection_timeout(bad, identity, due)
+        handoff = (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE arm owner=1 queued=0 due=1000 now=1 timer=1000\n"
+            "EA_DEADLINE queue id=2 queued=1 due=1001\n"
+            "EA_DEADLINE complete id=1 queued=0 due=1000 now=500 null=0\n"
+            "EA_DEADLINE arm owner=2 queued=1 due=1001 now=500 timer=1001\n"
+            "EA_DEADLINE complete id=2 queued=1 due=1001 now=999 null=0\n"
+        )
+        deadline_observed_completion(handoff, 2, 1001)
+
+    def test_deadline_predecessor_arm_completion_and_expiry_clock(self):
+        valid = self.connection_timeout_log().replace("now=1100", "now=1000")
+        for now in (999, 1000):
+            log = valid.replace("now=10 timer=1000", f"now={now} timer=1000")
+            deadline_observed_completion(log, 2, 1010, require_expiry_settlement=True)
+        bad = valid.replace("now=10 timer=1000", "now=1100 timer=1100")
+        with self.assertRaisesRegex(
+            AssertionError, "invalid abandoned command settlement"
+        ):
+            deadline_observed_completion(bad, 2, 1010, require_expiry_settlement=True)
+        # A forward callback does not rescue an expiry sampled before its arm.
+        backwards_expiry = bad.replace("now=1000 null=1", "now=1100 null=1")
+        with self.assertRaisesRegex(
+            AssertionError, "invalid abandoned command settlement"
+        ):
+            protocol.deadline_connection_timeout(backwards_expiry, 2, 1010)
+        handoff = (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=2 queued=1 due=1001\n"
+            "EA_DEADLINE arm owner=1 queued=0 due=1000 now=500 timer=1000\n"
+            "EA_DEADLINE complete id=1 queued=0 due=1000 now=499 null=0\n"
+            "EA_DEADLINE arm owner=2 queued=1 due=1001 now=500 timer=1001\n"
+            "EA_DEADLINE complete id=2 queued=1 due=1001 now=999 null=0\n"
+        )
+        with self.assertRaisesRegex(
+            AssertionError, "invalid abandoned command settlement"
+        ):
+            deadline_observed_completion(handoff, 2, 1001)
+        deadline_observed_completion(handoff.replace("now=499", "now=500"), 2, 1001)
+
+    def test_deadline_teardown_late_null_validates_saved_suffix(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        prefix = "EA_DRAIN begin id=7 fd=10 now=150\nEA_DRAIN end id=7 fd=10\n"
+        begin = "EA_DRAIN begin id=8 fd=10 now=1000\n"
+        end = "EA_DRAIN end id=8 fd=-1\n"
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1001\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
+        reader = (
+            "EA_GET state=read len=1 pos=1 task=0 "
+            "pending=0 tokens=0 parked=0 timer=1 bytes=24\n"
+        )
+        late = {"prefix_drain": 7, "callback": ("get", "3", 4, 0), "length": 5}
+        valid = queue + prefix + begin + end + expiry + complete
+        for log in (
+            valid,
+            queue + prefix + expiry + complete,
+            queue + prefix + expiry + complete + begin + end,
+        ):
+            with self.assertRaises(DeadlineInconclusive):
+                deadline_teardown(
+                    mock.Mock(),
+                    mock.Mock(),
+                    lambda log=log: log,
+                    None,
+                    inconclusive="late",
+                    abandoned=(2, 1000),
+                    late_release=late,
+                )
+        for bad in (
+            queue + prefix + begin + reader + end + expiry + complete,
+            queue
+            + prefix
+            + begin
+            + "EA_COALESCE get id=3 kind=0 failures=0\n"
+            + end
+            + expiry
+            + complete,
+            valid.replace("owner=2 due=1000", "owner=3 due=1000"),
+            valid.replace("now=1001 null=1", "now=1000 null=0"),
+            valid.replace("now=1001", "now=999"),
+        ):
+            with self.subTest(log=bad), self.assertRaises(AssertionError) as caught:
+                deadline_teardown(
+                    mock.Mock(),
+                    mock.Mock(),
+                    lambda bad=bad: bad,
+                    None,
+                    inconclusive="late",
+                    abandoned=(2, 1000),
+                    late_release=late,
+                )
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_old_enqueue_classifies_without_prefix_write(self):
+        settled = self.connection_timeout_log()
+        for snapshot, now, valid in (
+            (settled, 1.1, True),
+            (settled, 1.101, True),
+            (settled, 0.0, False),
+            (settled.replace("owner=1 due=1000", "owner=2 due=1000"), 1.1, False),
+            (settled.replace("null=1", "null=0"), 1.1, False),
+            (settled[: settled.index("EA_DEADLINE expiry")], 1.1, False),
+            (settled.replace("due=1010", "due=1110"), 1.1, False),
+        ):
+            peer, nginx = mock.Mock(), mock.Mock()
+            peer.port = 12345
+            nginx.process.pid = 122
+            batches = []
+            factory = CoalescedBatch
+
+            def batch(*args, batches=batches, factory=factory, **kwargs):
+                item = factory(*args, **kwargs)
+                batches.append(item)
+                return item
+
+            def read(path, *_args, snapshot=snapshot, **_kwargs):
+                return {
+                    "children": "123",
+                    "tcp": "header\n",
+                    "status": "State: T\n",
+                    "error.log": snapshot,
+                }.get(path.name, "")
+
+            with (
+                self.subTest(now=now, log=snapshot),
+                mock.patch(
+                    "test_runtime_protocol.scripts", return_value=(b"check", b"record")
+                ),
+                mock.patch("test_runtime_protocol.CoalescedBatch", side_effect=batch),
+                mock.patch("test_runtime_protocol.CoalescedPeer", return_value=peer),
+                mock.patch("test_runtime_protocol.Nginx", return_value=nginx),
+                mock.patch("test_runtime_protocol.fetch"),
+                mock.patch("test_runtime_protocol.deadline_wait"),
+                mock.patch("test_runtime_protocol.time.monotonic", return_value=now),
+                mock.patch("test_runtime_protocol.os.kill"),
+                mock.patch("pathlib.Path.mkdir"),
+                mock.patch("pathlib.Path.write_text"),
+                mock.patch("pathlib.Path.read_text", autospec=True, side_effect=read),
+                mock.patch("test_runtime_protocol.coalesced_receive_queue") as receive,
+                mock.patch("test_runtime_protocol.deadline_teardown") as teardown,
+            ):
+                args = (
+                    pathlib.Path("nginx"),
+                    pathlib.Path("module"),
+                    pathlib.Path("/unused"),
+                    18968,
+                    "whole",
+                )
+                if valid:
+                    protocol.test_deadline_baseline(*args)
+                    self.assertIn(
+                        "expired before prefix",
+                        teardown.call_args.kwargs["inconclusive"],
+                    )
+                    self.assertTrue(batches[0].abandoned.is_set())
+                else:
+                    with self.assertRaises(AssertionError):
+                        protocol.test_deadline_baseline(*args)
+                    self.assertFalse(batches[0].release.is_set())
+                self.assertFalse(batches[0].sent.is_set())
+                self.assertFalse(batches[1].release.is_set())
+                receive.assert_not_called()
+
+    def test_deadline_enqueue_age_boundary_and_pending_settlement(self):
+        settled = self.connection_timeout_log()
+        for age in (199, 200):
+            snapshot = settled[: settled.index("EA_DEADLINE expiry")]
+            batch = CoalescedBatch([CoalescedFrame("get", "x", b"$-1\r\n")], 1)
+            with (
+                self.subTest(age=age),
+                mock.patch(
+                    "test_runtime_protocol.time.monotonic",
+                    return_value=(10 + age) / 1000,
+                ),
+                mock.patch("test_runtime_protocol.os.kill"),
+                mock.patch("pathlib.Path.read_text", return_value="State: T\n"),
+                mock.patch(
+                    "test_runtime_protocol.coalesced_receive_queue",
+                    return_value={"queued": 1},
+                ) as receive,
+            ):
+                args = (
+                    pathlib.Path("/proc/123"),
+                    "socket:[1]",
+                    batch,
+                    mock.Mock(),
+                    lambda snapshot=snapshot: snapshot,
+                    2,
+                    1010,
+                )
+                if age < 200:
+                    self.assertEqual(
+                        deadline_release_prefix(*args, queue_age=age), {"queued": 1}
+                    )
+                    receive.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(
+                        AssertionError, "clock mismatch/late setup"
+                    ):
+                        deadline_release_prefix(*args, queue_age=age)
+                    receive.assert_not_called()
+                    self.assertFalse(batch.release.is_set())
+        for initial in (
+            settled[: settled.index("EA_DEADLINE complete")],
+            settled[: settled.rindex("EA_DEADLINE complete")],
+        ):
+            current = [initial]
+            batch = CoalescedBatch([CoalescedFrame("get", "x", b"$-1\r\n")], 1)
+            signals = []
+
+            def kill(_pid, sig, current=current, signals=signals):
+                signals.append(sig)
+                if sig == signal.SIGCONT:
+                    current[0] = settled
+
+            with (
+                self.subTest(initial=initial),
+                mock.patch("test_runtime_protocol.time.monotonic", return_value=1.1),
+                mock.patch("test_runtime_protocol.os.kill", side_effect=kill),
+                mock.patch("pathlib.Path.read_text", return_value="State: T\n"),
+                mock.patch("test_runtime_protocol.coalesced_receive_queue") as receive,
+                self.assertRaisesRegex(DeadlineInconclusive, "expired before prefix"),
+            ):
+                deadline_release_prefix(
+                    pathlib.Path("/proc/123"),
+                    "socket:[1]",
+                    batch,
+                    mock.Mock(),
+                    lambda current=current: current[0],
+                    2,
+                    1010,
+                    queue_age=1090,
+                )
+            self.assertEqual(signals, [signal.SIGSTOP, signal.SIGCONT])
+            receive.assert_not_called()
+            self.assertFalse(batch.release.is_set())
+
     def test_deadline_readable_stop_classifies_before_rejecting(self):
         settled = self.connection_timeout_log()
         for snapshot in (
@@ -344,11 +678,11 @@ class DeadlineBaselineControls(unittest.TestCase):
     def test_deadline_handoff_clock_monotonic(self):
         queues = (
             "EA_DEADLINE queue id=1 queued=0 due=1000\n"
-            "EA_DEADLINE queue id=2 queued=1 due=2000\n"
+            "EA_DEADLINE queue id=2 queued=1 due=1001\n"
         )
         predecessor = "EA_DEADLINE complete id=1 queued=0 due=1000 now=999 null=0\n"
-        arm = "EA_DEADLINE arm owner=2 queued=1 due=2000 now=999 timer=2000\n"
-        completion = "EA_DEADLINE complete id=2 queued=1 due=2000 now=1500 null=0\n"
+        arm = "EA_DEADLINE arm owner=2 queued=1 due=1001 now=999 timer=1001\n"
+        completion = "EA_DEADLINE complete id=2 queued=1 due=1001 now=1000 null=0\n"
         for now in (999, 1000):  # Equal samples and forward handoff are valid.
             deadline_observed_completion(
                 queues
@@ -356,7 +690,7 @@ class DeadlineBaselineControls(unittest.TestCase):
                 + arm.replace("now=999", f"now={now}")
                 + completion,
                 2,
-                2000,
+                1001,
             )
         for now in (0, 900, 998):
             with (
@@ -371,11 +705,11 @@ class DeadlineBaselineControls(unittest.TestCase):
                     + arm.replace("now=999", f"now={now}")
                     + completion,
                     2,
-                    2000,
+                    1001,
                 )
         with self.assertRaisesRegex(AssertionError, "invalid abandoned command timer"):
             deadline_observed_completion(
-                queues + arm + predecessor + completion, 2, 2000
+                queues + arm + predecessor + completion, 2, 1001
             )
 
     def test_deadline_late_timer_rejects_reader_state(self):
@@ -636,15 +970,15 @@ class DeadlineBaselineControls(unittest.TestCase):
     def test_abandoned_completion_rejects_premature_arm_and_early_expiry(self):
         predecessor = (
             "EA_DEADLINE queue id=1 queued=0 due=1000\n"
-            "EA_DEADLINE queue id=2 queued=1 due=2000\n"
+            "EA_DEADLINE queue id=2 queued=1 due=1001\n"
         )
-        arm = "EA_DEADLINE arm owner=2 queued=1 due=2000 now=900 timer=2000\n"
+        arm = "EA_DEADLINE arm owner=2 queued=1 due=1001 now=900 timer=1001\n"
         settled = (
             "EA_DEADLINE complete id=1 queued=0 due=1000 now=1000 null=1\n"
-            "EA_DEADLINE complete id=2 queued=1 due=2000 now=1500 null=0\n"
+            "EA_DEADLINE complete id=2 queued=1 due=1001 now=1000 null=0\n"
         )
         with self.assertRaisesRegex(AssertionError, "invalid abandoned command timer"):
-            deadline_observed_completion(predecessor + arm + settled, 2, 2000)
+            deadline_observed_completion(predecessor + arm + settled, 2, 1001)
         deadline_observed_completion(
             predecessor
             + settled[: settled.index("\n") + 1].replace(
@@ -653,7 +987,7 @@ class DeadlineBaselineControls(unittest.TestCase):
             + arm.replace("now=900", "now=999")
             + settled[settled.index("\n") + 1 :],
             2,
-            2000,
+            1001,
         )
 
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"

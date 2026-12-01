@@ -4294,6 +4294,14 @@ def deadline_completion(
     if complete[0]["null"]:
         if dispatch is not None and dispatch["now"] < queued["due"]:
             after, before = deadline_read_bounds(log, dispatch["id"])
+            settlement = re.search(rf"EA_DEADLINE complete id={identity} [^\n]*", log)
+            if (
+                settlement is None
+                or settlement.start() < after
+                or settlement.end() > before
+                or row["now"] < dispatch["now"]
+            ):
+                raise AssertionError("DEADLINE timeout completion outside suffix read")
             if row["now"] < queued["due"]:
                 deadline_connection_timeout(
                     log, identity, queued["due"], read_local=True
@@ -4433,6 +4441,9 @@ def deadline_connection_timeout(
     log, identity, due, read_local=False, allow_pending=False
 ):
     """Validate the oldest owner's timer/read timeout and its FIFO NULL drain."""
+    queues = deadline_rows(log, "queue")
+    if any(row["due"] - row["queued"] != 1000 for row in queues):
+        raise AssertionError("DEADLINE enqueue duration drift")
     expiries = deadline_expiries(log)
     limit = len(log)
     unfinished = False
@@ -4490,6 +4501,9 @@ def deadline_connection_timeout(
         owner, owner_due, now = map(int, anchor.groups())
         start = anchor.end()
     before = log[: anchor.start()]
+    owner_arms = [row for row in deadline_rows(before, "arm") if row["owner"] == owner]
+    if owner_arms and now < max(owner_arms[-1]["now"], owner_arms[-1]["timer"]):
+        raise AssertionError("DEADLINE invalid abandoned command settlement")
     settled = {row["id"] for row in deadline_rows(before, "complete")}
     pending = [
         row for row in deadline_rows(before, "queue") if row["id"] not in settled
@@ -4521,10 +4535,11 @@ def deadline_observed_completion(
     queues = deadline_rows(log, "queue")
     rows = deadline_rows(log, "complete")
     active = [row for row in queues if row["id"] == identity]
+    if any(row["due"] - row["queued"] != 1000 for row in queues):
+        raise AssertionError("DEADLINE enqueue duration drift")
     if len(active) != 1 or active[0]["due"] != due:
         raise AssertionError("DEADLINE invalid abandoned command settlement")
     queued_match = re.search(r"EA_DEADLINE queue id=\d+ ", log)
-    settled = re.search(rf"EA_DEADLINE complete id={identity} ", log)
     for match in DEADLINE_ROW.finditer(log, queued_match.end()):
         if match[1] != "arm":
             continue
@@ -4554,10 +4569,9 @@ def deadline_observed_completion(
             max(pending[0]["due"], row["now"]),
         ):
             raise AssertionError("DEADLINE invalid abandoned command timer")
-        if settled is not None and row["owner"] == identity:
-            complete = deadline_rows(log[settled.start() :], "complete")[0]
-            if row["now"] > complete["now"]:
-                raise AssertionError("DEADLINE invalid abandoned command settlement")
+        owned_completions = [item for item in rows if item["id"] == row["owner"]]
+        if any(row["now"] > complete["now"] for complete in owned_completions):
+            raise AssertionError("DEADLINE invalid abandoned command settlement")
     # This fixture has one connection: its first NULL abandons every queued
     # peer. A partial log may still be waiting for those peers' NULL callbacks.
     null_seen = False
@@ -4798,11 +4812,15 @@ def deadline_wait_prefix_settlement(log, peer, prefix_drain, identity, due):
     )
 
 
-def deadline_release_prefix(proc, inode, batch, peer, log, identity, due):
+def deadline_release_prefix(
+    proc, inode, batch, peer, log, identity, due, *, queue_age=None
+):
     """Classify an expired connection at the stop barrier before writing bytes."""
 
     def before_release():
         snapshot = log()
+        if queue_age is not None and queue_age < 0:
+            raise AssertionError("DEADLINE monotonic queue clock mismatch/late setup")
         if deadline_expiries(snapshot) and not any(
             row["id"] == identity for row in deadline_rows(snapshot, "complete")
         ):
@@ -4810,6 +4828,8 @@ def deadline_release_prefix(proc, inode, batch, peer, log, identity, due):
                 "DEADLINE expiry settlement pending before prefix write"
             )
         deadline_classify_prefix_completion(snapshot, None, None, identity, due)
+        if queue_age is not None and queue_age >= 200:
+            raise AssertionError("DEADLINE monotonic queue clock mismatch/late setup")
         if inode is None:
             raise AssertionError(
                 "DEADLINE missing established Redis socket before prefix write"
@@ -5055,6 +5075,18 @@ def deadline_teardown(
                 )
                 deadline_observed_completion(final, *abandoned)
             else:
+                if late_release is not None:
+                    try:
+                        deadline_suffix_dispatch(
+                            final,
+                            late_release["prefix_drain"],
+                            abandoned[1],
+                            abandoned[0],
+                        )
+                    except DeadlineInconclusive:
+                        # The saved late release is still inconclusive after
+                        # its observed read/expiry path passes strict checks.
+                        pass
                 read_local = not deadline_expiries(
                     final
                 ) and deadline_read_local_timeout(final, *abandoned)
@@ -5212,11 +5244,9 @@ http {{
             ids = [r["id"] for r in deadline_rows(log(), "queue")]
             identity = ids[-1]
             queued = deadline_rows(log(), "queue")[-1]
-            # Nginx and Python must use the same monotonic clock domain.
-            if not 0 <= time.monotonic() * 1000 - queued["queued"] < 200:
-                raise AssertionError(
-                    "DEADLINE monotonic queue clock mismatch/late setup"
-                )
+            # Preserve the setup clock sample while classifying settlement
+            # at the stop barrier before rejecting a stale enqueue.
+            queue_age = time.monotonic() * 1000 - queued["queued"]
             inode = next(
                 (
                     f"socket:[{fields[9]}]"
@@ -5280,7 +5310,14 @@ http {{
 
             try:
                 receive = deadline_release_prefix(
-                    proc, inode, batch, peer, log, identity, queued["due"]
+                    proc,
+                    inode,
+                    batch,
+                    peer,
+                    log,
+                    identity,
+                    queued["due"],
+                    queue_age=queue_age,
                 )
                 prefix = wait_until(
                     prefix_consumed, "DEADLINE consumed prefix missing", peer, 0.5
