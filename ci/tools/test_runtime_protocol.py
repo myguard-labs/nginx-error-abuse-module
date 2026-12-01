@@ -2637,7 +2637,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
             deadline_suffix_dispatch(log(999), 7, 1000), {"id": 8, "now": 999}
         )
         for now in (1000, 1001):
-            with self.assertRaisesRegex(DeadlineInconclusive, "dispatched late"):
+            with self.assertRaisesRegex(AssertionError, "missing read-loop due yield"):
                 deadline_suffix_dispatch(
                     "EA_DEADLINE queue id=2 queued=0 due=1000\n"
                     + log(now)
@@ -2703,12 +2703,12 @@ class CoalescedBoundaryControls(unittest.TestCase):
 
     def test_deadline_due_read_yields_to_timer(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
-        begin = "EA_DRAIN begin id=8 fd=10 now=1000\n"
+        begin = "EA_DRAIN begin id=8 fd=10 now=1000\nEA_DRAIN yield id=8 owner=2 due=1000 now=1000\n"
         end = "EA_DRAIN end id=8 fd=-1\n"
         expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
         complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1000 null=1\n"
         valid = queue + begin + end + expiry + complete
-        with self.assertRaisesRegex(DeadlineInconclusive, "dispatched late"):
+        with self.assertRaisesRegex(DeadlineInconclusive, "read loop reached due"):
             deadline_suffix_dispatch(valid, 7, 1000, 2)
         for invalid in (
             valid.replace(complete, ""),
@@ -2801,13 +2801,24 @@ class CoalescedBoundaryControls(unittest.TestCase):
             )
 
     def test_deadline_late_read_requires_null_settlement(self):
-        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
-        suffix = "EA_DRAIN begin id=8 fd=10 now=1001\n"
-        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
-        with self.assertRaisesRegex(DeadlineInconclusive, "dispatched late"):
-            deadline_suffix_dispatch(
-                queue + suffix + complete + "EA_DRAIN end id=8 fd=-1\n", 7, 1000, 2
+        def check(log, prefix_drain, due, identity):
+            dispatch = deadline_suffix_dispatch(log, prefix_drain, due, identity)
+            deadline_late_completion(
+                log,
+                identity,
+                due,
+                *deadline_read_bounds(log, dispatch["id"]),
+                dispatch["now"],
             )
+            return dispatch
+
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        suffix = "EA_DRAIN begin id=8 fd=10 now=999\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
+        self.assertEqual(
+            check(queue + suffix + complete + "EA_DRAIN end id=8 fd=-1\n", 7, 1000, 2),
+            {"id": 8, "now": 999},
+        )
         for invalid in (
             complete.replace("null=1", "null=0"),
             complete.replace("queued=0", "queued=1"),
@@ -2816,14 +2827,14 @@ class CoalescedBoundaryControls(unittest.TestCase):
             complete + complete,
         ):
             with self.assertRaisesRegex(AssertionError, "invalid late timeout"):
-                deadline_suffix_dispatch(
+                check(
                     queue + suffix + invalid + "EA_DRAIN end id=8 fd=-1\n", 7, 1000, 2
                 )
         with self.assertRaisesRegex(AssertionError, "invalid late timeout"):
-            deadline_suffix_dispatch(
+            check(
                 queue
-                + "EA_DRAIN begin id=8 fd=10 now=1002\n"
-                + complete
+                + "EA_DRAIN begin id=8 fd=10 now=999\n"
+                + complete.replace("now=1001", "now=998")
                 + "EA_DRAIN end id=8 fd=-1\n",
                 7,
                 1000,
@@ -2874,16 +2885,29 @@ class CoalescedBoundaryControls(unittest.TestCase):
             deadline_completion(queues + foreign + correct, 2, False)
 
     def test_deadline_late_read_settlement_stays_in_drain(self):
+        def check(log, prefix_drain, due, identity):
+            dispatch = deadline_suffix_dispatch(log, prefix_drain, due, identity)
+            deadline_late_completion(
+                log,
+                identity,
+                due,
+                *deadline_read_bounds(log, dispatch["id"]),
+                dispatch["now"],
+            )
+            return dispatch
+
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
-        begin = "EA_DRAIN begin id=8 fd=10 now=1001\n"
+        begin = "EA_DRAIN begin id=8 fd=10 now=999\n"
         end = "EA_DRAIN end id=8 fd=-1\n"
         completion = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1002 null=1\n"
-        with self.assertRaisesRegex(DeadlineInconclusive, "dispatched late"):
-            deadline_suffix_dispatch(queue + begin + completion + end, 7, 1000, 2)
+        self.assertEqual(
+            check(queue + begin + completion + end, 7, 1000, 2),
+            {"id": 8, "now": 999},
+        )
         with self.assertRaisesRegex(AssertionError, "invalid late timeout"):
-            deadline_suffix_dispatch(queue + begin + end + completion, 7, 1000, 2)
+            check(queue + begin + end + completion, 7, 1000, 2)
         with self.assertRaisesRegex(AssertionError, "read did not finish"):
-            deadline_suffix_dispatch(queue + begin + completion, 7, 1000, 2)
+            check(queue + begin + completion, 7, 1000, 2)
         self.assertFalse(deadline_attempt_settled(queue + begin + completion, 7, 2))
         self.assertTrue(
             deadline_attempt_settled(queue + begin + completion + end, 7, 2)
@@ -3154,7 +3178,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
         reader = "EA_GET state=read len=1 pos=1 task=0 pending=1 tokens=1 parked=1 timer=1 bytes=24\n"
         prefix = states(reader)[0]
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
-        begin = "EA_DRAIN begin id=7 fd=10 now=990\n"
+        begin = "EA_DRAIN begin id=7 fd=10 now=990\nEA_DEADLINE arm owner=2 queued=0 due=1000 now=990 timer=1000\n"
         end = "EA_DRAIN end id=7 fd=-1\n"
         expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
         complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1000 null=1\n"
@@ -3309,7 +3333,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
 
     def test_deadline_prefix_snapshot_race(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
-        begin = "EA_DRAIN begin id=7 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=990\n"
+        begin = "EA_DRAIN begin id=7 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=990\nEA_DEADLINE arm owner=2 queued=0 due=1000 now=990 timer=1000\n"
         reader = "EA_GET state=read len=1 pos=1 task=0 pending=1 tokens=1 parked=1 timer=1 bytes=24\n"
         end = (
             "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
@@ -3369,7 +3393,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
 
     def test_deadline_prefix_barrier_accepts_only_valid_expiry_settlement(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
-        drain = "EA_DRAIN begin id=7 fd=10 now=990\nEA_DRAIN end id=7 fd=-1\n"
+        drain = "EA_DRAIN begin id=7 fd=10 now=990\nEA_DEADLINE arm owner=2 queued=0 due=1000 now=990 timer=1000\nEA_DRAIN end id=7 fd=-1\n"
         expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1001\n"
         complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
         self.assertTrue(
@@ -4636,6 +4660,14 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=N
     expiry = next(
         (row for row in deadline_expiries(log) if row.start() >= offset), None
     )
+    if suffix is not None:
+        clock = re.search(r" now=(\d+)(?:\s|$)", suffix[0])
+        if clock is None:
+            raise AssertionError("DEADLINE missing fresh suffix dispatch clock")
+        dispatch = {"id": int(suffix[1]), "now": int(clock[1])}
+        # Native CLOCK_MONOTONIC samples truncate nanoseconds to whole ms.
+        if release_ms is not None and dispatch["now"] < math.floor(release_ms):
+            raise AssertionError("DEADLINE suffix dispatch preceded release")
     if expiry is not None and (suffix is None or expiry.start() < suffix.start()):
         try:
             deadline_observed_completion(
@@ -4653,13 +4685,6 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=N
         )
     if suffix is None:
         raise AssertionError("DEADLINE missing suffix dispatch witness")
-    clock = re.search(r" now=(\d+)(?:\s|$)", suffix[0])
-    if clock is None:
-        raise AssertionError("DEADLINE missing fresh suffix dispatch clock")
-    dispatch = {"id": int(suffix[1]), "now": int(clock[1])}
-    # Native CLOCK_MONOTONIC samples truncate nanoseconds to whole ms.
-    if release_ms is not None and dispatch["now"] < math.floor(release_ms):
-        raise AssertionError("DEADLINE suffix dispatch preceded release")
     after, before = (
         deadline_read_bounds(log, dispatch["id"])
         if re.search(rf"EA_DRAIN end id={dispatch['id']} ", log)
@@ -4699,22 +4724,7 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=N
             "DEADLINE read loop reached due before hiredis; attempt inconclusive"
         )
     if dispatch["now"] >= due:
-        after, before = deadline_read_bounds(log, dispatch["id"])
-        expiries = deadline_expiries(log)
-        if expiries:
-            if (
-                expiries[0].start() < before
-                or int(expiries[0][3]) < dispatch["now"]
-                or coalesced_callbacks(log[after:before])
-                or states(log[after:before])
-            ):
-                raise AssertionError("DEADLINE invalid yielded suffix expiry")
-            deadline_connection_timeout(log, identity, due)
-        else:
-            deadline_late_completion(log, identity, due, after, before, dispatch["now"])
-        raise DeadlineInconclusive(
-            "DEADLINE suffix read dispatched late; attempt inconclusive"
-        )
+        raise AssertionError("DEADLINE missing read-loop due yield")
     return dispatch
 
 
@@ -4925,6 +4935,8 @@ def deadline_acquire_prefix(
         coalesced_callbacks(prefix_segment),
         prefix["tokens"],
     )
+    if drain is not None:
+        deadline_prefix_refresh(snapshot, identity, drain)
     deadline_classify_prefix_completion(snapshot, drain, prefix, identity, due)
     return prefix
 
@@ -4982,6 +4994,8 @@ def deadline_verify_prefix(
     current = deadline_check_prefix(before_expiry, base, first, frame, split, callbacks)
     if current != prefix:
         raise AssertionError("DEADLINE withheld prefix identity changed")
+    if drain is not None:
+        deadline_prefix_refresh(full_log, identity, drain)
     if drain is not None and deadline_prefix_expired(
         full_log, drain["id"], identity, due, allow_pending
     ):
@@ -5106,15 +5120,30 @@ def deadline_teardown(
                     late_release["length"],
                 )
                 deadline_observed_completion(final, *abandoned)
+                callback = late_release["callback"]
+                if [
+                    row for row in coalesced_callbacks(final) if row[:2] == callback[:2]
+                ] != [callback]:
+                    raise AssertionError(
+                        "DEADLINE saved successful callback ledger changed"
+                    )
             else:
                 if late_release is not None:
                     try:
-                        deadline_suffix_dispatch(
+                        dispatch = deadline_suffix_dispatch(
                             final,
                             late_release["prefix_drain"],
                             abandoned[1],
                             abandoned[0],
                             late_release.get("release_ms"),
+                        )
+                        deadline_completion(
+                            final,
+                            abandoned[0],
+                            False,
+                            dispatch,
+                            late_release["callback"],
+                            late_release["length"],
                         )
                     except DeadlineInconclusive:
                         # The saved late release is still inconclusive after
@@ -5414,8 +5443,6 @@ http {{
                     due,
                     True,
                 )
-                if drain is not None:
-                    deadline_prefix_refresh(snapshot, identity, drain)
 
             # Hold the worker while the exact remaining bytes arrive. The
             # boundary target uses the original due time minus its allowance;

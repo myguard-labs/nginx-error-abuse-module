@@ -80,6 +80,216 @@ from test_runtime_protocol import (
 
 
 class DeadlineBaselineControls(unittest.TestCase):
+    def test_deadline_expiry_first_suffix_release_bound(self):
+        head = (
+            "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+            "EA_DRAIN end id=7 fd=10\n"
+            "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
+            "EA_DEADLINE complete id=2 queued=0 due=1000 now=1000 null=1\n"
+        )
+        for release in (1001, 1001.999):
+            with self.assertRaisesRegex(DeadlineInconclusive, "expiry dispatched"):
+                deadline_suffix_dispatch(
+                    head + "EA_DRAIN begin id=8 fd=10 now=1001\n", 7, 1000, 2, release
+                )
+        for clock in (" now=1000", "", " now=bad", " now=-1"):
+            with self.subTest(clock=clock), self.assertRaises(AssertionError) as caught:
+                deadline_suffix_dispatch(
+                    head + f"EA_DRAIN begin id=8 fd=10{clock}\n", 7, 1000, 2, 1001.9
+                )
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+        # Timer-only expiry has no suffix read clock to constrain.
+        with self.assertRaises(DeadlineInconclusive):
+            deadline_suffix_dispatch(head, 7, 1000, 2, 1001.9)
+
+    def test_deadline_late_pending_read_requires_native_yield(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        end = "EA_DRAIN end id=8 fd=-1\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
+        for now in (1000, 1001):
+            begin = f"EA_DRAIN begin id=8 fd=10 now={now}\n"
+            expiry = f"EA_DEADLINE expiry owner=2 due=1000 now={now}\n"
+            yielded = f"EA_DRAIN yield id=8 owner=2 due=1000 now={now}\n"
+            with self.assertRaisesRegex(DeadlineInconclusive, "read loop reached due"):
+                deadline_suffix_dispatch(
+                    queue + begin + yielded + end + expiry + complete, 7, 1000, 2
+                )
+            for tail in (complete + end, end + expiry + complete):
+                with (
+                    self.subTest(now=now, tail=tail),
+                    self.assertRaisesRegex(
+                        AssertionError, "missing read-loop due yield"
+                    ) as caught,
+                ):
+                    deadline_suffix_dispatch(queue + begin + tail, 7, 1000, 2)
+                self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+        # A read entered before due may cross due in hiredis and settle locally.
+        crossing = queue + "EA_DRAIN begin id=8 fd=10 now=999\n" + complete + end
+        dispatch = deadline_suffix_dispatch(crossing, 7, 1000, 2)
+        self.assertEqual(dispatch, {"id": 8, "now": 999})
+        protocol.deadline_late_completion(
+            crossing, 2, 1000, *protocol.deadline_read_bounds(crossing, 8), 999
+        )
+
+    def test_deadline_late_success_callback_unique_through_shutdown(self):
+        for kind, reply in (("get", 4), ("record", 2)):
+            callback = (kind, "7", reply, 0)
+            row = f"EA_COALESCE {kind} id=7 kind={reply} failures=0\n"
+            log = (
+                "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+                "EA_DEADLINE arm owner=2 queued=0 due=1000 now=150 timer=1000\n"
+                "EA_DRAIN begin id=7 fd=10 now=150\nEA_DRAIN end id=7 fd=10\n"
+                "EA_DRAIN begin id=8 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=991\n"
+                "EA_DEADLINE complete id=2 queued=0 due=1000 now=991 null=0\n"
+                + row
+                + "EA_GET state=read len=5 pos=5 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=3a310d0a00\n"
+                "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+            )
+            late = {
+                "prefix_drain": 7,
+                "callback": callback,
+                "length": 5,
+                "release_ms": 990.9,
+            }
+            # Command id=2 and application id=7 must remain independent.
+            with (
+                self.subTest(kind=kind),
+                self.assertRaisesRegex(DeadlineInconclusive, "late"),
+            ):
+                deadline_teardown(
+                    mock.Mock(),
+                    mock.Mock(),
+                    lambda log=log: log,
+                    None,
+                    inconclusive="late",
+                    abandoned=(2, 1000),
+                    late_release=late,
+                )
+            for duplicate in (row, row.replace(f"kind={reply}", "kind=0")):
+                current = [log]
+                nginx = mock.Mock()
+                nginx.stop.side_effect = lambda current=current, duplicate=duplicate: (
+                    current.append(duplicate)
+                )
+                with (
+                    self.subTest(kind=kind, duplicate=duplicate),
+                    self.assertRaisesRegex(
+                        AssertionError, "saved successful callback ledger changed"
+                    ) as caught,
+                ):
+                    deadline_teardown(
+                        nginx,
+                        mock.Mock(),
+                        lambda current=current: "".join(current),
+                        None,
+                        inconclusive="late",
+                        abandoned=(2, 1000),
+                        late_release=late,
+                    )
+                self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_late_sample_null_requires_selected_drain(self):
+        head = (
+            "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+            "EA_DEADLINE arm owner=2 queued=0 due=1000 now=150 timer=1000\n"
+            "EA_DRAIN begin id=7 fd=10 now=150\nEA_DRAIN end id=7 fd=10\n"
+            "EA_DRAIN begin id=8 fd=10 now=991\n"
+        )
+        end = "EA_DRAIN end id=8 fd=-1\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1000 null=1\n"
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
+        late = {"prefix_drain": 7, "callback": ("get", "7", 4, 0), "length": 5}
+        with self.assertRaisesRegex(
+            AssertionError, "timeout completion outside suffix read"
+        ) as caught:
+            deadline_teardown(
+                mock.Mock(),
+                mock.Mock(),
+                lambda: head + end + expiry + complete,
+                None,
+                inconclusive="late",
+                abandoned=(2, 1000),
+                late_release=late,
+            )
+        self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+        # The same entry may cross due within hiredis and settle in its drain.
+        with self.assertRaisesRegex(DeadlineInconclusive, "late"):
+            deadline_teardown(
+                mock.Mock(),
+                mock.Mock(),
+                lambda: head + complete + end,
+                None,
+                inconclusive="late",
+                abandoned=(2, 1000),
+                late_release=late,
+            )
+        yielded = "EA_DRAIN yield id=8 owner=2 due=1000 now=1000\n"
+        with self.assertRaisesRegex(DeadlineInconclusive, "late"):
+            deadline_teardown(
+                mock.Mock(),
+                mock.Mock(),
+                lambda: head + yielded + end + expiry + complete,
+                None,
+                inconclusive="late",
+                abandoned=(2, 1000),
+                late_release=late,
+            )
+
+    def test_deadline_prefix_acquisition_refresh_before_expiry(self):
+        self._prefix_refresh_before_expiry("acquire")
+
+    def test_deadline_prefix_verification_refresh_before_expiry(self):
+        self._prefix_refresh_before_expiry("verify")
+
+    def _prefix_refresh_before_expiry(self, mode):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        begin = "EA_DRAIN begin id=7 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=150\n"
+        arm = "EA_DEADLINE arm owner=2 queued=0 due=1000 now=150 timer=1000\n"
+        reader = "EA_GET state=read len=1 pos=1 task=0 pending=1 tokens=1 parked=1 timer=1 bytes=24\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1000 null=1\n"
+        frame = CoalescedFrame("get", "7", b"$-1\r\n")
+        batch = CoalescedBatch([frame], 1)
+        base = {"length": 0, "pos": 0, "bytes": ""}
+        prefix = states(reader)[0]
+
+        def verify(log):
+            protocol.deadline_verify_prefix(
+                log, len(queue), base, b"", frame, 1, [], prefix, {"id": 7}, 2, 1000
+            )
+
+        def acquire(log):
+            return deadline_acquire_prefix(
+                log, len(queue), 2, 1000, batch, base, frame, []
+            )
+
+        for check in (acquire,) if mode == "acquire" else (verify,):
+            valid = queue + begin + arm + reader + end
+            if check is acquire:
+                self.assertEqual(check(valid), prefix)
+            else:
+                check(valid)
+            with (
+                self.subTest(check=check.__name__),
+                self.assertRaises(DeadlineInconclusive),
+            ):
+                check(valid + expiry + complete)
+            for bad in (
+                queue + begin + arm.replace("now=150", "now=149") + reader + end,
+                queue + arm + begin + reader + end,
+                queue + begin + reader + end + arm,
+                valid.replace("timer=1000", "timer=1150"),
+            ):
+                with (
+                    self.subTest(check=check.__name__, log=bad),
+                    self.assertRaises(AssertionError) as caught,
+                ):
+                    check(bad + expiry + complete)
+                self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
     def test_deadline_suffix_timeout_belongs_to_selected_drain(self):
         queues = (
             "EA_DEADLINE queue id=1 queued=0 due=1000\n"
@@ -377,7 +587,7 @@ class DeadlineBaselineControls(unittest.TestCase):
     def test_deadline_teardown_late_null_validates_saved_suffix(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
         prefix = "EA_DRAIN begin id=7 fd=10 now=150\nEA_DRAIN end id=7 fd=10\n"
-        begin = "EA_DRAIN begin id=8 fd=10 now=1000\n"
+        begin = "EA_DRAIN begin id=8 fd=10 now=1000\nEA_DRAIN yield id=8 owner=2 due=1000 now=1000\n"
         end = "EA_DRAIN end id=8 fd=-1\n"
         expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1001\n"
         complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
@@ -658,12 +868,12 @@ class DeadlineBaselineControls(unittest.TestCase):
                 deadline_owner(queues + complete + bad, 2)
 
     def test_deadline_late_dispatch_expiry_clock_lower_bound(self):
-        head = "EA_DEADLINE queue id=2 queued=0 due=1000\nEA_DRAIN begin id=8 fd=10 now=1002\n"
+        head = "EA_DEADLINE queue id=2 queued=0 due=1000\nEA_DRAIN begin id=8 fd=10 now=1002\nEA_DRAIN yield id=8 owner=2 due=1000 now=1002\n"
         end = "EA_DRAIN end id=8 fd=-1\n"
         expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1002\n"
         completion = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1003 null=1\n"
         for now in (1002, 1003):
-            with self.assertRaisesRegex(DeadlineInconclusive, "dispatched late"):
+            with self.assertRaisesRegex(DeadlineInconclusive, "read loop reached due"):
                 deadline_suffix_dispatch(
                     head + end + expiry.replace("now=1002", f"now={now}") + completion,
                     7,
@@ -878,8 +1088,11 @@ class DeadlineBaselineControls(unittest.TestCase):
             "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
         )
         for now in (1000, 1001):
-            entry = begin.replace("now=1000", f"now={now}")
-            with self.assertRaisesRegex(DeadlineInconclusive, "dispatched late"):
+            entry = (
+                begin.replace("now=1000", f"now={now}")
+                + f"EA_DRAIN yield id=8 owner=2 due=1000 now={now}\n"
+            )
+            with self.assertRaisesRegex(DeadlineInconclusive, "read loop reached due"):
                 deadline_suffix_dispatch(queue + entry + end + settlement, 7, 1000, 2)
             for pending in (0, 1):
                 reader = (
