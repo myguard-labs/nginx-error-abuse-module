@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * Compile the exact production completion wrapper with captured API boundaries.
  */
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,10 +30,12 @@ typedef struct { unsigned bans; } ngx_http_error_abuse_zone_t;
 #define REDIS_REPLY_ARRAY 2
 #define REDIS_REPLY_INTEGER 3
 #define REDIS_OK 0
+#define REDIS_ERR -1
 #define ngx_strncmp strncmp
 #define REDIS_REPLY_ERROR 6
 typedef void redisCallbackFn(redisAsyncContext *, void *, void *);
-typedef struct { int linked; } ngx_queue_t;
+typedef struct ngx_queue_s ngx_queue_t;
+struct ngx_queue_s { int linked; ngx_queue_t *next, *prev; };
 typedef struct {
     ngx_queue_t queue;
     redisCallbackFn *callback;
@@ -40,7 +43,8 @@ typedef struct {
     ngx_msec_t queued, due;
     unsigned id;
 } ngx_http_error_abuse_redis_command_t;
-typedef struct { ngx_queue_t commands; redisAsyncContext *context; } ngx_http_error_abuse_redis_event_t;
+typedef struct { ngx_queue_t commands; redisAsyncContext *context;
+    unsigned command_sequence; } ngx_http_error_abuse_redis_event_t;
 typedef struct { unsigned timeout; } test_conf_t;
 typedef struct { ngx_http_error_abuse_redis_event_t adapter;
     test_conf_t *conf; void *log;
@@ -50,6 +54,9 @@ static ngx_http_error_abuse_redis_worker_t ngx_http_error_abuse_redis_worker;
 static ngx_msec_t ngx_current_msec, sampled;
 static int freed, calls, schedules, remaining_commands;
 static int timer_adds, timer_deletes;
+static int submission_tracking, allocation_fails, allocation_calls, submissions;
+static int submission_result;
+static ngx_http_error_abuse_redis_command_t *submitted;
 static void *expected_reply;
 static redisAsyncContext context;
 static redisReply payload = {.type=1};
@@ -101,13 +108,51 @@ static void ngx_add_timer(ngx_event_t *timer, ngx_msec_t delay)
 }
 static void ngx_queue_remove(ngx_queue_t *queue)
 {
-    require(queue->linked, "token linked exactly once"); queue->linked = 0;
+    require(queue->linked, "token linked exactly once");
+    if (submission_tracking) {
+        queue->prev->next = queue->next;
+        queue->next->prev = queue->prev;
+        remaining_commands--;
+    }
+    queue->linked = 0;
 }
 static void ngx_free(void *ptr)
 {
     ngx_http_error_abuse_redis_command_t *command = ptr;
-    require(!command->queue.linked, "unlink before free");
+    require(!command->queue.linked, submission_tracking
+            ? "rejected submission removed from queue before free"
+            : "unlink before free");
     freed++; free(ptr);
+}
+static void *ngx_alloc(size_t size, void *log)
+{
+    (void) log;
+    allocation_calls++;
+    return allocation_fails ? NULL : calloc(1, size);
+}
+static void ngx_queue_insert_tail(ngx_queue_t *head, ngx_queue_t *queue)
+{
+    require(submission_tracking && !queue->linked, "submission queue ownership");
+    queue->next = head;
+    queue->prev = head->prev;
+    head->prev->next = queue;
+    head->prev = queue;
+    queue->linked = 1;
+    remaining_commands++;
+}
+static void ngx_http_error_abuse_redis_command_done(redisAsyncContext *, void *, void *);
+static int redisvAsyncCommand(redisAsyncContext *ac, redisCallbackFn *callback,
+                              void *data, const char *format, va_list ap)
+{
+    require(submission_tracking && ac == &context,
+            "submission uses original connection");
+    require(callback == ngx_http_error_abuse_redis_command_done && data != NULL,
+            "submission keeps production completion wrapper");
+    require(!strcmp(format, "PING %d") && va_arg(ap, int) == 17,
+            "submission forwards format and variadic arguments");
+    submitted = data;
+    submissions++;
+    return submission_result;
 }
 static int ngx_queue_empty(ngx_queue_t *queue)
 {
@@ -407,10 +452,67 @@ static void run_read(ngx_msec_t due, ngx_msec_t now, unsigned mode,
     require(reads == expected_reads, "read loop yields at oldest deadline");
     require(mode != 1 || readable_polls == 0, "released connection never polled");
 }
-int main(void)
+static void run_rejected_submission(void)
+{
+    ngx_http_error_abuse_redis_event_t *ev = &ngx_http_error_abuse_redis_worker.adapter;
+    ngx_http_error_abuse_redis_command_t *owner;
+    int rc;
+    submission_tracking = 1;
+    allocation_fails = allocation_calls = submissions = remaining_commands = 0;
+    freed = calls = schedules = timer_adds = timer_deletes = 0;
+    ev->commands.next = ev->commands.prev = &ev->commands;
+    ev->command_sequence = 0;
+    ev->context = &context;
+    sampled = 100;
+    ngx_current_msec = 80;
+    submission_result = REDIS_OK;
+    rc = ngx_http_error_abuse_redis_submit(&context, callback, &payload, "PING %d", 17);
+    owner = submitted;
+    require(rc == REDIS_OK && freed == 0 && remaining_commands == 1,
+            "accepted submission retains queued token");
+    require(owner->callback == callback && owner->data == &payload
+            && owner->queued == 100 && owner->due == 1100 && owner->id == 1,
+            "accepted submission retains callback and fresh deadline");
+    require(ev->commands.next == &owner->queue && ev->commands.prev == &owner->queue,
+            "accepted submission owns queue head");
+    sampled = 101;
+    submission_result = REDIS_ERR;
+    rc = ngx_http_error_abuse_redis_submit(&context, callback, &payload, "PING %d", 17);
+    require(rc == REDIS_ERR && freed == 1 && remaining_commands == 1,
+            "rejected submission returns error and frees exactly once");
+    require(ev->commands.next == &owner->queue && ev->commands.prev == &owner->queue
+            && owner->queue.next == &ev->commands && owner->queue.prev == &ev->commands,
+            "rejected submission removed from queue preserves prior owner");
+    require(owner->callback == callback && owner->data == &payload
+            && owner->queued == 100 && owner->due == 1100 && owner->id == 1
+            && ev->context == &context,
+            "rejected submission preserves prior callback deadline and connection");
+    allocation_fails = 1;
+    rc = ngx_http_error_abuse_redis_submit(&context, callback, &payload, "PING %d", 17);
+    require(rc == REDIS_ERR && allocation_calls == 3 && submissions == 2
+            && freed == 1 && remaining_commands == 1 && ev->command_sequence == 2,
+            "allocation failure never submits queues or frees a token");
+    require(ev->commands.next == &owner->queue && ev->commands.prev == &owner->queue
+            && !calls && !schedules && !timer_adds && !timer_deletes,
+            "failed submission preserves queue owner callback and timer state");
+    ngx_queue_remove(&owner->queue);
+    ngx_free(owner);
+    require(remaining_commands == 0 && freed == 2,
+            "accepted submission token remains owned until explicit cleanup");
+    submission_tracking = 0;
+    puts("OK: production rejected-submission rollback and accepted/allocation ownership");
+}
+int main(int argc, char **argv)
 {
     static test_conf_t conf = {1000};
     ngx_http_error_abuse_redis_worker.conf = &conf;
+    run_rejected_submission();
+    if (argc == 3 && !strcmp(argv[1], "--case")
+        && !strcmp(argv[2], "rejected-submission")) {
+        return 0;
+    }
+    require(argc == 1 || (argc == 3 && !strcmp(argv[1], "--case")
+                         && !strcmp(argv[2], "all")), "known native deadline case");
     run_timer_update(100, 0, 0, 25, 0, 1);       /* initially unarmed */
     run_timer_update(100, 125, 1, 25, 0, 0);     /* same absolute key */
     run_timer_update(100, 124, 1, 25, 1, 1);     /* changed absolute key */

@@ -4,6 +4,7 @@
 """Compile production deadline settlement at both timer widths and trace modes."""
 
 import argparse
+import hashlib
 import os
 import pathlib
 import shlex
@@ -16,6 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--negative-controls", action="store_true")
+    parser.add_argument("--case", choices=("all", "rejected-submission"), default="all")
     args = parser.parse_args()
     source = (ROOT / "src/ngx_http_error_abuse_module.c").read_text()
     start = source.index(
@@ -26,6 +28,21 @@ def main():
     body = source[start : source.index("\n}\n", start) + 3]
     start = source.index("static void\nngx_http_error_abuse_redis_handshake_callback(")
     handshake = source[start : source.index("\n}\n", start) + 3]
+    submissions = ""
+    for name, result in (
+        ("command_begin", "static ngx_http_error_abuse_redis_command_t *"),
+        ("command_end", "static int"),
+        ("command", "static int"),
+    ):
+        start = source.index(f"{result}\nngx_http_error_abuse_redis_{name}(")
+        submissions += source[start : source.index("\n}\n", start) + 3]
+    # Keep the existing SCRIPT recovery boundary stub while compiling the exact
+    # production submission wrapper under a fixture-local symbol alias.
+    submission_prefix = (
+        "\n#define ngx_http_error_abuse_redis_command "
+        "ngx_http_error_abuse_redis_submit\n"
+    )
+    submission_suffix = "\n#undef ngx_http_error_abuse_redis_command\n"
     records = ""
     for name in (
         "record_callback_impl",
@@ -44,10 +61,18 @@ def main():
         build = pathlib.Path(directory)
         timer_variant = timer_update
         read_variant = read_handler
+        submission_variant = submissions
 
         def run(code, label, width, trace, record_code=records):
             (build / "redis_deadline.inc").write_text(
-                timer_variant + handshake + record_code + code + read_variant
+                timer_variant
+                + handshake
+                + record_code
+                + code
+                + submission_prefix
+                + submission_variant
+                + submission_suffix
+                + read_variant
             )
             binary = build / label
             command = [
@@ -74,11 +99,15 @@ def main():
             subprocess.run(command, check=True)
             info = binary.stat()
             print(
-                f"binary={binary} mtime_ns={info.st_mtime_ns} size={info.st_size}",
+                f"binary={binary} mtime_ns={info.st_mtime_ns} size={info.st_size} "
+                f"sha256={hashlib.sha256(binary.read_bytes()).hexdigest()}",
                 flush=True,
             )
             result = subprocess.run(
-                [str(binary)], capture_output=True, text=True, check=False
+                [str(binary), "--case", args.case],
+                capture_output=True,
+                text=True,
+                check=False,
             )
             print(result.stdout + result.stderr, end="", flush=True)
             return result
@@ -87,6 +116,21 @@ def main():
             for trace in (0, 1):
                 run(body, f"green-{width}-{trace}", width, trace).check_returncode()
         if args.negative_controls:
+            submission_variant = submissions.replace(
+                "        ngx_queue_remove(&command->queue);",
+                "        /* removed rejected-submission rollback */",
+            )
+            result = run(body, "missing-submission-rollback", 32, 0)
+            if (
+                result.returncode == 0
+                or "rejected submission removed from queue before free"
+                not in result.stderr
+            ):
+                raise AssertionError("missing-submission-rollback not observed red")
+            print("OK: missing-submission-rollback observed red", flush=True)
+            submission_variant = submissions
+            if args.case == "rejected-submission":
+                return
             read_variant = read_handler.replace(
                 "if ((ngx_msec_int_t) (oldest->due - ngx_current_msec) <= 0)",
                 "if (0 && (ngx_msec_int_t) (oldest->due - ngx_current_msec) <= 0)",

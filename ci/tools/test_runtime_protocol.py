@@ -4962,11 +4962,19 @@ def deadline_classify_prefix_completion(log, drain, prefix, identity, due):
                 clock = re.search(r" now=(\d+)(?:\s|$)", begin[0])
                 if clock is None:
                     raise AssertionError("DEADLINE missing fresh prefix dispatch clock")
-                if not pending or int(clock[1]) < pending[0]["due"]:
-                    continue
                 after, limit = deadline_read_bounds(log, int(begin[1]))
-                if not re.search(r"EA_DRAIN yield ", log[after:limit]):
-                    raise AssertionError("DEADLINE missing prefix read-loop due yield")
+                yields = re.findall(r"EA_DRAIN yield [^\n]*", log[after:limit])
+                if not yields:
+                    if pending and int(clock[1]) >= pending[0]["due"]:
+                        raise AssertionError(
+                            "DEADLINE missing prefix read-loop due yield"
+                        )
+                    continue
+                if len(yields) != 1 or not re.fullmatch(
+                    rf"EA_DRAIN yield id={begin[1]} owner=\d+ due=\d+ now=\d+",
+                    yields[0],
+                ):
+                    raise AssertionError("DEADLINE invalid prefix read-loop due yield")
                 try:
                     deadline_suffix_dispatch(log, int(begin[1]) - 1, due, identity)
                 except DeadlineInconclusive:
@@ -5351,6 +5359,9 @@ def deadline_teardown(
             return
         if inconclusive is None and deadline_expiries(final):
             raise AssertionError("DEADLINE active expiry after completed attempt")
+        if inconclusive is None:
+            for owner in {row["owner"] for row in deadline_rows(final, "arm")} - {0}:
+                deadline_owner(final, owner)
         final_completions = deadline_rows(final, "complete")
         if (
             inconclusive is None
