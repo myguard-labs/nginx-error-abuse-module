@@ -2861,15 +2861,18 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 )
 
     def test_deadline_idle_requires_zero_owner(self):
-        completion = {"now": 900}
-        self.assertTrue(deadline_idle("EA_DEADLINE idle owner=0 now=900\n", completion))
-        self.assertFalse(
-            deadline_idle("EA_DEADLINE idle owner=4 now=900\n", completion)
+        completed = "EA_DEADLINE complete id=1 queued=0 due=1000 now=900 null=0\n"
+        completion = deadline_rows(completed, "complete")[0]
+        self.assertTrue(
+            deadline_idle(completed + "EA_DEADLINE idle owner=0 now=900\n", completion)
         )
         self.assertFalse(
-            deadline_idle("EA_DEADLINE idle owner=0 now=899\n", completion)
+            deadline_idle(completed + "EA_DEADLINE idle owner=4 now=900\n", completion)
         )
-        self.assertFalse(deadline_idle("", completion))
+        self.assertFalse(
+            deadline_idle(completed + "EA_DEADLINE idle owner=0 now=899\n", completion)
+        )
+        self.assertFalse(deadline_idle(completed, completion))
 
     def test_deadline_rejects_first_foreign_arm(self):
         queues = "EA_DEADLINE queue id=1 queued=0 due=1000\nEA_DEADLINE queue id=2 queued=10 due=1010\n"
@@ -4671,6 +4674,11 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=N
         if clock is None:
             raise AssertionError("DEADLINE missing fresh suffix dispatch clock")
         dispatch = {"id": int(suffix[1]), "now": int(clock[1])}
+        if any(
+            arm["owner"] == identity and arm["now"] > dispatch["now"]
+            for arm in deadline_rows(log[: suffix.start()], "arm")
+        ):
+            raise AssertionError("DEADLINE prefix refresh followed suffix dispatch")
         # Native CLOCK_MONOTONIC samples truncate nanoseconds to whole ms.
         if release_ms is not None and dispatch["now"] < math.floor(release_ms):
             raise AssertionError("DEADLINE suffix dispatch preceded release")
@@ -4969,7 +4977,7 @@ def deadline_classify_prefix_completion(log, drain, prefix, identity, due):
                 if clock is None:
                     raise AssertionError("DEADLINE missing fresh prefix dispatch clock")
                 after, limit = deadline_read_bounds(log, int(begin[1]))
-                yields = re.findall(r"EA_DRAIN yield [^\n]*", log[after:limit])
+                yields = re.findall(r"EA_DRAIN yield[^\n]*", log[after:limit])
                 if not yields:
                     if pending and int(clock[1]) >= pending[0]["due"]:
                         raise AssertionError(
@@ -5050,6 +5058,7 @@ def deadline_acquire_prefix(
     )
     if drain is not None:
         deadline_prefix_refresh(snapshot, identity, drain)
+        deadline_prefix_yield(snapshot, drain)
     deadline_classify_prefix_completion(snapshot, drain, prefix, identity, due)
     return prefix
 
@@ -5066,6 +5075,49 @@ def deadline_prefix_before_completion(segment, identity, due):
     if expiry is not None:
         limit = min(limit, expiry.start())
     return segment[:limit]
+
+
+def deadline_prefix_yield(log, drain):
+    """Check a yield after any consumed prefix, without requiring settlement yet."""
+    after, before = deadline_read_bounds(log, drain["id"])
+    yields = list(re.finditer(r"EA_DRAIN yield[^\n]*", log[after:before]))
+    if not yields:
+        return
+    begin = re.search(rf"EA_DRAIN begin id={drain['id']} [^\n]*", log)
+    clock = re.search(r" now=(\d+)(?:\s|$)", begin[0])
+    row = re.fullmatch(
+        rf"EA_DRAIN yield id={drain['id']} owner=(\d+) due=(\d+) now=(\d+)",
+        yields[0][0],
+    )
+    if len(yields) != 1 or row is None or clock is None:
+        raise AssertionError("DEADLINE invalid prefix read-loop due yield")
+    owner, due, now = map(int, row.groups())
+    prior = log[: after + yields[0].start()]
+    completed = {item["id"] for item in deadline_rows(prior, "complete")}
+    pending = [
+        item for item in deadline_rows(prior, "queue") if item["id"] not in completed
+    ]
+    tail = log[after + yields[0].end() : before]
+    expiry = next(
+        (item for item in deadline_expiries(log) if item.start() >= before), None
+    )
+    if (
+        not pending
+        or (owner, due) != (pending[0]["id"], pending[0]["due"])
+        or now < max(due, int(clock[1]))
+        or any(
+            item["now"] > now
+            for kind in ("arm", "complete")
+            for item in deadline_rows(prior, kind)
+        )
+        or coalesced_callbacks(tail)
+        or states(tail)
+        or deadline_rows(tail, "arm")
+        or deadline_rows(tail, "complete")
+        or deadline_expiries(log[after:before])
+        or (expiry is not None and int(expiry[3]) < now)
+    ):
+        raise AssertionError("DEADLINE invalid prefix read-loop due yield")
 
 
 def deadline_prefix_refresh(log, identity, drain):
@@ -5112,6 +5164,7 @@ def deadline_verify_prefix(
     )
     if drain is not None:
         deadline_prefix_refresh(full_log, identity, drain)
+        deadline_prefix_yield(full_log, drain)
     if drain is not None and deadline_prefix_expired(
         full_log, drain["id"], identity, due, allow_pending
     ):
@@ -5180,9 +5233,15 @@ def deadline_check_log(log, inconclusive):
 
 
 def deadline_idle(log, completion):
+    settled = list(
+        re.finditer(rf"EA_DEADLINE complete id={completion['id']} [^\n]*", log)
+    )
+    idle = [match for match in DEADLINE_ROW.finditer(log) if match[1] == "idle"]
     rows = deadline_rows(log, "idle")
     return bool(
-        rows
+        len(settled) == 1
+        and idle
+        and idle[-1].start() >= settled[0].end()
         and rows[-1].get("owner") == 0
         and rows[-1].get("now", -1) >= completion["now"]
     )
@@ -5311,6 +5370,13 @@ def deadline_teardown(
                 deadline_observed_completion(
                     final, *abandoned, require_expiry_settlement=not read_local
                 )
+                timeout = deadline_connection_timeout(
+                    final, *abandoned, read_local=read_local
+                )
+                if re.search(r"EA_DEADLINE queue ", final[timeout.end() :]):
+                    raise AssertionError(
+                        "DEADLINE command queued after connection timeout"
+                    )
                 for kind, callback_id in (
                     ("get", abandoned_get),
                     ("record", abandoned_record),
@@ -5376,6 +5442,8 @@ def deadline_teardown(
             for owner in {row["owner"] for row in deadline_rows(final, "arm")} - {0}:
                 deadline_owner(final, owner)
         final_completions = deadline_rows(final, "complete")
+        if completions is not None and final_completions != completions:
+            raise AssertionError("DEADLINE shutdown changed completion ledger")
         if (
             inconclusive is None
             and final_completions
@@ -5387,8 +5455,6 @@ def deadline_teardown(
         coalesced_check_callbacks(final, expected)
         if access is not None:
             coalesced_check_access(access(), batches)
-        if completions is not None and deadline_rows(final, "complete") != completions:
-            raise AssertionError("DEADLINE shutdown changed completion ledger")
         if (
             posts is not None
             and [row for row in script_states(final) if row["where"] == "post"] != posts

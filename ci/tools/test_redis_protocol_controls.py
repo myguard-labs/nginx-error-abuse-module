@@ -80,6 +80,323 @@ from test_runtime_protocol import (
 
 
 class DeadlineBaselineControls(unittest.TestCase):
+    def test_deadline_prefix_arm_precedes_suffix_clock(self):
+        def log(arm, dispatch=990, during=""):
+            return (
+                "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+                "EA_DRAIN begin id=7 fd=10 now=150\n"
+                f"EA_DEADLINE arm owner=1 queued=0 due=1000 now={arm} timer=1000\n"
+                "EA_DRAIN end id=7 fd=10\n"
+                f"EA_DRAIN begin id=8 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now={dispatch}\n"
+                + during
+                + "EA_DEADLINE complete id=1 queued=0 due=1000 now=991 null=0\n"
+                "EA_COALESCE record id=1 kind=2 failures=0\n"
+                "EA_GET state=read len=5 pos=5 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=3a310d0a00\n"
+                "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+            )
+
+        for arm in (150, 989, 990):
+            snapshot = log(arm)
+            protocol.deadline_prefix_refresh(snapshot, 1, {"id": 7})
+            dispatch = deadline_suffix_dispatch(snapshot, 7, 1000, 1, 990)
+            deadline_completion(snapshot, 1, False, dispatch, ("record", "1", 2, 0), 5)
+        # A fresh arm inside the suffix read can be later than its entry clock.
+        snapshot = log(
+            990,
+            during="EA_DEADLINE arm owner=1 queued=0 due=1000 now=991 timer=1000\n",
+        )
+        dispatch = deadline_suffix_dispatch(snapshot, 7, 1000, 1, 990)
+        deadline_completion(snapshot, 1, False, dispatch, ("record", "1", 2, 0), 5)
+        invalid = log(991)
+        protocol.deadline_prefix_refresh(invalid, 1, {"id": 7})
+        with self.assertRaisesRegex(
+            AssertionError, "DEADLINE prefix refresh followed suffix dispatch"
+        ) as caught:
+            deadline_suffix_dispatch(invalid, 7, 1000, 1, 990)
+        self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+        # Every preceding arm is checked, even if a later arm has a valid clock.
+        with self.assertRaisesRegex(
+            AssertionError, "DEADLINE prefix refresh followed suffix dispatch"
+        ):
+            deadline_suffix_dispatch(
+                invalid.replace(
+                    "EA_DRAIN end id=7",
+                    "EA_DEADLINE arm owner=1 queued=0 due=1000 now=990 timer=1000\n"
+                    "EA_DRAIN end id=7",
+                ),
+                7,
+                1000,
+                1,
+                990,
+            )
+
+    def test_deadline_prefix_bare_yield_rejected(self):
+        # No reader snapshot: this isolates marker collection from reader checks.
+        with self.assertRaisesRegex(DeadlineInconclusive, "before prefix read"):
+            self._prefix_yield_acquire(999, "")
+        for marker in ("EA_DRAIN yield\n", "EA_DRAIN yieldgarbage\n"):
+            with self.subTest(marker=marker):
+                with self.assertRaisesRegex(
+                    AssertionError, "DEADLINE invalid prefix read-loop due yield"
+                ) as caught:
+                    self._prefix_yield_acquire(999, marker)
+                self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_reader_prefix_every_present_yield_validated(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        begin = "EA_DRAIN begin id=7 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=150\n"
+        arm = "EA_DEADLINE arm owner=2 queued=0 due=1000 now=150 timer=1000\n"
+        reader = "EA_GET state=read len=1 pos=1 task=0 pending=1 tokens=1 parked=1 timer=1 bytes=24\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
+        settlement = (
+            "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
+            "EA_DEADLINE complete id=2 queued=0 due=1000 now=1000 null=1\n"
+        )
+        frame = CoalescedFrame("get", "7", b"$-1\r\n")
+        batch = CoalescedBatch([frame], 1)
+        base = {"length": 0, "pos": 0, "bytes": ""}
+        prefix = states(reader)[0]
+
+        def acquire(log):
+            return deadline_acquire_prefix(
+                log, len(queue), 2, 1000, batch, base, frame, []
+            )
+
+        def verify(log):
+            protocol.deadline_verify_prefix(
+                log, len(queue), base, b"", frame, 1, [], prefix, {"id": 7}, 2, 1000
+            )
+
+        yielded = "EA_DRAIN yield id=7 owner=2 due=1000 now=1000\n"
+        for check in (acquire, verify):
+            for entry in (150, 999):
+                head = queue + begin.replace("now=150", f"now={entry}")
+                head += arm.replace("now=150", f"now={entry}") + reader
+                with self.subTest(check=check.__name__, entry=entry):
+                    # Consumed prefix without a yield remains valid, or inconclusive
+                    # once a genuine connection expiry has settled its owner.
+                    result = check(head + end)
+                    if check is acquire:
+                        self.assertEqual(result, prefix)
+                    with self.assertRaises(DeadlineInconclusive):
+                        check(head + end + settlement)
+                    # The handler checks due on every loop iteration: earlier
+                    # reader progress is valid before a later due yield.
+                    with self.assertRaises(DeadlineInconclusive):
+                        check(head + yielded + end + settlement)
+                for invalid in (
+                    yielded.replace("owner=2", "owner=3"),
+                    yielded.replace("due=1000", "due=1001"),
+                    yielded.replace("id=7", "id=8"),
+                    yielded.replace("now=1000", "now=999"),
+                    yielded.replace("now=1000", "now=bad"),
+                    yielded.replace(" now=1000", ""),
+                    "EA_DRAIN yield\n",
+                    yielded + yielded,
+                    yielded + yielded.replace("owner=2", "owner=bad"),
+                ):
+                    with self.subTest(
+                        check=check.__name__, entry=entry, yield_row=invalid
+                    ):
+                        with self.assertRaisesRegex(
+                            AssertionError,
+                            "DEADLINE invalid prefix read-loop due yield",
+                        ) as caught:
+                            check(head + invalid + end + settlement)
+                        self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_reader_yield_preserves_progress_and_pending_settlement(self):
+        # read_handler checks due each iteration (src:4550-4593), so an earlier
+        # completed RECORD and consumed GET prefix can precede a due yield.
+        queues = (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+            "EA_DEADLINE arm owner=1 queued=0 due=1000 now=150 timer=1000\n"
+        )
+        head = (
+            queues
+            + "EA_DRAIN begin id=7 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=150\n"
+            "EA_DEADLINE complete id=1 queued=0 due=1000 now=150 null=0\n"
+            "EA_COALESCE record id=1 kind=2 failures=0\n"
+            "EA_DEADLINE arm owner=2 queued=0 due=1000 now=150 timer=1000\n"
+            "EA_GET state=read len=5 pos=5 task=0 pending=1 tokens=1 parked=1 timer=1 bytes=3a310d0a24\n"
+        )
+        yielded = "EA_DRAIN yield id=7 owner=2 due=1000 now=1000\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1000 null=1\n"
+        record = CoalescedFrame("record", "1", b":1\r\n")
+        frame = CoalescedFrame("get", "7", b"$-1\r\n")
+        batch = CoalescedBatch([record, frame], 1)
+        base = {"length": 0, "pos": 0, "bytes": ""}
+        callbacks = [("record", "1", 2, 0)]
+        prefix = states(head)[0]
+
+        def acquire(log):
+            return deadline_acquire_prefix(
+                log, len(queues), 2, 1000, batch, base, frame, callbacks
+            )
+
+        def verify(log):
+            protocol.deadline_verify_prefix(
+                log,
+                len(queues),
+                base,
+                record.wire,
+                frame,
+                1,
+                callbacks,
+                prefix,
+                {"id": 7},
+                2,
+                1000,
+                allow_pending=True,
+            )
+
+        for tail in ("", expiry, expiry + complete):
+            snapshot = head + yielded + end + tail
+            with self.subTest(path="acquire", tail=tail):
+                if tail == expiry + complete:
+                    with self.assertRaises(DeadlineInconclusive):
+                        acquire(snapshot)
+                else:
+                    self.assertEqual(acquire(snapshot), prefix)
+            with self.subTest(path="verify", tail=tail):
+                if tail == expiry:
+                    with self.assertRaises(protocol.DeadlineSettlementPending):
+                        verify(snapshot)
+                elif tail:
+                    with self.assertRaises(DeadlineInconclusive):
+                        verify(snapshot)
+                else:
+                    verify(snapshot)
+        for check in (acquire, verify):
+            # Invalid evidence is rejected immediately even before expiry arrives.
+            with self.subTest(check=check.__name__):
+                with self.assertRaisesRegex(
+                    AssertionError, "DEADLINE invalid prefix read-loop due yield"
+                ) as caught:
+                    check(head + yielded.replace("owner=2", "owner=3") + end)
+                self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+            # No reader iteration or callback can follow the yield's loop break.
+            with self.assertRaisesRegex(
+                AssertionError, "DEADLINE invalid prefix read-loop due yield"
+            ):
+                check(head + yielded + head[head.index("EA_GET state=read") :] + end)
+
+    def test_deadline_idle_requires_completion_log_order(self):
+        queue = "EA_DEADLINE queue id=41 queued=0 due=1000\n"
+        complete = "EA_DEADLINE complete id=41 queued=0 due=1000 now=900 null=0\n"
+        idle = "EA_DEADLINE idle owner=0 now=900\n"
+        completion = deadline_rows(complete, "complete")[0]
+        for now in (900, 901):
+            following = idle.replace("now=900", f"now={now}")
+            self.assertTrue(
+                protocol.deadline_idle(queue + complete + following, completion)
+            )
+        for log in (
+            queue + idle + complete,
+            queue + idle.replace("now=900", "now=901") + complete,
+            queue + idle + complete.replace("id=41", "id=42"),
+            queue + complete + idle.replace("now=900", "now=899"),
+            queue + complete + idle.replace("owner=0", "owner=41"),
+            queue + complete,
+        ):
+            with self.subTest(log=log, path="live"):
+                self.assertFalse(
+                    protocol.deadline_idle(log, completion),
+                    "DEADLINE idle witness preceded matching completion",
+                )
+        # The idle witness can appear during shutdown, but never before settlement.
+        for initial, late in ((queue + complete, idle), (queue + complete + idle, "")):
+            lines = [initial]
+            nginx = mock.Mock()
+            nginx.stop.side_effect = lambda lines=lines, late=late: lines.append(late)
+            deadline_teardown(
+                nginx,
+                mock.Mock(),
+                lambda lines=lines: "".join(lines),
+                [],
+                completions=[completion],
+                posts=[],
+            )
+        for initial, late in ((queue + idle + complete, ""), (queue + idle, complete)):
+            lines = [initial]
+            nginx = mock.Mock()
+            nginx.stop.side_effect = lambda lines=lines, late=late: lines.append(late)
+            with self.subTest(path="shutdown", initial=initial, late=late):
+                with self.assertRaisesRegex(
+                    AssertionError, "DEADLINE final deadline owner did not become idle"
+                ) as caught:
+                    deadline_teardown(
+                        nginx,
+                        mock.Mock(),
+                        lambda lines=lines: "".join(lines),
+                        [],
+                        completions=[completion],
+                        posts=[],
+                    )
+                self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_abandoned_timeout_rejects_new_queue(self):
+        queues = (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=2 queued=1 due=1001\n"
+            "EA_DEADLINE arm owner=1 queued=0 due=1000 now=150 timer=1000\n"
+        )
+        expiry = "EA_DEADLINE expiry owner=1 due=1000 now=1000\n"
+        complete = (
+            "EA_DEADLINE complete id=1 queued=0 due=1000 now=1000 null=1\n"
+            "EA_DEADLINE complete id=2 queued=1 due=1001 now=1000 null=1\n"
+            "EA_COALESCE get id=7 kind=0 failures=0\n"
+        )
+        late_queue = "EA_DEADLINE queue id=3 queued=1001 due=2001\n"
+
+        def teardown(initial, late=""):
+            lines = [initial]
+            nginx = mock.Mock()
+            nginx.stop.side_effect = lambda: lines.append(late)
+            deadline_teardown(
+                nginx,
+                mock.Mock(),
+                lambda: "".join(lines),
+                None,
+                inconclusive="fixture expired",
+                abandoned=(2, 1001),
+                abandoned_get="7",
+            )
+
+        # NULL settles only the commands actually queued; later batches need no rows.
+        valid = queues + expiry + complete
+        with self.assertRaisesRegex(DeadlineInconclusive, "fixture expired"):
+            teardown(valid)
+        # Read-local timeout has the same connection-abandonment boundary.
+        read_local = (
+            queues
+            + "EA_DRAIN begin id=8 fd=10 now=999\n"
+            + complete
+            + "EA_DRAIN end id=8 fd=-1\n"
+        )
+        with self.assertRaisesRegex(DeadlineInconclusive, "fixture expired"):
+            teardown(read_local)
+        for initial, shutdown in (
+            (valid + late_queue, ""),
+            (valid, late_queue),
+            (queues + expiry + late_queue + complete, ""),
+            (read_local, late_queue),
+            (valid, late_queue.replace("queued=1001 due=2001", "queued=1000 due=2000")),
+        ):
+            with self.subTest(initial=initial, shutdown=shutdown):
+                with self.assertRaisesRegex(
+                    AssertionError, "DEADLINE command queued after connection timeout"
+                ) as caught:
+                    teardown(initial, shutdown)
+                self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
     def test_deadline_suffix_malformed_yield_rejected(self):
         log = (
             "EA_DEADLINE queue id=2 queued=0 due=1000\n"
