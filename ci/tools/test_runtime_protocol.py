@@ -4674,11 +4674,15 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=N
             deadline_observed_completion(
                 log, identity, due, require_expiry_settlement=True
             )
-            complete = re.search(rf"EA_DEADLINE complete id={identity} ", log)
-            settlements = deadline_rows(log, "complete")
+            settlements = list(
+                re.finditer(r"EA_DEADLINE complete [^\n]*", log[expiry.end() :])
+            )
             if suffix is not None and (
-                complete.start() >= suffix.start()
-                or any(row["now"] > dispatch["now"] for row in settlements)
+                any(expiry.end() + row.end() > suffix.start() for row in settlements)
+                or any(
+                    deadline_rows(row[0], "complete")[0]["now"] > dispatch["now"]
+                    for row in settlements
+                )
             ):
                 raise AssertionError("DEADLINE expiry settled after suffix dispatch")
         except AssertionError as error:
@@ -4785,6 +4789,55 @@ def deadline_prefix_callbacks(frames):
         )
         for frame in frames
     ]
+
+
+def deadline_prefix_script_order(log, offset, identity, callbacks, prefix):
+    """Bind complete SCRIPT prefix frames to their own read-local wrappers."""
+    scripts = [row for row in callbacks if row[0] == "script"]
+    if not scripts:
+        return
+    queues = deadline_rows(log, "queue")
+    watched = [i for i, row in enumerate(queues) if row["id"] == identity]
+    if len(watched) != 1 or watched[0] < len(scripts):
+        raise AssertionError("DEADLINE prefix SCRIPT wrapper order mismatch")
+    watched = watched[0]
+    segment = log[offset:]
+    callback_end = max(
+        (match.end() for match, _ in coalesced_callback_rows(segment)), default=0
+    )
+    reader = next(
+        (
+            match
+            for match in re.finditer(r"EA_GET state=read [^\n]*", segment)
+            if match.start() >= callback_end and states(match[0])[0] == prefix
+        ),
+        None,
+    )
+    if reader is None:
+        raise AssertionError("DEADLINE prefix SCRIPT wrapper order mismatch")
+    begin = list(re.finditer(r"EA_DRAIN begin [^\n]*", segment[: reader.start()]))
+    if not begin:
+        raise AssertionError("DEADLINE prefix SCRIPT wrapper order mismatch")
+    previous = list(re.finditer(r"EA_GET state=read [^\n]*", segment[: reader.start()]))
+    start = max(begin[-1].end(), previous[-1].end() if previous else 0)
+    iteration = segment[start : reader.start()]
+    for queue, callback in zip(
+        queues[watched - len(scripts) : watched], scripts, strict=True
+    ):
+        completions = list(
+            re.finditer(rf"EA_DEADLINE complete id={queue['id']} [^\n]*", iteration)
+        )
+        application = [
+            match
+            for match, row in coalesced_callback_rows(iteration)
+            if row == callback
+        ]
+        if (
+            len(completions) != 1
+            or len(application) != 1
+            or completions[0].end() > application[0].start()
+        ):
+            raise AssertionError("DEADLINE prefix SCRIPT wrapper order mismatch")
 
 
 def deadline_prefix_expired(log, prefix_drain, identity, due, allow_pending=False):
@@ -4939,6 +4992,13 @@ def deadline_acquire_prefix(
     )
     if prefix is None:
         return None
+    deadline_prefix_script_order(
+        snapshot[: offset + len(prefix_segment)],
+        offset,
+        identity,
+        prefix_callbacks,
+        prefix,
+    )
     drain = coalesced_prefix_drain(
         prefix_segment,
         coalesced_callbacks(prefix_segment),
@@ -5003,6 +5063,9 @@ def deadline_verify_prefix(
     current = deadline_check_prefix(before_expiry, base, first, frame, split, callbacks)
     if current != prefix:
         raise AssertionError("DEADLINE withheld prefix identity changed")
+    deadline_prefix_script_order(
+        full_log[: offset + len(before_expiry)], offset, identity, callbacks, current
+    )
     if drain is not None:
         deadline_prefix_refresh(full_log, identity, drain)
     if drain is not None and deadline_prefix_expired(
@@ -5254,6 +5317,8 @@ def deadline_teardown(
             if access is not None:
                 coalesced_check_access(access(), completed_batches)
             return
+        if inconclusive is None and deadline_expiries(final):
+            raise AssertionError("DEADLINE active expiry after completed attempt")
         if drain_id is not None:
             coalesced_require_final_idle(final, drain_id)
         coalesced_check_callbacks(final, expected)
