@@ -3780,7 +3780,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
     def test_deadline_shutdown_completion_ledger(self):
         callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
         completion = "EA_DEADLINE complete id=3 queued=0 due=1000 now=900 null=0\n"
-        lines = [callback, completion]
+        lines = [callback, completion, "EA_DEADLINE idle owner=0 now=900\n"]
         expected = [("get", "3", 4, 0)]
         completions = deadline_rows("".join(lines), "complete")
         nginx, peer = mock.Mock(), mock.Mock()
@@ -4819,6 +4819,9 @@ def deadline_prefix_script_order(log, offset, identity, callbacks, prefix):
     if not begin:
         raise AssertionError("DEADLINE prefix SCRIPT wrapper order mismatch")
     previous = list(re.finditer(r"EA_GET state=read [^\n]*", segment[: reader.start()]))
+    clock = re.search(r" now=(\d+)(?:\s|$)", begin[-1][0])
+    if clock is None:
+        raise AssertionError("DEADLINE prefix SCRIPT wrapper order mismatch")
     start = max(begin[-1].end(), previous[-1].end() if previous else 0)
     iteration = segment[start : reader.start()]
     for queue, callback in zip(
@@ -4836,6 +4839,8 @@ def deadline_prefix_script_order(log, offset, identity, callbacks, prefix):
             len(completions) != 1
             or len(application) != 1
             or completions[0].end() > application[0].start()
+            or deadline_rows(completions[0][0], "complete")[0].get("now", -1)
+            < int(clock[1])
         ):
             raise AssertionError("DEADLINE prefix SCRIPT wrapper order mismatch")
 
@@ -4942,7 +4947,32 @@ def deadline_classify_prefix_completion(log, drain, prefix, identity, due):
     if not any(row["id"] == identity for row in deadline_rows(log, "complete")):
         return
     if drain is None and prefix is None:
-        read_local = not deadline_expiries(log) and deadline_read_local_timeout(
+        expiries = deadline_expiries(log)
+        if expiries:
+            for begin in re.finditer(
+                r"EA_DRAIN begin id=(\d+) [^\n]*", log[: expiries[0].start()]
+            ):
+                before = log[: begin.start()]
+                settled = {row["id"] for row in deadline_rows(before, "complete")}
+                pending = [
+                    row
+                    for row in deadline_rows(before, "queue")
+                    if row["id"] not in settled
+                ]
+                clock = re.search(r" now=(\d+)(?:\s|$)", begin[0])
+                if clock is None:
+                    raise AssertionError("DEADLINE missing fresh prefix dispatch clock")
+                if not pending or int(clock[1]) < pending[0]["due"]:
+                    continue
+                after, limit = deadline_read_bounds(log, int(begin[1]))
+                if not re.search(r"EA_DRAIN yield ", log[after:limit]):
+                    raise AssertionError("DEADLINE missing prefix read-loop due yield")
+                try:
+                    deadline_suffix_dispatch(log, int(begin[1]) - 1, due, identity)
+                except DeadlineInconclusive:
+                    # A validated due yield proves this read never entered hiredis.
+                    pass
+        read_local = not expiries and deadline_read_local_timeout(
             log, identity, due, allow_pending=True
         )
         deadline_observed_completion(
@@ -5138,7 +5168,9 @@ def deadline_check_log(log, inconclusive):
 def deadline_idle(log, completion):
     rows = deadline_rows(log, "idle")
     return bool(
-        rows and rows[-1]["owner"] == 0 and rows[-1]["now"] >= completion["now"]
+        rows
+        and rows[-1].get("owner") == 0
+        and rows[-1].get("now", -1) >= completion["now"]
     )
 
 
@@ -5319,6 +5351,13 @@ def deadline_teardown(
             return
         if inconclusive is None and deadline_expiries(final):
             raise AssertionError("DEADLINE active expiry after completed attempt")
+        final_completions = deadline_rows(final, "complete")
+        if (
+            inconclusive is None
+            and final_completions
+            and not deadline_idle(final, final_completions[-1])
+        ):
+            raise AssertionError("DEADLINE final deadline owner did not become idle")
         if drain_id is not None:
             coalesced_require_final_idle(final, drain_id)
         coalesced_check_callbacks(final, expected)
