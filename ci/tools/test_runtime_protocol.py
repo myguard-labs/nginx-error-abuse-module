@@ -2694,11 +2694,10 @@ class CoalescedBoundaryControls(unittest.TestCase):
             self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
         # A timer after an unexplained empty timely read cannot earn a yield.
         unexplained = valid.replace(yielded, "")
-        dispatch = deadline_suffix_dispatch(unexplained, 7, 1000, 2)
-        with self.assertRaises(AssertionError) as caught:
-            deadline_late_completion(
-                unexplained, 2, 1000, *deadline_read_bounds(unexplained, 8), 999
-            )
+        with self.assertRaisesRegex(
+            AssertionError, "active expiry after suffix"
+        ) as caught:
+            deadline_suffix_dispatch(unexplained, 7, 1000, 2)
         self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
 
     def test_deadline_due_read_yields_to_timer(self):
@@ -4497,6 +4496,8 @@ def deadline_connection_timeout(
         if not begins:
             raise AssertionError("DEADLINE invalid abandoned command settlement")
         begin = begins[-1]
+        if int(begin[2]) >= owner_due:
+            raise AssertionError("DEADLINE read-local timeout entered at or after due")
         prior_drains = list(re.finditer(r"EA_DRAIN (begin|end) ", log[: begin.start()]))
         if (
             prior_drains
@@ -4674,7 +4675,11 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=N
                 log, identity, due, require_expiry_settlement=True
             )
             complete = re.search(rf"EA_DEADLINE complete id={identity} ", log)
-            if suffix is not None and complete.start() >= suffix.start():
+            settlements = deadline_rows(log, "complete")
+            if suffix is not None and (
+                complete.start() >= suffix.start()
+                or any(row["now"] > dispatch["now"] for row in settlements)
+            ):
                 raise AssertionError("DEADLINE expiry settled after suffix dispatch")
         except AssertionError as error:
             raise AssertionError(
@@ -4725,6 +4730,10 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=N
         )
     if dispatch["now"] >= due:
         raise AssertionError("DEADLINE missing read-loop due yield")
+    if expiry is not None:
+        raise AssertionError(
+            "DEADLINE active expiry after suffix dispatch without yield"
+        )
     return dispatch
 
 
@@ -5070,6 +5079,43 @@ def deadline_idle(log, completion):
     )
 
 
+def deadline_script_callback_ledger(log, bindings):
+    """Bind every abandoned SCRIPT slot to its own wrapper completion."""
+    expected = []
+    completions = list(re.finditer(r"EA_DEADLINE complete id=\d+ [^\n]*", log))
+    for callback_id, command_id in bindings:
+        owned = [
+            (match, deadline_rows(match[0], "complete")[0])
+            for match in completions
+            if deadline_rows(match[0], "complete")[0]["id"] == command_id
+        ]
+        callbacks = [
+            (match, row)
+            for match, row in coalesced_callback_rows(log)
+            if row[:2] == ("script", callback_id)
+        ]
+        if len(owned) != 1 or len(callbacks) != 1:
+            raise AssertionError("DEADLINE abandoned SCRIPT callback mismatch")
+        completion, row = owned[0]
+        callback, actual = callbacks[0]
+        following = next(
+            (
+                match.start()
+                for match in completions
+                if match.start() > completion.start()
+            ),
+            len(log),
+        )
+        if (
+            actual[2] != (0 if row["null"] else 1)
+            or callback.start() < completion.end()
+            or callback.end() > following
+        ):
+            raise AssertionError("DEADLINE abandoned SCRIPT callback mismatch")
+        expected.append(actual)
+    return expected
+
+
 def deadline_teardown(
     nginx,
     peer,
@@ -5085,6 +5131,7 @@ def deadline_teardown(
     abandoned=None,
     abandoned_get=None,
     abandoned_record=None,
+    abandoned_scripts=(),
     late_release=None,
     completed_callbacks=(),
     completed_batches=(),
@@ -5186,6 +5233,23 @@ def deadline_teardown(
             if row[0] in completed_kinds and row[:2] != ("record", abandoned_record)
         ] != list(completed_callbacks):
             raise AssertionError("DEADLINE shutdown changed completed callback ledger")
+        if abandoned is not None and (
+            abandoned_scripts
+            or abandoned_get is not None
+            or abandoned_record is not None
+        ):
+            final_callbacks = list(completed_callbacks)
+            if abandoned_scripts:
+                final_callbacks.extend(
+                    deadline_script_callback_ledger(final, abandoned_scripts)
+                )
+            else:
+                final_callbacks.extend(
+                    row
+                    for row in coalesced_callbacks(final)
+                    if row[:2] in (("get", abandoned_get), ("record", abandoned_record))
+                )
+            coalesced_check_callbacks(final, final_callbacks)
         if expected is None:
             if access is not None:
                 coalesced_check_access(access(), completed_batches)
@@ -5664,6 +5728,18 @@ http {{
                 suffix_callback[1]
                 if abandoned is not None and frame.kind == "record"
                 else None
+            ),
+            abandoned_scripts=(
+                tuple(
+                    (str(int(item.identity) + 1), queue["id"])
+                    for item, queue in zip(
+                        batch.frames,
+                        deadline_rows(log(), "queue")[: len(batch.frames)],
+                        strict=True,
+                    )
+                )
+                if abandoned is not None and frame.kind == "script"
+                else ()
             ),
             late_release=late_release,
             completed_callbacks=completed_callbacks,

@@ -80,6 +80,176 @@ from test_runtime_protocol import (
 
 
 class DeadlineBaselineControls(unittest.TestCase):
+    def test_deadline_prefix_read_entry_precedes_oldest_due(self):
+        queues = (
+            "EA_DEADLINE queue id=41 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=42 queued=1 due=1001\n"
+            "EA_DEADLINE arm owner=41 queued=0 due=1000 now=1 timer=1000\n"
+        )
+        completions = (
+            "EA_DEADLINE complete id=41 queued=0 due=1000 now=1001 null=1\n"
+            "EA_DEADLINE complete id=42 queued=1 due=1001 now=1001 null=1\n"
+        )
+        for entry in (999, 1000, 1001):
+            for end in ("", "EA_DRAIN end id=8 fd=-1\n"):
+                log = (
+                    queues
+                    + f"EA_DRAIN begin id=8 fd=10 now={entry}\n"
+                    + completions
+                    + end
+                )
+                with self.subTest(entry=entry, closed=bool(end)):
+                    if entry >= 1000:
+                        with self.assertRaisesRegex(
+                            AssertionError, "read-local timeout entered at or after due"
+                        ) as caught:
+                            deadline_acquire_prefix(
+                                log, 0, 42, 1001, None, None, None, []
+                            )
+                        self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+                    elif end:
+                        with self.assertRaisesRegex(
+                            DeadlineInconclusive, "before prefix read"
+                        ):
+                            deadline_acquire_prefix(
+                                log, 0, 42, 1001, None, None, None, []
+                            )
+                    else:
+                        self.assertIsNone(
+                            deadline_acquire_prefix(
+                                log, 0, 42, 1001, None, None, None, []
+                            )
+                        )
+
+    def test_deadline_expiry_settlement_clock_precedes_suffix(self):
+        head = (
+            "EA_DEADLINE queue id=41 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=42 queued=1 due=1001\n"
+            "EA_DRAIN end id=7 fd=-1\n"
+            "EA_DEADLINE expiry owner=41 due=1000 now=1000\n"
+            "EA_DEADLINE complete id=41 queued=0 due=1000 now=1001 null=1\n"
+            "EA_DEADLINE complete id=42 queued=1 due=1001 now=1002 null=1\n"
+        )
+        # Compare every abandoned peer, including a watched owner that settled earlier.
+        for watched, due in ((41, 1000), (42, 1001)):
+            for clock in (1001, 1002, 1003):
+                log = head + f"EA_DRAIN begin id=8 fd=10 now={clock}\n"
+                with self.subTest(watched=watched, clock=clock):
+                    if clock < 1002:
+                        with self.assertRaisesRegex(
+                            AssertionError, "invalid expiry before"
+                        ) as caught:
+                            deadline_suffix_dispatch(log, 7, due, watched, 999.9)
+                        self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+                    else:
+                        with self.assertRaisesRegex(
+                            DeadlineInconclusive, "expiry dispatched before"
+                        ):
+                            deadline_suffix_dispatch(log, 7, due, watched, 999.9)
+
+    def test_deadline_plain_suffix_rejects_active_expiry(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        begin = "EA_DRAIN begin id=8 fd=10 now=990\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=991 null=0\n"
+        end = "EA_DRAIN end id=8 fd=-1\n"
+        self.assertEqual(
+            deadline_suffix_dispatch(queue + begin + complete + end, 7, 1000, 2),
+            {"id": 8, "now": 990},
+        )
+        for expiry in (
+            "EA_DEADLINE expiry owner=0 due=0 now=990\n",
+            "EA_DEADLINE expiry owner=2 due=1000 now=1000\n",
+        ):
+            for position in (
+                begin + expiry + complete + end,
+                begin + complete + end + expiry,
+            ):
+                # An owned expiry remains invalid even after apparent success.
+                if expiry.startswith(
+                    "EA_DEADLINE expiry owner=0"
+                ) and position.endswith(expiry):
+                    self.assertEqual(
+                        deadline_suffix_dispatch(queue + position, 7, 1000, 2),
+                        {"id": 8, "now": 990},
+                    )
+                else:
+                    with (
+                        self.subTest(log=position),
+                        self.assertRaisesRegex(
+                            AssertionError, "active expiry after suffix"
+                        ) as caught,
+                    ):
+                        deadline_suffix_dispatch(queue + position, 7, 1000, 2)
+                    self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+        idle = "EA_DEADLINE expiry owner=0 due=0 now=991\n"
+        self.assertEqual(
+            deadline_suffix_dispatch(queue + begin + complete + idle + end, 7, 1000, 2),
+            {"id": 8, "now": 990},
+        )
+
+    def test_deadline_abandoned_script_callbacks_final_ledger(self):
+        queues = (
+            "EA_DEADLINE queue id=41 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=42 queued=1 due=1001\n"
+        )
+        expiry = "EA_DEADLINE expiry owner=41 due=1000 now=1001\n"
+        first = "EA_DEADLINE complete id=41 queued=0 due=1000 now=1001 null=1\n"
+        second = "EA_DEADLINE complete id=42 queued=1 due=1001 now=1001 null=1\n"
+        callback = "EA_SCRIPT state=callback gen=1 slot=1 kind=0\n"
+        peer = callback.replace("slot=1", "slot=2")
+        valid = queues + expiry + first + callback + second + peer
+
+        def teardown(log, late=""):
+            lines = [log]
+            nginx = mock.Mock()
+            nginx.stop.side_effect = lambda: lines.append(late)
+            deadline_teardown(
+                nginx,
+                mock.Mock(),
+                lambda: "".join(lines),
+                None,
+                inconclusive="owned SCRIPT timeout",
+                abandoned=(42, 1001),
+                abandoned_scripts=(("1", 41), ("2", 42)),
+            )
+
+        with self.assertRaisesRegex(DeadlineInconclusive, "owned SCRIPT timeout"):
+            teardown(valid)
+        success = first.replace("now=1001 null=1", "now=999 null=0")
+        successful_first = (
+            queues
+            + success
+            + callback.replace("kind=0", "kind=1")
+            + expiry.replace("owner=41 due=1000", "owner=42 due=1001")
+            + second
+            + peer
+        )
+        with self.assertRaisesRegex(DeadlineInconclusive, "owned SCRIPT timeout"):
+            teardown(successful_first)
+        for invalid in (
+            valid.replace(callback, ""),
+            valid.replace(peer, ""),
+            valid.replace(callback, callback + callback),
+            valid + peer,
+            valid.replace("slot=1", "slot=41"),
+            valid.replace(callback, callback.replace("kind=0", "kind=1")),
+            valid.replace(first + callback, callback + first),
+            valid.replace(first + callback + second, first + second + callback),
+            valid.replace(
+                first + callback + second + peer, first + peer + second + callback
+            ),
+            valid + "EA_COALESCE get id=37 kind=0 failures=1\n",
+            successful_first.replace("slot=2 kind=0", "slot=2 kind=1"),
+        ):
+            with self.subTest(log=invalid), self.assertRaises(AssertionError) as caught:
+                teardown(invalid)
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+        # Teardown must classify the post-stop ledger, including late duplicates.
+        for late in (callback, peer, "EA_COALESCE record id=7 kind=0 failures=1\n"):
+            with self.subTest(late=late), self.assertRaises(AssertionError) as caught:
+                teardown(valid, late)
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
     def test_deadline_expiry_first_suffix_release_bound(self):
         head = (
             "EA_DEADLINE queue id=2 queued=0 due=1000\n"
@@ -200,7 +370,7 @@ class DeadlineBaselineControls(unittest.TestCase):
         expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
         late = {"prefix_drain": 7, "callback": ("get", "7", 4, 0), "length": 5}
         with self.assertRaisesRegex(
-            AssertionError, "timeout completion outside suffix read"
+            AssertionError, "active expiry after suffix dispatch without yield"
         ) as caught:
             deadline_teardown(
                 mock.Mock(),
@@ -600,7 +770,12 @@ class DeadlineBaselineControls(unittest.TestCase):
         for log in (
             valid,
             queue + prefix + expiry + complete,
-            queue + prefix + expiry + complete + begin + end,
+            queue
+            + prefix
+            + expiry
+            + complete
+            + begin.replace("now=1000", "now=1001")
+            + end,
         ):
             with self.assertRaises(DeadlineInconclusive):
                 deadline_teardown(
@@ -1111,7 +1286,12 @@ class DeadlineBaselineControls(unittest.TestCase):
             deadline_suffix_dispatch(queue + begin + end, 7, 1000, 2)
         self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
         with self.assertRaisesRegex(DeadlineInconclusive, "expiry dispatched before"):
-            deadline_suffix_dispatch(queue + settlement + begin + end, 7, 1000, 2)
+            deadline_suffix_dispatch(
+                queue + settlement + begin.replace("now=1000", "now=1001") + end,
+                7,
+                1000,
+                2,
+            )
 
     def test_deadline_script_read_local_prefix(self):
         queues = (
