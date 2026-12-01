@@ -80,6 +80,128 @@ from test_runtime_protocol import (
 
 
 class DeadlineBaselineControls(unittest.TestCase):
+    def test_deadline_suffix_malformed_yield_rejected(self):
+        log = (
+            "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+            "EA_DRAIN begin id=8 fd=10 now=990\n"
+            "EA_DRAIN yield id=8 owner=bad due=1000 now=1000\n"
+            "EA_DEADLINE complete id=2 queued=0 due=1000 now=991 null=0\n"
+            "EA_DRAIN end id=8 fd=-1\n"
+        )
+        with self.assertRaisesRegex(
+            AssertionError, "DEADLINE invalid read-loop due yield"
+        ) as caught:
+            deadline_suffix_dispatch(log, 7, 1000, 2)
+        self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_suffix_every_present_yield_validated(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        end = "EA_DRAIN end id=8 fd=-1\n"
+        for entry in (990, 999, 1000, 1001):
+            now = max(entry, 1000)
+            begin = f"EA_DRAIN begin id=8 fd=10 now={entry}\n"
+            yielded = f"EA_DRAIN yield id=8 owner=2 due=1000 now={now}\n"
+            settlement = (
+                f"EA_DEADLINE expiry owner=2 due=1000 now={now}\n"
+                f"EA_DEADLINE complete id=2 queued=0 due=1000 now={now} null=1\n"
+            )
+            with (
+                self.subTest(entry=entry),
+                self.assertRaisesRegex(DeadlineInconclusive, "read loop reached due"),
+            ):
+                deadline_suffix_dispatch(
+                    queue + begin + yielded + end + settlement, 7, 1000, 2
+                )
+            for invalid in (
+                yielded.replace("id=8", "id=9"),
+                yielded.replace("owner=2", "owner=3"),
+                yielded.replace("due=1000", "due=1001"),
+                yielded.replace(f"now={now}", "now=999"),
+                yielded.replace(f"now={now}", "now=bad"),
+                yielded.replace(f" now={now}", ""),
+                "EA_DRAIN yield\n",
+                yielded + yielded,
+                yielded + yielded.replace("owner=2", "owner=bad"),
+            ):
+                with self.subTest(entry=entry, invalid=invalid):
+                    with self.assertRaisesRegex(
+                        AssertionError, "DEADLINE invalid read-loop due yield"
+                    ) as caught:
+                        deadline_suffix_dispatch(
+                            queue + begin + invalid + end + settlement, 7, 1000, 2
+                        )
+                    self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+            if entry < 1000:
+                self.assertEqual(
+                    deadline_suffix_dispatch(queue + begin + end, 7, 1000, 2),
+                    {"id": 8, "now": entry},
+                )
+            else:
+                with self.assertRaisesRegex(
+                    AssertionError, "DEADLINE missing read-loop due yield"
+                ):
+                    deadline_suffix_dispatch(queue + begin + end, 7, 1000, 2)
+
+    def test_deadline_final_unarmed_queue_rejected(self):
+        with self.assertRaisesRegex(
+            AssertionError, "DEADLINE shutdown changed queue ledger"
+        ) as caught:
+            self._final_arm_teardown("EA_DEADLINE queue id=5 queued=901 due=1901\n")
+        self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_final_queue_matches_completed_commands(self):
+        for count in (1, 4):
+            queues = [
+                f"EA_DEADLINE queue id={i + 1} queued={i} due={1000 + i}\n"
+                for i in range(count)
+            ]
+            complete = "".join(
+                f"EA_DEADLINE complete id={i + 1} queued={i} due={1000 + i} now={900 + i} null=0\n"
+                for i in range(count)
+            )
+            idle = f"EA_DEADLINE idle owner=0 now={900 + count}\n"
+
+            def teardown(final_queues, late="", complete=complete, idle=idle, **kwargs):
+                lines = ["".join(final_queues) + complete + idle]
+                nginx = mock.Mock()
+                nginx.stop.side_effect = lambda: lines.append(late)
+                deadline_teardown(
+                    nginx,
+                    mock.Mock(),
+                    lambda: "".join(lines),
+                    [],
+                    completions=deadline_rows(complete, "complete"),
+                    posts=[],
+                    **kwargs,
+                )
+
+            with self.subTest(count=count):
+                teardown(queues)
+                teardown(
+                    queues,
+                    "EA_DEADLINE arm owner=0 queued=0 due=0 now=950 timer=1950\n"
+                    "EA_DEADLINE idle owner=0 now=950\n",
+                )
+            invalid_queues = (
+                queues + ["EA_DEADLINE queue id=5 queued=901 due=1901\n"],
+                queues + queues[-1:],
+                queues[:-1],
+                queues[:-1] + [queues[-1].replace(f"id={count}", "id=9")],
+                queues[:-1] + [queues[-1].replace(f"queued={count - 1}", "queued=50")],
+                queues[:-1] + [queues[-1].replace(f"due={999 + count}", "due=2000")],
+            )
+            if count == 4:
+                invalid_queues += (list(reversed(queues)),)
+            for invalid in invalid_queues:
+                with self.subTest(count=count, queues=invalid):
+                    with self.assertRaisesRegex(
+                        AssertionError, "DEADLINE shutdown changed queue ledger"
+                    ) as caught:
+                        teardown(invalid)
+                    self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+            with self.assertRaisesRegex(DeadlineInconclusive, "explicitly late"):
+                teardown(invalid_queues[0], inconclusive="explicitly late")
+
     def test_deadline_late_sample_null_selected_completion_window(self):
         head = (
             "EA_DEADLINE queue id=2 queued=0 due=1000\n"

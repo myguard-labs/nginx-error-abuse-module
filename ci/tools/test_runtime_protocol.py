@@ -3780,7 +3780,12 @@ class CoalescedBoundaryControls(unittest.TestCase):
     def test_deadline_shutdown_completion_ledger(self):
         callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
         completion = "EA_DEADLINE complete id=3 queued=0 due=1000 now=900 null=0\n"
-        lines = [callback, completion, "EA_DEADLINE idle owner=0 now=900\n"]
+        lines = [
+            "EA_DEADLINE queue id=3 queued=0 due=1000\n",
+            callback,
+            completion,
+            "EA_DEADLINE idle owner=0 now=900\n",
+        ]
         expected = [("get", "3", 4, 0)]
         completions = deadline_rows("".join(lines), "complete")
         nginx, peer = mock.Mock(), mock.Mock()
@@ -4699,16 +4704,17 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=N
         if re.search(rf"EA_DRAIN end id={dispatch['id']} ", log)
         else (None, None)
     )
-    yields = list(
-        re.finditer(
-            rf"EA_DRAIN yield id={dispatch['id']} owner=(\d+) due=(\d+) now=(\d+)",
-            log[suffix.end() : before],
-        )
-    )
+    yields = list(re.finditer(r"EA_DRAIN yield[^\n]*", log[suffix.end() : before]))
     if yields:
         if after is None or len(yields) != 1:
             raise AssertionError("DEADLINE invalid read-loop due yield")
-        owner, owner_due, yielded = map(int, yields[0].groups())
+        yield_row = re.fullmatch(
+            rf"EA_DRAIN yield id={dispatch['id']} owner=(\d+) due=(\d+) now=(\d+)",
+            yields[0][0],
+        )
+        if yield_row is None:
+            raise AssertionError("DEADLINE invalid read-loop due yield")
+        owner, owner_due, yielded = map(int, yield_row.groups())
         yield_start = suffix.end() + yields[0].start()
         settled = {row["id"] for row in deadline_rows(log[:yield_start], "complete")}
         pending = [
@@ -5359,6 +5365,13 @@ def deadline_teardown(
             return
         if inconclusive is None and deadline_expiries(final):
             raise AssertionError("DEADLINE active expiry after completed attempt")
+        if inconclusive is None and completions is not None:
+            keys = ("id", "queued", "due")
+            if [
+                tuple(row.get(key) for key in keys)
+                for row in deadline_rows(final, "queue")
+            ] != [tuple(row.get(key) for key in keys) for row in completions]:
+                raise AssertionError("DEADLINE shutdown changed queue ledger")
         if inconclusive is None:
             for owner in {row["owner"] for row in deadline_rows(final, "arm")} - {0}:
                 deadline_owner(final, owner)
