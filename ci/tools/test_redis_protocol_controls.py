@@ -4,6 +4,7 @@
 import copy
 import dataclasses
 import io
+import itertools
 import math
 import pathlib
 import re
@@ -357,16 +358,34 @@ class DeadlineBaselineControls(unittest.TestCase):
             "EA_GET state=read len=5 pos=5 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=3a310d0a00\n"
             "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
         )
-        # Both outcomes have the same successful Redis callback/drain. Output
+        # All outcomes have the same successful Redis callback/drain. Output
         # EAGAIN can leave no access row even after client close and clean stop.
-        for name, http_completed, initial, shutdown, error in (
-            ("normal-200", True, ["saved 200"], [], DeadlineInconclusive),
-            ("output-eagain-no-access", False, [], [], DeadlineInconclusive),
-            ("completed-missing", True, [], [], AssertionError),
-            ("completed-duplicate", True, ["saved 200"], ["saved 200"], AssertionError),
-            ("completed-wrong-status", True, ["saved 429"], [], AssertionError),
+        for http_completed, (name, initial, shutdown, invalid) in itertools.product(
+            (False, True),
+            (
+                ("output-eagain-no-access", [], [], False),
+                ("single-initial", ["saved 200"], [], False),
+                ("single-shutdown", [], ["saved 200"], False),
+                ("duplicate-initial", ["saved 200", "saved 200"], [], True),
+                ("duplicate-split", ["saved 200"], ["saved 200"], True),
+                ("duplicate-shutdown", [], ["saved 200", "saved 200"], True),
+                ("wrong-initial", ["saved 429"], [], True),
+                ("wrong-shutdown", [], ["saved 429"], True),
+                ("mixed-split", ["saved 200"], ["saved 429"], True),
+                (
+                    "unstarted-rows",
+                    ["saved 200", "unstarted 429"],
+                    ["unstarted 429"],
+                    False,
+                ),
+            ),
         ):
-            with self.subTest(case=name):
+            with self.subTest(case=name, http_completed=http_completed):
+                error = (
+                    AssertionError
+                    if invalid or (http_completed and not initial and not shutdown)
+                    else DeadlineInconclusive
+                )
                 saved = CoalescedBatch([CoalescedFrame("get", "saved", b"$-1\r\n")], 1)
                 saved.queued.set()
                 unstarted = CoalescedBatch(
@@ -408,8 +427,9 @@ class DeadlineBaselineControls(unittest.TestCase):
                 nginx.stop.assert_called_once_with()
                 peer.wait_closed.assert_called_once_with()
                 peer.stop.assert_called_once_with()
-                if not http_completed:
-                    self.assertEqual(lines, [])
+                self.assertEqual(lines, initial + shutdown)
+                self.assertTrue(saved.queued.is_set())
+                self.assertFalse(unstarted.queued.is_set())
 
     def test_deadline_saved_success_requires_exact_started_queue(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"

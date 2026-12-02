@@ -5886,7 +5886,18 @@ def deadline_teardown(
             if access is not None:
                 # A saved Redis callback may finish while HTTP output is blocked.
                 # Only responses completed before client closure require rows.
-                coalesced_check_access(access(), completed_batches)
+                lines = access()
+                coalesced_check_access(lines, completed_batches)
+                for batch in batches:
+                    if not batch.queued.is_set():
+                        continue
+                    for frame in batch.frames:
+                        if frame.kind != "script" and any(
+                            line.startswith(f"{frame.identity} ") for line in lines
+                        ):
+                            assert_one_completion(
+                                lines, frame.identity, str(frame.status)
+                            )
             return
         if inconclusive is None and deadline_expiries(final):
             raise AssertionError("DEADLINE active expiry after completed attempt")
