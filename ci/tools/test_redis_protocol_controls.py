@@ -267,11 +267,20 @@ class DeadlineBaselineControls(unittest.TestCase):
             "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
         )
         late = {"prefix_drain": 7, "callback": ("get", "7", 4, 0), "length": 5}
+        extra_queue = "EA_DEADLINE queue id=3 queued=992 due=1992\n"
+        extra_completion = (
+            "EA_DEADLINE complete id=3 queued=992 due=1992 now=993 null=0\n"
+        )
 
         def teardown(shutdown):
             current = [log]
             nginx = mock.Mock()
             nginx.stop.side_effect = lambda: current.append(shutdown)
+            started = CoalescedBatch([CoalescedFrame("get", "7", b"$-1\r\n")], 1)
+            started.queued.set()
+            unstarted = CoalescedBatch(
+                [CoalescedFrame("record", "unstarted", b":1\r\n")], 1
+            )
             deadline_teardown(
                 nginx,
                 mock.Mock(),
@@ -280,28 +289,35 @@ class DeadlineBaselineControls(unittest.TestCase):
                 inconclusive="late resume",
                 abandoned=(2, 1000),
                 late_release=late,
-                batches=[
-                    CoalescedBatch([CoalescedFrame("get", "7", b"$-1\r\n")], 1),
-                    CoalescedBatch(
-                        [CoalescedFrame("record", "unstarted", b":1\r\n")], 1
-                    ),
-                ],
+                batches=[started, unstarted],
             )
 
         # The unstarted RECORD batch contributes no required enqueue/completion.
         with self.assertRaisesRegex(DeadlineInconclusive, "late resume"):
             teardown("")
-        for extra in (
-            "EA_DEADLINE queue id=3 queued=992 due=1992\n",
-            "EA_DEADLINE queue id=4 queued=992 due=1992\n",
-        ):
+        try:
+            teardown(extra_queue + extra_completion)
+        except DeadlineInconclusive:
+            self.fail(
+                "STARTED-QUEUE-LEDGER must reject invented matched queue/completion"
+            )
+        except AssertionError as error:
+            self.assertRegex(str(error), "saved successful queue ledger changed")
+        else:
+            self.fail(
+                "STARTED-QUEUE-LEDGER must reject invented matched queue/completion"
+            )
+        for extra in (extra_queue, extra_completion):
             with (
                 self.subTest(extra=extra),
-                self.assertRaisesRegex(
-                    AssertionError, "DEADLINE saved successful queue ledger changed"
-                ),
+                self.assertRaises(AssertionError) as caught,
             ):
                 teardown(extra)
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+        duplicate = (extra_queue + extra_completion).replace("id=3", "id=2")
+        with self.assertRaises(AssertionError) as caught:
+            teardown(duplicate)
+        self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
         with self.assertRaisesRegex(AssertionError, "DEADLINE enqueue duration drift"):
             teardown("EA_DEADLINE queue id=3 queued=992 due=1993\n")
 
@@ -1143,6 +1159,7 @@ class DeadlineBaselineControls(unittest.TestCase):
 
         teardown("")
         teardown("EA_DEADLINE expiry owner=0 due=0 now=1000\n")
+        teardown("EA_DEADLINE expiry owner=00 due=000 now=01000\n")
         for expiry in (
             "EA_DEADLINE expiry owner=41 due=1000 now=1000\n",
             "EA_DEADLINE expiry owner=0 due=1000 now=1000\n",
@@ -1153,6 +1170,22 @@ class DeadlineBaselineControls(unittest.TestCase):
                 ) as caught:
                     teardown(expiry)
                 self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+        for label, expiry in (
+            ("owner", "EA_DEADLINE expiry owner=bad due=0 now=1000\n"),
+            ("due", "EA_DEADLINE expiry owner=0 due=bad now=1000\n"),
+            ("now", "EA_DEADLINE expiry owner=0 due=0 now=bad\n"),
+            ("missing-now", "EA_DEADLINE expiry owner=0 due=0\n"),
+            ("bare", "EA_DEADLINE expiry\n"),
+        ):
+            with self.subTest(label=label):
+                try:
+                    teardown(expiry)
+                except AssertionError as error:
+                    self.assertEqual(str(error), "DEADLINE malformed expiry marker")
+                else:
+                    self.fail(
+                        f"MALFORMED-EXPIRY shutdown must reject malformed {label} marker"
+                    )
         active_ownerless = clean.replace(
             complete, "EA_DEADLINE expiry owner=0 due=0 now=900\n" + complete
         )
@@ -1370,6 +1403,34 @@ class DeadlineBaselineControls(unittest.TestCase):
             deadline_suffix_dispatch(queue + begin + complete + idle + end, 7, 1000, 2),
             {"id": 8, "now": 990},
         )
+        parsed_idle = "EA_DEADLINE expiry owner=00 due=000 now=0991\n"
+        self.assertEqual(
+            deadline_suffix_dispatch(
+                queue + begin + complete + parsed_idle + end, 7, 1000, 2
+            ),
+            {"id": 8, "now": 990},
+        )
+        for label, expiry in (
+            ("owner", "EA_DEADLINE expiry owner=bad due=0 now=991\n"),
+            ("due", "EA_DEADLINE expiry owner=0 due=bad now=991\n"),
+            ("now", "EA_DEADLINE expiry owner=0 due=0 now=bad\n"),
+            ("missing-now", "EA_DEADLINE expiry owner=0 due=0\n"),
+            ("bare", "EA_DEADLINE expiry\n"),
+        ):
+            for position in (
+                begin + expiry + complete + end,
+                begin + complete + end + expiry,
+            ):
+                with self.subTest(label=label, position=position):
+                    try:
+                        deadline_suffix_dispatch(queue + position, 7, 1000, 2)
+                    except AssertionError as error:
+                        self.assertEqual(str(error), "DEADLINE malformed expiry marker")
+                    else:
+                        self.fail(
+                            "MALFORMED-EXPIRY suffix must reject malformed "
+                            f"{label} marker"
+                        )
 
     def test_deadline_abandoned_script_callbacks_final_ledger(self):
         queues = (
@@ -1433,6 +1494,151 @@ class DeadlineBaselineControls(unittest.TestCase):
             with self.subTest(late=late), self.assertRaises(AssertionError) as caught:
                 teardown(valid, late)
             self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+    def test_deadline_script_binding_failure_runs_teardown(self):
+        serve = CoalescedPeer.serve
+        queues = (
+            "EA_DEADLINE queue id=1 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=2 queued=10 due=1010\n"
+        )
+        expiry = "EA_DEADLINE expiry owner=1 due=1000 now=1100\n"
+        first = (
+            "EA_DEADLINE complete id=1 queued=0 due=1000 now=1100 null=1\n"
+            "EA_SCRIPT state=callback gen=1 slot=1 kind=0\n"
+        )
+        second = (
+            "EA_DEADLINE complete id=2 queued=10 due=1010 now=1100 null=1\n"
+            "EA_SCRIPT state=callback gen=1 slot=2 kind=0\n"
+        )
+        valid = queues + expiry + first + second
+        missing_pair = (
+            "EA_DEADLINE queue id=2 queued=10 due=1010\n"
+            "EA_DEADLINE expiry owner=2 due=1010 now=1100\n" + second
+        )
+        missing_queue = valid.replace(queues.splitlines(keepends=True)[0], "")
+
+        class ReleaseBarrier(Exception):
+            pass
+
+        for label, text, expected, message in (
+            (
+                "valid",
+                valid,
+                DeadlineInconclusive,
+                "DEADLINE fixture expired before prefix read; attempt inconclusive",
+            ),
+            (
+                "missing-first-queue-and-completion",
+                missing_pair,
+                AssertionError,
+                "DEADLINE abandoned SCRIPT callback mismatch",
+            ),
+            (
+                "missing-first-queue-only",
+                missing_queue,
+                AssertionError,
+                "DEADLINE invalid abandoned command settlement",
+            ),
+        ):
+            with self.subTest(label=label):
+                peer = mock.Mock()
+                peer.port = 12345
+                nginx = mock.Mock()
+                nginx.process.pid = 122
+                nginx.output_path = pathlib.Path("unused-nginx-output.log")
+                vectors = []
+
+                def factory(
+                    check,
+                    record,
+                    batches,
+                    _peer=peer,
+                    _vectors=vectors,
+                    **_kwargs,
+                ):
+                    collector = mock.Mock()
+                    collector.expected_scripts = [check, record]
+                    collector.batches = batches
+                    collector.history = []
+                    collector.condition = threading.Condition()
+                    collector.notify = lambda event: event.set()
+                    collector.gate = mock.Mock(side_effect=ReleaseBarrier)
+
+                    def start():
+                        stream = io.BytesIO(
+                            command(b"SCRIPT", b"LOAD", check)
+                            + command(b"SCRIPT", b"LOAD", record)
+                        )
+                        try:
+                            serve(collector, stream)
+                        except ReleaseBarrier:
+                            pass
+                        _vectors.extend(item[:2] for item in collector.history)
+                        self.assertTrue(batches[0].queued.is_set())
+
+                    def wait(event, reason):
+                        self.assertTrue(event.is_set(), reason)
+
+                    _peer.start.side_effect = start
+                    _peer.wait.side_effect = wait
+                    return _peer
+
+                def read(path, *_args, _text=text, **_kwargs):
+                    return {
+                        "children": "123",
+                        "tcp": "header\n",
+                        "status": "State: T\n",
+                        "error.log": _text,
+                    }.get(path.name, "")
+
+                observed = None
+                with (
+                    mock.patch.object(
+                        protocol, "scripts", return_value=(b"check", b"record")
+                    ),
+                    mock.patch.object(protocol, "CoalescedPeer", side_effect=factory),
+                    mock.patch.object(protocol, "Nginx", return_value=nginx),
+                    mock.patch.object(protocol, "fetch"),
+                    mock.patch.object(protocol, "deadline_wait"),
+                    mock.patch.object(protocol.time, "monotonic", return_value=1.1),
+                    mock.patch.object(protocol.os, "kill"),
+                    mock.patch.object(pathlib.Path, "mkdir"),
+                    mock.patch.object(pathlib.Path, "write_text"),
+                    mock.patch.object(
+                        pathlib.Path,
+                        "read_text",
+                        autospec=True,
+                        side_effect=read,
+                    ),
+                ):
+                    try:
+                        protocol.test_deadline_baseline(
+                            pathlib.Path("nginx"),
+                            pathlib.Path("module"),
+                            pathlib.Path("unused-deadline-root"),
+                            18968,
+                            "whole",
+                        )
+                    except Exception as error:  # noqa: BLE001 - asserted below
+                        observed = error
+                self.assertEqual(
+                    vectors,
+                    [[b"SCRIPT", b"LOAD"], [b"SCRIPT", b"LOAD"]],
+                )
+                self.assertEqual(
+                    nginx.stop.call_count,
+                    1,
+                    "SCRIPT-TEARDOWN-BINDING must stop nginx before reporting "
+                    "missing SCRIPT queue bindings",
+                )
+                self.assertEqual(
+                    peer.stop.call_count,
+                    1,
+                    "SCRIPT-TEARDOWN-BINDING must stop peer before reporting "
+                    "missing SCRIPT queue bindings",
+                )
+                self.assertIsInstance(observed, expected)
+                self.assertEqual(str(observed), message)
 
     def test_deadline_expiry_first_suffix_release_bound(self):
         head = (

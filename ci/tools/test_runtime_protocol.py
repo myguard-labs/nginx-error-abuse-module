@@ -4454,9 +4454,11 @@ def deadline_attempt_settled(log, prefix_drain, identity):
 def deadline_expiries(log):
     """Ignore only ownerless idle wakeups with a proved empty command queue."""
     result = []
-    for match in re.finditer(
-        r"EA_DEADLINE expiry owner=(\d+) due=(\d+) now=(\d+)", log
-    ):
+    expiry = re.compile(r"EA_DEADLINE expiry owner=(\d+) due=(\d+) now=(\d+)")
+    for marker in re.finditer(r"EA_DEADLINE expiry[^\n]*", log):
+        match = expiry.match(log, marker.start(), marker.end())
+        if match is None or match.end() != marker.end():
+            raise AssertionError("DEADLINE malformed expiry marker")
         owner, due, _ = map(int, match.groups())
         before = log[: match.start()]
         settled = {row["id"] for row in deadline_rows(before, "complete")}
@@ -5362,13 +5364,20 @@ def deadline_teardown(
                 )
                 deadline_observed_completion(final, *abandoned)
                 keys = ("id", "queued", "due")
-                if [
+                queue_ledger = [
                     tuple(row.get(key) for key in keys)
                     for row in deadline_rows(final, "queue")
-                ] != [
+                ]
+                completion_ledger = [
                     tuple(row.get(key) for key in keys)
                     for row in deadline_rows(final, "complete")
-                ]:
+                ]
+                started_commands = sum(
+                    len(batch.frames) for batch in batches if batch.queued.is_set()
+                )
+                if queue_ledger != completion_ledger or (
+                    batches and len(queue_ledger) != started_commands
+                ):
                     raise AssertionError(
                         "DEADLINE saved successful queue ledger changed"
                     )
@@ -5963,10 +5972,11 @@ http {{
             abandoned_scripts=(
                 tuple(
                     (str(int(item.identity) + 1), queue["id"])
-                    for item, queue in zip(
+                    if queue is not None
+                    else (str(int(item.identity) + 1), None)
+                    for item, queue in itertools.zip_longest(
                         batch.frames,
                         deadline_rows(log(), "queue")[: len(batch.frames)],
-                        strict=True,
                     )
                 )
                 if abandoned is not None and frame.kind == "script"
