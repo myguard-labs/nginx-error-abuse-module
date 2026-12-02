@@ -17,7 +17,8 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import suppress
+from builtins import BaseExceptionGroup
+from contextlib import nullcontext, suppress
 from itertools import groupby
 from pathlib import Path
 from unittest import mock
@@ -2297,7 +2298,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 self.assertFalse(ready.exists())
 
     @staticmethod
-    def finish_pipe_fixture(process):
+    def finish_pipe_fixture(process, *, startup_error=None):
         def signal_owned_group(sig):
             if process.returncode is not None:
                 return False
@@ -2316,6 +2317,8 @@ class MergeTimeoutObserverTests(unittest.TestCase):
             return True
 
         try:
+            if startup_error is not None:
+                raise startup_error
             process.communicate(b"Q", timeout=5)
         except BaseException as expired:
             try:
@@ -2358,6 +2361,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
             "normal",
             "no-streams",
             "communicate-error",
+            "startup-error",
             "term-exit",
             "term-timeout",
             "reaped",
@@ -2371,7 +2375,9 @@ class MergeTimeoutObserverTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 process = mock.Mock(pid=123, returncode=None)
                 expired = (
-                    BrokenPipeError("fixture communication failed")
+                    AssertionError("fixture startup failed")
+                    if mode == "startup-error"
+                    else BrokenPipeError("fixture communication failed")
                     if mode == "communicate-error"
                     else subprocess.TimeoutExpired("pipe fixture", 5)
                 )
@@ -2427,9 +2433,17 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                         self.finish_pipe_fixture(process)
                     else:
                         with self.assertRaises(type(expired)) as raised:
-                            self.finish_pipe_fixture(process)
+                            self.finish_pipe_fixture(
+                                process,
+                                startup_error=expired
+                                if mode == "startup-error"
+                                else None,
+                            )
                         self.assertIs(raised.exception, expired)
-                process.communicate.assert_called_once_with(b"Q", timeout=5)
+                if mode == "startup-error":
+                    process.communicate.assert_not_called()
+                else:
+                    process.communicate.assert_called_once_with(b"Q", timeout=5)
                 if mode in ("normal", "no-streams"):
                     observe.assert_not_called()
                     process.kill.assert_not_called()
@@ -2444,6 +2458,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                         process.kill.assert_called_once_with()
                 if mode in (
                     "communicate-error",
+                    "startup-error",
                     "term-exit",
                     "term-timeout",
                     "wait-error",
@@ -2476,58 +2491,589 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                     if stream is not None:
                         stream.close.assert_called_once_with()
 
+    def wait_pipe_fixture_ready(self, process, ready):
+        deadline = time.monotonic() + 5
+        while not ready.is_file():
+            self.assertIsNone(
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT),
+                "refusal fixture exited before readiness",
+            )
+            self.assertLess(
+                time.monotonic(), deadline, "refusal fixture startup timed out"
+            )
+            time.sleep(0.01)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux nonreaping readiness probe")
+    def test_pipe_fixture_readiness_is_bounded_and_reports_startup_errors(self):
+        for mode in ("ready", "delayed", "deadline", "exited", "stat-error"):
+            with self.subTest(mode=mode):
+                process = mock.Mock(pid=123)
+                ready = mock.Mock()
+                ready.is_file.side_effect = {
+                    "ready": [True],
+                    "delayed": [False, True],
+                    "deadline": [False],
+                    "exited": [False],
+                    "stat-error": OSError("readiness unavailable"),
+                }[mode]
+                outcome = (
+                    self.assertRaisesRegex(OSError, "readiness unavailable")
+                    if mode == "stat-error"
+                    else self.assertRaisesRegex(
+                        AssertionError,
+                        "startup timed out"
+                        if mode == "deadline"
+                        else "exited before readiness",
+                    )
+                    if mode in ("deadline", "exited")
+                    else nullcontext()
+                )
+                with (
+                    mock.patch.object(
+                        time,
+                        "monotonic",
+                        side_effect=[10, 15 if mode == "deadline" else 14.99],
+                    ),
+                    mock.patch.object(time, "sleep") as sleep,
+                    mock.patch.object(
+                        os,
+                        "waitid",
+                        return_value=mock.Mock(si_pid=123)
+                        if mode == "exited"
+                        else None,
+                    ) as observe,
+                    outcome,
+                ):
+                    self.wait_pipe_fixture_ready(process, ready)
+                self.assertEqual(sleep.call_count, int(mode == "delayed"))
+                self.assertEqual(
+                    observe.call_count,
+                    int(mode in ("delayed", "deadline", "exited")),
+                )
+                for call in observe.call_args_list:
+                    self.assertEqual(
+                        call,
+                        mock.call(os.P_PID, 123, os.WEXITED | os.WNOHANG | os.WNOWAIT),
+                    )
+                process.poll.assert_not_called()
+                process.communicate.assert_not_called()
+
     @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
     def test_pipe_fixture_cleanup_reaps_real_q_refusal_and_preserves_bystander(self):
+        self.run_pipe_fixture_adopter("check_pipe_fixture_q_refusal")
+
+    def run_pipe_fixture_adopter(self, method):
+        # Only this helper adopts the fixture's orphans. The test runner keeps
+        # its original subreaper state; no generic wait(-1) can reap a bystander.
+        with tempfile.TemporaryDirectory() as temporary:
+            record = Path(temporary) / "owned-leaf"
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import ctypes, pathlib, runpy, signal, sys\n"
+                        "def expired(signum, frame):\n"
+                        "    raise TimeoutError('owned adopter deadline')\n"
+                        "signal.signal(signal.SIGALRM, expired)\n"
+                        "signal.signal(signal.SIGTERM, expired)\n"
+                        "signal.alarm(60)\n"
+                        "libc = ctypes.CDLL(None, use_errno=True)\n"
+                        "assert libc.prctl(36, 1, 0, 0, 0) == 0\n"
+                        f"namespace = runpy.run_path({__file__!r})\n"
+                        "case = namespace['MergeTimeoutObserverTests']()\n"
+                        f"record = pathlib.Path({str(record)!r})\n"
+                        "case.pipe_fixture_leaf_record = record\n"
+                        "try:\n"
+                        f"    getattr(case, {method!r})()\n"
+                        "finally:\n"
+                        "    primary = sys.exc_info()[1]\n"
+                        "    try:\n"
+                        "        if record.is_file():\n"
+                        "            case.reap_pipe_fixture_leaf(int(record.read_text()), allow_reaped=True)\n"
+                        "    except BaseException as cleanup_error:\n"
+                        "        if primary is not None:\n"
+                        "            raise primary from cleanup_error\n"
+                        "        raise\n"
+                    ),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                try:
+                    _, stderr = process.communicate(timeout=90)
+                except BaseException as primary:
+                    # Give every primary failure, including interruption, the
+                    # same chance to finish the adopter's owned-child cleanup.
+                    try:
+                        process.terminate()
+                        _, stderr = process.communicate(timeout=30)
+                    except BaseException as cleanup_error:
+                        raise primary from cleanup_error
+                    raise primary from RuntimeError(stderr.decode(errors="replace"))
+                self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
+            finally:
+                primary_error = sys.exc_info()[1]
+                cleanup_errors = []
+                for operation in (process.kill, lambda: process.wait(timeout=5)):
+                    try:
+                        operation()
+                    except BaseException as error:  # noqa: BLE001 - defer cleanup errors
+                        cleanup_errors.append(error)
+                for stream in (process.stdout, process.stderr):
+                    try:
+                        stream.close()
+                    except BaseException as error:  # noqa: BLE001 - defer cleanup errors
+                        cleanup_errors.append(error)
+                if cleanup_errors:
+                    cleanup_error = BaseExceptionGroup(
+                        "pipe adopter cleanup failed", cleanup_errors
+                    )
+                    if primary_error is not None:
+                        raise primary_error from cleanup_error
+                    raise cleanup_error
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux isolated adopter bounds")
+    def test_pipe_fixture_adopter_bounds_and_retains_errors(self):
+        for mode in (
+            "success",
+            "nonzero",
+            "timeout",
+            "timeout-cleanup",
+            "terminate-error",
+            "interrupt",
+            "system-exit",
+            "final-cleanup",
+        ):
+            with self.subTest(mode=mode):
+                process = mock.Mock(returncode=1 if mode == "nonzero" else 0)
+                process.communicate.return_value = (b"", b"helper diagnostic")
+                expired = (
+                    KeyboardInterrupt("adopter interrupted")
+                    if mode == "interrupt"
+                    else SystemExit("adopter exiting")
+                    if mode == "system-exit"
+                    else subprocess.TimeoutExpired("adopter", 90)
+                )
+                cleanup_error = OSError("adopter cleanup failed")
+                primary_failure = mode in (
+                    "timeout",
+                    "timeout-cleanup",
+                    "terminate-error",
+                    "interrupt",
+                    "system-exit",
+                )
+                if primary_failure:
+                    process.communicate.side_effect = [
+                        expired,
+                        cleanup_error
+                        if mode == "timeout-cleanup"
+                        else (b"", b"deadline"),
+                    ]
+                if mode == "terminate-error":
+                    cleanup_error = ProcessLookupError("adopter exited at deadline")
+                    process.terminate.side_effect = cleanup_error
+                if mode == "final-cleanup":
+                    process.wait.side_effect = cleanup_error
+                outcome = (
+                    self.assertRaises(type(expired))
+                    if primary_failure
+                    else self.assertRaisesRegex(AssertionError, "helper diagnostic")
+                    if mode == "nonzero"
+                    else self.assertRaises(BaseExceptionGroup)
+                    if mode == "final-cleanup"
+                    else nullcontext()
+                )
+                with (
+                    mock.patch.object(subprocess, "Popen", return_value=process),
+                    outcome as raised,
+                ):
+                    self.run_pipe_fixture_adopter("check_pipe_fixture_q_refusal")
+                process.kill.assert_called_once_with()
+                process.wait.assert_called_once_with(timeout=5)
+                for stream in (process.stdout, process.stderr):
+                    stream.close.assert_called_once_with()
+                if primary_failure:
+                    self.assertIs(raised.exception, expired)
+                    process.terminate.assert_called_once_with()
+                    self.assertEqual(
+                        process.communicate.call_args_list,
+                        [mock.call(timeout=90)]
+                        if mode == "terminate-error"
+                        else [mock.call(timeout=90), mock.call(timeout=30)],
+                    )
+                    if mode in ("timeout-cleanup", "terminate-error"):
+                        self.assertIs(raised.exception.__cause__, cleanup_error)
+                    else:
+                        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+                else:
+                    process.terminate.assert_not_called()
+                    process.communicate.assert_called_once_with(timeout=90)
+
+    def reap_pipe_fixture_leaf(self, leaf, *, allow_reaped=False):
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                waited, _ = os.waitpid(leaf, os.WNOHANG)
+            except ChildProcessError:
+                if allow_reaped:
+                    return
+                raise
+            if waited == leaf:
+                return
+            self.assertLess(
+                time.monotonic(),
+                deadline,
+                "fixture leaf was not reaped before deadline",
+            )
+            time.sleep(0.01)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux owned leaf reaping")
+    def test_pipe_fixture_leaf_reaping_is_bounded_and_exact(self):
+        for mode in ("exited", "delayed", "deadline", "not-child", "reaped", "error"):
+            with self.subTest(mode=mode):
+                outcome = (
+                    self.assertRaisesRegex(AssertionError, "leaf was not reaped")
+                    if mode == "deadline"
+                    else self.assertRaises(ChildProcessError)
+                    if mode == "not-child"
+                    else self.assertRaisesRegex(OSError, "wait denied")
+                    if mode == "error"
+                    else nullcontext()
+                )
+                with (
+                    mock.patch.object(
+                        os,
+                        "waitpid",
+                        side_effect=ChildProcessError
+                        if mode in ("not-child", "reaped")
+                        else OSError("wait denied")
+                        if mode == "error"
+                        else [(0, 0), (456, 0)]
+                        if mode == "delayed"
+                        else [(0, 0)]
+                        if mode == "deadline"
+                        else [(456, 0)],
+                    ) as wait,
+                    mock.patch.object(
+                        time,
+                        "monotonic",
+                        side_effect=[10, 15 if mode == "deadline" else 14.99],
+                    ),
+                    mock.patch.object(time, "sleep") as sleep,
+                    outcome,
+                ):
+                    self.reap_pipe_fixture_leaf(456, allow_reaped=mode == "reaped")
+                self.assertEqual(wait.call_count, 2 if mode == "delayed" else 1)
+                for call in wait.call_args_list:
+                    self.assertEqual(call, mock.call(456, os.WNOHANG))
+                self.assertEqual(sleep.call_count, int(mode == "delayed"))
+
+    def check_pipe_fixture_q_refusal(self):
         bystander = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
             start_new_session=True,
         )
         process = None
         try:
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-c",
-                    (
-                        "import os, signal, sys, time\n"
-                        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                        "leaf = os.fork()\n"
-                        "if not leaf:\n"
-                        "    while True: time.sleep(1)\n"
-                        "print('ready', leaf, flush=True)\n"
-                        "assert sys.stdin.buffer.read(1) == b'Q'\n"
-                        "while True: time.sleep(1)\n"
-                    ),
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
-            # communicate's timeout covers startup as well as controlled Q refusal.
-            with self.assertRaises(subprocess.TimeoutExpired) as raised:
-                self.finish_pipe_fixture(process)
-            self.assertEqual(raised.exception.timeout, 5)
-            self.assertIn(b"ready", raised.exception.output)
-            self.assertEqual(process.returncode, -signal.SIGKILL)
-            leaf = int(raised.exception.output.split()[1])
-            deadline = time.monotonic() + 5
-            while not MergeProcessTests.worker_stopped(leaf):
-                self.assertLess(
-                    time.monotonic(), deadline, "fixture leaf survived cleanup"
+            with tempfile.TemporaryDirectory() as temporary:
+                ready = Path(temporary) / "ready"
+                leaf_record = getattr(
+                    self, "pipe_fixture_leaf_record", ready.parent / "leaf"
                 )
-                time.sleep(0.01)
-            with self.assertRaises(ChildProcessError):
-                os.waitpid(process.pid, os.WNOHANG)
-            self.assertIsNone(bystander.poll(), "cleanup signaled an unrelated group")
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import os, pathlib, signal, sys, time\n"
+                            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                            "leaf = os.fork()\n"
+                            "if not leaf:\n"
+                            "    while True: time.sleep(1)\n"
+                            f"pathlib.Path({str(leaf_record)!r}).write_text(str(leaf))\n"
+                            "print('ready', leaf, flush=True)\n"
+                            f"pathlib.Path({str(ready)!r}).touch()\n"
+                            "assert sys.stdin.buffer.read(1) == b'Q'\n"
+                            "print('q-consumed', flush=True)\n"
+                            "while True: time.sleep(1)\n"
+                        ),
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                try:
+                    self.wait_pipe_fixture_ready(process, ready)
+                except BaseException as error:
+                    try:
+                        self.finish_pipe_fixture(process, startup_error=error)
+                    except BaseException as cleanup_error:
+                        if cleanup_error is not error:
+                            raise error from cleanup_error
+                        raise
+                    raise
+                with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                    self.finish_pipe_fixture(process)
+                self.assertEqual(raised.exception.timeout, 5)
+                self.assertIn(b"ready", raised.exception.output)
+                self.assertIn(b"q-consumed\n", raised.exception.output)
+                self.assertEqual(process.returncode, -signal.SIGKILL)
+                leaf = int(raised.exception.output.split()[1])
+                deadline = time.monotonic() + 5
+                while not MergeProcessTests.worker_stopped(leaf):
+                    self.assertLess(
+                        time.monotonic(), deadline, "fixture leaf survived cleanup"
+                    )
+                    time.sleep(0.01)
+                self.assertEqual(int(leaf_record.read_text()), leaf)
+                self.reap_pipe_fixture_leaf(leaf)
+                self.assertFalse(
+                    Path(f"/proc/{leaf}").exists(), "fixture leaf remains unreaped"
+                )
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(process.pid, os.WNOHANG)
+                self.assertIsNone(
+                    bystander.poll(), "cleanup signaled an unrelated group"
+                )
         finally:
+            primary_error = sys.exc_info()[1]
+            cleanup_errors = []
             for child in (process, bystander):
                 if child is not None:
-                    child.kill()
-                    child.wait(timeout=5)
+                    try:
+                        child.kill()
+                    except BaseException as error:  # noqa: BLE001 - defer cleanup errors
+                        cleanup_errors.append(error)
+                    try:
+                        child.wait(timeout=5)
+                    except BaseException as error:  # noqa: BLE001 - defer cleanup errors
+                        cleanup_errors.append(error)
             if process is not None:
                 for stream in (process.stdin, process.stdout, process.stderr):
-                    stream.close()
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except BaseException as error:  # noqa: BLE001 - defer cleanup errors
+                            cleanup_errors.append(error)
+            if cleanup_errors:
+                cleanup_error = BaseExceptionGroup(
+                    "pipe refusal fixture cleanup failed", cleanup_errors
+                )
+                if primary_error is not None:
+                    raise primary_error from cleanup_error
+                raise cleanup_error
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
+    def test_pipe_fixture_refusal_rejects_startup_and_pre_q_pauses(self):
+        self.run_pipe_fixture_adopter("check_pipe_fixture_startup_and_pre_q_pauses")
+
+    def check_pipe_fixture_startup_and_pre_q_pauses(self):
+        popen = subprocess.Popen
+        for stage in (
+            "interpreter-start",
+            "post-fork-pre-ready",
+            "post-fork-exit",
+            "post-ready-pre-q",
+        ):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
+                leaf_path = Path(temporary) / "leaf"
+                probes = []
+
+                def paused_popen(
+                    argv, *, stage=stage, probes=probes, leaf_path=leaf_path, **kwargs
+                ):
+                    if kwargs.get("stdout") == subprocess.PIPE:
+                        argv = list(argv)
+                        pause = "import signal; signal.raise_signal(signal.SIGSTOP)\n"
+                        if stage == "interpreter-start":
+                            argv[2] = pause + argv[2]
+                        else:
+                            before_q = (
+                                "print('ready', leaf, flush=True)\n"
+                                if stage in ("post-fork-pre-ready", "post-fork-exit")
+                                else "assert sys.stdin.buffer.read(1) == b'Q'\n"
+                            )
+                            self.assertEqual(argv[2].count(before_q), 1)
+                            record_leaf = f"__import__('pathlib').Path({str(leaf_path)!r}).write_text(str(leaf))\n"
+                            stopped = (
+                                "os._exit(23)\n" if stage == "post-fork-exit" else pause
+                            )
+                            argv[2] = argv[2].replace(
+                                before_q, record_leaf + stopped + before_q
+                            )
+                    child = popen(argv, **kwargs)
+                    child.communicate = mock.Mock(wraps=child.communicate)
+                    probes.append(child)
+                    return child
+
+                with (
+                    mock.patch.object(subprocess, "Popen", side_effect=paused_popen),
+                    mock.patch.object(
+                        self, "finish_pipe_fixture", wraps=self.finish_pipe_fixture
+                    ) as finish,
+                    self.assertRaisesRegex(
+                        AssertionError,
+                        "q-consumed"
+                        if stage == "post-ready-pre-q"
+                        else "exited before readiness"
+                        if stage == "post-fork-exit"
+                        else "startup timed out",
+                    ),
+                ):
+                    self.check_pipe_fixture_q_refusal()
+                finish.assert_called_once()
+                self.assertEqual(
+                    probes[1].communicate.call_count, int(stage == "post-ready-pre-q")
+                )
+                self.assertEqual(len(probes), 2)
+                for child in probes:
+                    self.assertIsNotNone(child.returncode)
+                for stream in (probes[1].stdin, probes[1].stdout, probes[1].stderr):
+                    self.assertTrue(stream.closed)
+                if stage != "interpreter-start":
+                    leaf = int(leaf_path.read_text())
+                    deadline = time.monotonic() + 5
+                    while not MergeProcessTests.worker_stopped(leaf):
+                        self.assertLess(
+                            time.monotonic(), deadline, "startup leaf survived cleanup"
+                        )
+                        time.sleep(0.01)
+                    self.reap_pipe_fixture_leaf(leaf)
+                    self.assertFalse(
+                        Path(f"/proc/{leaf}").exists(), "startup leaf remains unreaped"
+                    )
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
+    def test_pipe_fixture_refusal_startup_failure_retains_primary(self):
+        primary = AssertionError("startup failure")
+        for cleanup_error in (
+            None,
+            primary,
+            OSError("stream close failed"),
+            KeyboardInterrupt(),
+        ):
+            with self.subTest(cleanup_error=type(cleanup_error).__name__):
+                process = mock.Mock()
+                bystander = mock.Mock()
+                with (
+                    mock.patch.object(
+                        subprocess, "Popen", side_effect=[bystander, process]
+                    ),
+                    mock.patch.object(
+                        self, "wait_pipe_fixture_ready", side_effect=primary
+                    ),
+                    mock.patch.object(
+                        self, "finish_pipe_fixture", side_effect=cleanup_error
+                    ) as finish,
+                    self.assertRaises(AssertionError) as raised,
+                ):
+                    self.check_pipe_fixture_q_refusal()
+                self.assertIs(raised.exception, primary)
+                if cleanup_error is not None and cleanup_error is not primary:
+                    self.assertIs(raised.exception.__cause__, cleanup_error)
+                finish.assert_called_once_with(process, startup_error=primary)
+                for child in (process, bystander):
+                    child.kill.assert_called_once_with()
+                    child.wait.assert_called_once_with(timeout=5)
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
+    def test_pipe_fixture_refusal_cleanup_failures_remain_independent(self):
+        refusal_test = self.check_pipe_fixture_q_refusal
+        for primary_type in (None, AssertionError, KeyboardInterrupt, SystemExit):
+            for failures in (
+                None,
+                (),
+                ("probe.kill",),
+                ("probe.wait",),
+                ("probe.kill", "probe.wait"),
+                ("bystander.kill",),
+                ("bystander.wait",),
+                ("probe.wait", "bystander.kill", "bystander.wait"),
+                ("stdin.close", "stdout.close"),
+            ):
+                with self.subTest(primary=primary_type, failures=failures):
+                    process = mock.Mock(returncode=-signal.SIGKILL)
+                    bystander = mock.Mock()
+                    bystander.poll.return_value = None
+                    operations = {
+                        "probe.kill": process.kill,
+                        "probe.wait": process.wait,
+                        "bystander.kill": bystander.kill,
+                        "bystander.wait": bystander.wait,
+                    }
+                    if failures is None:
+                        process.stdin = process.stdout = process.stderr = None
+                        failures = ()
+                    else:
+                        operations.update(
+                            {
+                                "stdin.close": process.stdin.close,
+                                "stdout.close": process.stdout.close,
+                                "stderr.close": process.stderr.close,
+                            }
+                        )
+                    errors = []
+                    for name in failures:
+                        error = (
+                            subprocess.TimeoutExpired(name, 5)
+                            if name.endswith(".wait")
+                            else OSError(name)
+                        )
+                        operations[name].side_effect = error
+                        errors.append(error)
+                    primary = primary_type("primary failure") if primary_type else None
+                    refusal = subprocess.TimeoutExpired(
+                        "probe", 5, output=b"ready 456\nq-consumed\n"
+                    )
+                    outcome = (
+                        self.assertRaises(BaseException)
+                        if primary is not None or errors
+                        else nullcontext()
+                    )
+                    with (
+                        mock.patch.object(
+                            subprocess, "Popen", side_effect=[bystander, process]
+                        ),
+                        mock.patch.object(self, "wait_pipe_fixture_ready"),
+                        mock.patch.object(
+                            self, "finish_pipe_fixture", side_effect=primary or refusal
+                        ),
+                        mock.patch.object(
+                            MergeProcessTests, "worker_stopped", return_value=True
+                        ),
+                        mock.patch.object(self, "reap_pipe_fixture_leaf"),
+                        mock.patch.object(Path, "read_text", return_value="456"),
+                        mock.patch.object(Path, "exists", return_value=False),
+                        mock.patch.object(os, "waitpid", side_effect=ChildProcessError),
+                        mock.patch.object(os, "kill") as kill,
+                        mock.patch.object(os, "killpg") as killpg,
+                        outcome as raised,
+                    ):
+                        refusal_test()
+                    observed = raised.exception if raised is not None else None
+                    if primary is not None:
+                        self.assertIs(observed, primary)
+                        cleanup_error = observed.__cause__
+                    else:
+                        cleanup_error = observed
+                    if errors:
+                        self.assertIsInstance(cleanup_error, BaseExceptionGroup)
+                        self.assertEqual(list(cleanup_error.exceptions), errors)
+                    else:
+                        self.assertIsNone(cleanup_error)
+                    for name, operation in operations.items():
+                        if name.endswith(".wait"):
+                            operation.assert_called_once_with(timeout=5)
+                        else:
+                            operation.assert_called_once_with()
+                    kill.assert_not_called()
+                    killpg.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
     def test_pipe_fixture_refusal_spawn_failure_cleans_bystander(self):
@@ -2540,7 +3086,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 ) as popen,
                 self.assertRaisesRegex(OSError, "spawn failed"),
             ):
-                self.test_pipe_fixture_cleanup_reaps_real_q_refusal_and_preserves_bystander()
+                self.check_pipe_fixture_q_refusal()
             self.assertEqual(popen.call_count, len(spawned) + 1)
         bystander.kill.assert_called_once_with()
         bystander.wait.assert_called_once_with(timeout=5)
