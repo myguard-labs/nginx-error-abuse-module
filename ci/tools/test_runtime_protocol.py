@@ -2588,6 +2588,73 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 False,
             )
 
+    def test_deadline_rejects_malformed_arm_markers(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        setup = "EA_DEADLINE arm owner=0 queued=0 due=0 now=0 timer=1000\n"
+        refresh = "EA_DEADLINE arm owner=2 queued=0 due=1000 now=150 timer=1000\n"
+        completion = "EA_DEADLINE complete id=2 queued=0 due=1000 now=900 null=0\n"
+        callback = "EA_COALESCE get id=7 kind=4 failures=0\n"
+        idle = "EA_DEADLINE idle owner=0 now=900\n"
+        completions = deadline_rows(completion, "complete")
+
+        def final(log):
+            deadline_teardown(
+                mock.Mock(),
+                mock.Mock(),
+                lambda: log,
+                [("get", "7", 4, 0)],
+                completions=completions,
+                posts=[],
+            )
+
+        for name, connection in (("owned", ""), ("owner-zero", setup)):
+            with self.subTest(control=name):
+                good = queue + connection + refresh + completion + callback + idle
+                deadline_owner(good, 2)
+                deadline_completion(good, 2, False)
+                final(good)
+                bare = good.replace(completion, "EA_DEADLINE arm\n" + completion)
+                for path, check in (
+                    ("owner", lambda bare=bare: deadline_owner(bare, 2)),
+                    (
+                        "completion",
+                        lambda bare=bare: deadline_completion(bare, 2, False),
+                    ),
+                    ("teardown", lambda bare=bare: final(bare)),
+                ):
+                    with (
+                        self.subTest(control=name, path=path),
+                        self.assertRaisesRegex(AssertionError, "malformed arm marker"),
+                    ):
+                        check()
+
+        good = queue + setup + refresh + completion + callback + idle
+        malformed_setup = good.replace(setup, "EA_DEADLINE arm owner=0\n")
+        for path, check in (
+            ("owner", lambda: deadline_owner(malformed_setup, 2)),
+            ("teardown", lambda: final(malformed_setup)),
+        ):
+            with (
+                self.subTest(control="malformed-owner-zero", path=path),
+                self.assertRaisesRegex(AssertionError, "malformed arm marker"),
+            ):
+                check()
+
+        extended = good.replace(refresh, refresh.replace("timer=1000", "timer=1001"))
+        with self.assertRaisesRegex(AssertionError, "due extended"):
+            deadline_owner(extended, 2)
+        with self.assertRaisesRegex(AssertionError, "due extended"):
+            final(extended)
+        with self.assertRaisesRegex(AssertionError, "malformed expiry marker"):
+            deadline_expiries(good + "EA_DEADLINE expiry\n")
+
+        spaced = good.replace(refresh, refresh.rstrip("\n") + " \n").replace(
+            completion, completion.rstrip("\n") + " \n"
+        )
+        unrelated = spaced + "EA_DEADLINE expiry owner=0 due=0 now=901\n"
+        deadline_completion(unrelated, 2, False)
+        final(unrelated)
+
     def test_deadline_activity_requires_log_order(self):
         queue = "EA_DEADLINE queue id=1 queued=0 due=1000\n"
         arm = "EA_DEADLINE arm owner=1 queued=0 due=1000 now=850 timer=1000\n"
@@ -2783,6 +2850,122 @@ class CoalescedBoundaryControls(unittest.TestCase):
                         peer.serve(stream)
                 else:
                     peer.serve(stream)
+
+    def test_deadline_saved_prefix_yield_precedes_final_expiry(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        begin = "EA_DRAIN begin id=7 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=990\n"
+        arm = "EA_DEADLINE arm owner=2 queued=0 due=1000 now=990 timer=1000\n"
+        reader = "EA_GET state=read len=1 pos=1 task=0 pending=1 tokens=1 parked=1 timer=1 bytes=24\n"
+        end = (
+            "EA_DRAIN end id=7 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
+        frame = CoalescedFrame("get", "deadline-get", b"$-1\r\n")
+        prefix = states(reader)[0]
+
+        def verify(snapshot):
+            deadline_verify_prefix(
+                snapshot,
+                len(queue),
+                {"length": 0, "pos": 0, "bytes": ""},
+                b"",
+                frame,
+                1,
+                [],
+                prefix,
+                {"id": 7},
+                2,
+                1000,
+            )
+
+        def teardown(snapshot, tail=""):
+            logs = [snapshot]
+            nginx = mock.Mock()
+            nginx.stop.side_effect = lambda: logs.append(tail)
+            deadline_teardown(
+                nginx,
+                mock.Mock(),
+                lambda: "".join(logs),
+                None,
+                inconclusive="late release",
+                abandoned=(2, 1000),
+                abandoned_get="7",
+                late_release={
+                    "prefix_drain": 7,
+                    "release_ms": 1003.1,
+                    "callback": ("get", "7", 4, 0),
+                    "length": 5,
+                },
+            )
+
+        for name, yielded, expired in (
+            ("backward", 1002, 1001),
+            ("equal", 1001, 1001),
+            ("forward", 1001, 1002),
+            ("no-prefix-yield", None, 1001),
+        ):
+            yield_row = (
+                ""
+                if yielded is None
+                else f"EA_DRAIN yield id=7 owner=2 due=1000 now={yielded}\n"
+            )
+            snapshot = queue + begin + arm + reader + yield_row + end
+            # Both stopped-worker barriers precede the timer-only settlement.
+            verify(snapshot)
+            verify(snapshot)
+            tail = (
+                f"EA_DEADLINE expiry owner=2 due=1000 now={expired}\n"
+                f"EA_DEADLINE complete id=2 queued=0 due=1000 now={expired} null=1\n"
+                "EA_COALESCE get id=7 kind=0 failures=1\n"
+            )
+            final = snapshot + tail
+            for path, check in (
+                (
+                    "suffix",
+                    lambda final=final: deadline_suffix_dispatch(
+                        final, 7, 1000, 2, 1003.1
+                    ),
+                ),
+                (
+                    "teardown",
+                    lambda snapshot=snapshot, tail=tail: teardown(snapshot, tail),
+                ),
+            ):
+                with self.subTest(case=name, path=path):
+                    if name == "backward":
+                        with self.assertRaisesRegex(
+                            AssertionError, "invalid prefix read-loop due yield"
+                        ) as caught:
+                            check()
+                        self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+                    else:
+                        with self.assertRaises(DeadlineInconclusive):
+                            check()
+
+        valid = (
+            queue
+            + begin
+            + arm
+            + reader
+            + "EA_DRAIN yield id=7 owner=2 due=1000 now=1001\n"
+            + end
+            + "EA_DEADLINE expiry owner=2 due=1000 now=1001\n"
+            + "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
+            + "EA_COALESCE get id=7 kind=0 failures=1\n"
+        )
+        for invalid in (
+            valid.replace("yield id=7 owner=2", "yield id=7 owner=99"),
+            valid.replace("yield id=7 owner=2 due=1000", "yield id=7 owner=2 due=1002"),
+            valid.replace("yield id=7 owner=2 due=1000 now=1001", "yield"),
+            valid.replace("expiry owner=2", "expiry owner=99"),
+            valid.replace("expiry owner=2 due=1000", "expiry owner=2 due=1002"),
+            valid.replace("null=1", "null=0"),
+            valid.replace(
+                "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n", ""
+            ),
+        ):
+            with self.subTest(log=invalid), self.assertRaises(AssertionError) as caught:
+                teardown(invalid)
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
 
     def test_deadline_expiry_settles_before_read(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
@@ -3029,6 +3212,141 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 inconclusive="late release",
                 abandoned=(2, 1000),
             )
+
+    def test_deadline_timeout_requires_exact_started_queue(self):
+        queues = (
+            "EA_DEADLINE queue id=41 queued=0 due=1000\n"
+            "EA_DEADLINE queue id=42 queued=1 due=1001\n"
+        )
+        arm = "EA_DEADLINE arm owner=41 queued=0 due=1000 now=150 timer=1000\n"
+        expiry = "EA_DEADLINE expiry owner=41 due=1000 now=1001\n"
+        first = (
+            "EA_DEADLINE complete id=41 queued=0 due=1000 now=1001 null=1\n"
+            "EA_SCRIPT state=callback gen=1 slot=1 kind=0\n"
+        )
+        second = (
+            "EA_DEADLINE complete id=42 queued=1 due=1001 now=1001 null=1\n"
+            "EA_SCRIPT state=callback gen=1 slot=2 kind=0\n"
+        )
+        extra_queue = "EA_DEADLINE queue id=43 queued=2 due=1002\n"
+        extra_null = "EA_DEADLINE complete id=43 queued=2 due=1002 now=1001 null=1\n"
+        values = (b"check", b"record")
+        scripts = CoalescedBatch(
+            [
+                CoalescedFrame("script", str(i), b"$40\r\n" + digest(value) + b"\r\n")
+                for i, value in enumerate(values)
+            ]
+        )
+        batches = [
+            scripts,
+            CoalescedBatch([CoalescedFrame("get", "deadline-get", b"$-1\r\n")]),
+            CoalescedBatch(
+                [CoalescedFrame("record", "deadline-record", b":1\r\n", status=404)]
+            ),
+        ]
+        wire = b"".join(
+            b"*3\r\n$6\r\nSCRIPT\r\n$4\r\nLOAD\r\n$"
+            + str(len(value)).encode()
+            + b"\r\n"
+            + value
+            + b"\r\n"
+            for value in values
+        )
+        deadline_abandon_batch(scripts)
+        peer = CoalescedPeer(*values, batches, ack_timeout=0.01)
+        stream = io.BytesIO(wire)
+        peer.serve(stream)
+        self.assertEqual(
+            peer.history, [[b"SCRIPT", b"LOAD", value] for value in values]
+        )
+        self.assertEqual(stream.tell(), len(wire))
+        self.assertTrue(scripts.queued.is_set())
+        self.assertTrue(all(not batch.queued.is_set() for batch in batches[1:]))
+        with self.assertRaisesRegex(
+            AssertionError, "unexpected COALESCE extra command"
+        ):
+            CoalescedPeer(*values, batches, ack_timeout=0.01).serve(
+                io.BytesIO(wire + b"*1\r\n$3\r\nGET\r\n")
+            )
+
+        def final(log, shutdown=""):
+            lines = [log]
+            nginx, final_peer = mock.Mock(), mock.Mock()
+            nginx.stop.side_effect = lambda: lines.append(shutdown)
+            try:
+                deadline_teardown(
+                    nginx,
+                    final_peer,
+                    lambda: "".join(lines),
+                    None,
+                    inconclusive="first SCRIPT timeout",
+                    abandoned=(42, 1001),
+                    abandoned_scripts=(("1", 41), ("2", 42)),
+                    batches=batches,
+                    access=list,
+                )
+            finally:
+                nginx.stop.assert_called_once()
+                final_peer.wait_closed.assert_called_once()
+                final_peer.stop.assert_called_once()
+
+        # Only the two decoded SCRIPT commands started; GET/record need no
+        # queue, completion, callback or HTTP row on this timeout path.
+        for timeout in (
+            expiry + first + second,
+            "EA_DRAIN begin id=8 fd=10 now=999\n"
+            + first
+            + second
+            + "EA_DRAIN end id=8 fd=-1\n",
+            first.replace("now=1001 null=1", "now=999 null=0").replace(
+                "kind=0", "kind=1"
+            )
+            + expiry.replace("owner=41 due=1000", "owner=42 due=1001")
+            + second,
+        ):
+            good = queues + arm + timeout
+            with self.subTest(timeout=timeout):
+                with self.assertRaisesRegex(
+                    DeadlineInconclusive, "first SCRIPT timeout"
+                ):
+                    final(good)
+                for shutdown in (
+                    (False, True) if timeout.startswith(expiry) else (False,)
+                ):
+                    with (
+                        self.subTest(shutdown=shutdown),
+                        self.assertRaisesRegex(
+                            AssertionError, "DEADLINE timeout queue ledger changed"
+                        ) as caught,
+                    ):
+                        final(
+                            queues
+                            + arm
+                            + extra_queue
+                            + timeout.replace(
+                                second, second + ("" if shutdown else extra_null)
+                            ),
+                            extra_null if shutdown else "",
+                        )
+                    self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+        for invalid in (
+            queues + arm + extra_queue + expiry + first + second,
+            queues + arm + expiry + first + second + extra_null,
+            queues + arm + extra_queue + expiry + first + extra_null + second,
+            queues + arm + expiry + first + second + extra_queue + extra_null,
+            queues
+            + arm
+            + expiry
+            + first
+            + second.replace("slot=2 kind=0", "slot=2 kind=1"),
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaises(AssertionError) as caught,
+            ):
+                final(invalid)
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
 
     def test_deadline_boundary_preemption_null(self):
         queue = "EA_DEADLINE queue id=1 queued=0 due=1000\n"
@@ -3770,6 +4088,76 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 batches=batches,
             )
 
+        saved = CoalescedBatch(
+            [CoalescedFrame("get", "deadline-get", b"$-1\r\n")], split=1
+        )
+        saved.queued.set()
+        unstarted = CoalescedBatch(
+            [CoalescedFrame("record", "deadline-record", b":1\r\n", status=404)],
+            split=1,
+        )
+        saved_log = (
+            "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+            "EA_DEADLINE arm owner=2 queued=0 due=1000 now=150 timer=1000\n"
+            "EA_DRAIN begin id=7 fd=10 now=150\nEA_DRAIN end id=7 fd=10\n"
+            "EA_DRAIN begin id=8 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=991\n"
+            "EA_DEADLINE complete id=2 queued=0 due=1000 now=991 null=0\n"
+            "EA_COALESCE get id=7 kind=4 failures=0\n"
+            "EA_GET state=read len=5 pos=5 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=3a310d0a00\n"
+            "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
+
+        def saved_check(initial, shutdown=()):
+            lines = list(initial)
+            nginx = mock.Mock()
+            nginx.stop.side_effect = lambda: lines.extend(shutdown)
+            deadline_teardown(
+                nginx,
+                mock.Mock(),
+                lambda: saved_log,
+                None,
+                inconclusive="late resumed sample",
+                abandoned=(2, 1000),
+                abandoned_get="7",
+                late_release={
+                    "prefix_drain": 7,
+                    "release_ms": 990.9,
+                    "callback": ("get", "7", 4, 0),
+                    "length": 5,
+                },
+                access=lambda: lines,
+                batches=[saved, unstarted],
+            )
+
+        with self.assertRaisesRegex(DeadlineInconclusive, "late resumed sample"):
+            saved_check(["deadline-get 200"])
+        for initial, shutdown in (
+            ([], ()),
+            (["deadline-get 200"], ("deadline-get 200",)),
+            (["deadline-get 200"], ("deadline-get 429",)),
+            ([], ("deadline-get 429",)),
+        ):
+            with (
+                self.subTest(initial=initial, shutdown=shutdown),
+                self.assertRaisesRegex(
+                    AssertionError, "repeated HTTP completion"
+                ) as caught,
+            ):
+                saved_check(initial, shutdown)
+            self.assertNotIsInstance(caught.exception, DeadlineInconclusive)
+
+        # A batch with no successful completion still has no required HTTP row.
+        with self.assertRaisesRegex(DeadlineInconclusive, "unstarted"):
+            deadline_teardown(
+                mock.Mock(),
+                mock.Mock(),
+                lambda: "",
+                None,
+                inconclusive="unstarted",
+                access=list,
+                batches=[unstarted],
+            )
+
     def test_deadline_shutdown_callback_ledger(self):
         callback = "EA_COALESCE get id=3 kind=4 failures=0\n"
         expected = [("get", "3", 4, 0)]
@@ -4238,9 +4626,17 @@ class CoalescedBoundaryControls(unittest.TestCase):
 DEADLINE_ROW = re.compile(
     r"EA_DEADLINE (queue|arm|complete|idle) ((?:[a-z]+=[0-9]+ ?)+)"
 )
+DEADLINE_ARM = re.compile(
+    r"EA_DEADLINE arm owner=[0-9]+ queued=[0-9]+ due=[0-9]+ "
+    r"now=[0-9]+ timer=[0-9]+ ?"
+)
 
 
 def deadline_rows(log, kind):
+    if kind == "arm":
+        for marker in re.finditer(r"EA_DEADLINE arm(?= |\n|$)[^\n]*", log):
+            if DEADLINE_ARM.fullmatch(marker[0]) is None:
+                raise AssertionError("DEADLINE malformed arm marker")
     return [
         {key: int(value) for key, value in re.findall(r"([a-z]+)=([0-9]+)", m[2])}
         for m in DEADLINE_ROW.finditer(log)
@@ -4697,6 +5093,11 @@ def deadline_suffix_dispatch(log, prefix_drain, due, identity=None, release_ms=N
         if release_ms is not None and dispatch["now"] < math.floor(release_ms):
             raise AssertionError("DEADLINE suffix dispatch preceded release")
     if expiry is not None and (suffix is None or expiry.start() < suffix.start()):
+        if prefix_end is not None and re.search(
+            rf"EA_DRAIN begin id={prefix_drain} ", log
+        ):
+            # Recheck the saved prefix against the final timer settlement.
+            deadline_prefix_yield(log, {"id": prefix_drain})
         try:
             deadline_observed_completion(
                 log, identity, due, require_expiry_settlement=True
@@ -5388,6 +5789,11 @@ def deadline_teardown(
                     raise AssertionError(
                         "DEADLINE saved successful callback ledger changed"
                     )
+                if access is not None:
+                    coalesced_check_access(
+                        access(),
+                        [batch for batch in batches if batch.queued.is_set()],
+                    )
             else:
                 if late_release is not None:
                     try:
@@ -5471,6 +5877,13 @@ def deadline_teardown(
                     if row[:2] in (("get", abandoned_get), ("record", abandoned_record))
                 )
             coalesced_check_callbacks(final, final_callbacks)
+        if (
+            abandoned is not None
+            and batches
+            and len(deadline_rows(final, "queue"))
+            != sum(len(batch.frames) for batch in batches if batch.queued.is_set())
+        ):
+            raise AssertionError("DEADLINE timeout queue ledger changed")
         if expected is None:
             if access is not None:
                 coalesced_check_access(access(), completed_batches)
