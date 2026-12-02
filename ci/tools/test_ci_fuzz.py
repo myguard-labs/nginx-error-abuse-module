@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes
+import errno
 import importlib.util
 import json
 import os
@@ -43,7 +44,7 @@ class MergeProcessTests(unittest.TestCase):
         if sys.platform == "linux":
             try:
                 status = Path(f"/proc/{pid}/stat").read_text()
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 return True  # Reaped between kill(0) and the state read.
             # The command name may contain spaces and parentheses.
             fields = status.rpartition(")")[2].split()
@@ -67,6 +68,50 @@ class MergeProcessTests(unittest.TestCase):
             )
         with self.assertRaises(ProcessLookupError):
             os.kill(child.pid, 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux proc read race control")
+    def test_worker_liveness_handles_proc_read_exit_races_and_errors(self):
+        for code in (errno.ENOENT, errno.ESRCH):
+            error = OSError(code, os.strerror(code))
+            with (
+                self.subTest(errno=code),
+                mock.patch.object(os, "kill", return_value=None) as kill,
+                mock.patch.object(Path, "read_text", side_effect=error) as read,
+            ):
+                try:
+                    stopped = self.worker_stopped(123)
+                except (FileNotFoundError, ProcessLookupError) as read_error:
+                    self.fail(
+                        f"exited worker proc read escaped: errno={read_error.errno}"
+                    )
+                self.assertTrue(stopped, "exited worker reported as running")
+                kill.assert_called_once_with(123, 0)
+                read.assert_called_once_with()
+        for status, stopped in (
+            ("123 (worker (name)) S 1 2", False),
+            ("123 (worker) R 1 2", False),
+            ("123 (worker (name)) Z 1 2", True),
+        ):
+            with (
+                self.subTest(status=status),
+                mock.patch.object(os, "kill", return_value=None) as kill,
+                mock.patch.object(Path, "read_text", return_value=status) as read,
+            ):
+                self.assertEqual(self.worker_stopped(123), stopped)
+                kill.assert_called_once_with(123, 0)
+                read.assert_called_once_with()
+        for code in (errno.EACCES, errno.EIO):
+            error = OSError(code, os.strerror(code))
+            with (
+                self.subTest(errno=code),
+                mock.patch.object(os, "kill", return_value=None) as kill,
+                mock.patch.object(Path, "read_text", side_effect=error) as read,
+                self.assertRaises(type(error)) as raised,
+            ):
+                self.worker_stopped(123)
+            self.assertIs(raised.exception, error)
+            kill.assert_called_once_with(123, 0)
+            read.assert_called_once_with()
 
     @unittest.skipUnless(sys.platform == "linux", "Linux process state control")
     def test_worker_liveness_keeps_running_processes_live(self):
