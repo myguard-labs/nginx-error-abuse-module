@@ -2,17 +2,21 @@
 """Fuzz orchestration controls, including a bounded real ASan merge probe."""
 
 import argparse
+import ctypes
 import importlib.util
+import json
 import os
 import runpy
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import suppress
 from itertools import groupby
 from pathlib import Path
 from unittest import mock
@@ -1646,12 +1650,143 @@ class FuzzTests(unittest.TestCase):
             fuzz.run(self.root, "120")
 
 
+def merge_timeout_snapshot(process, *, proc_root=Path("/proc")):
+    """Best-effort, non-atomic Linux snapshot; never read argv or environment."""
+    snapshot = {
+        "pid": process.pid,
+        "poll": process.poll(),
+        # run_merge starts a new session, so both IDs equal the original PID,
+        # even after that parent exits and leaves descendants holding pipes.
+        "owned_pgrp": process.pid,
+        "pipes": {},
+        "processes": [],
+    }
+    for name in ("stdout", "stderr"):
+        stream = getattr(process, name)
+        try:
+            info = os.fstat(stream.fileno())
+            snapshot["pipes"][name] = (
+                info.st_ino if stat.S_ISFIFO(info.st_mode) else "not-pipe"
+            )
+        except (AttributeError, OSError, ValueError):
+            snapshot["pipes"][name] = "unavailable"
+    if sys.platform != "linux":
+        snapshot["scan"] = "unsupported"
+        return snapshot
+
+    deadline = time.monotonic() + 0.2
+    errors = {"missing": 0, "inaccessible": 0, "other": 0}
+
+    def read_small(path, limit):
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("proc field exceeds limit")
+        return data
+
+    def record(pid):
+        directory = proc_root / str(pid)
+        # Drop comm entirely: process names can contain spaces/parentheses.
+        fields = read_small(directory / "stat", 4096).rpartition(b")")[2].split()
+        if len(fields) < 20:
+            raise ValueError("short proc stat")
+        ppid, pgrp, session = map(int, fields[1:4])
+        if pgrp != process.pid or session != process.pid:
+            return
+        member = {
+            "pid": pid,
+            "ppid": ppid,
+            "pgrp": pgrp,
+            "state": fields[0].decode("ascii")[:1],
+        }
+        snapshot["processes"].append(member)
+        try:
+            wchan = read_small(directory / "wchan", 64).strip()
+            member["wchan"] = (
+                wchan.decode("ascii")
+                if wchan.replace(b"_", b"").isalnum()
+                else "unknown"
+            )
+        except (OSError, ValueError):
+            member["wchan"] = "unavailable"
+        for fd, name in ((1, "stdout"), (2, "stderr")):
+            try:
+                target = os.readlink(directory / "fd" / str(fd))
+                inode = target.removeprefix("pipe:[").removesuffix("]")
+                member[name] = (
+                    int(inode)
+                    if target == f"pipe:[{inode}]"
+                    and inode.isascii()
+                    and inode.isdecimal()
+                    else "not-pipe"
+                )
+            except (OSError, ValueError):
+                member[name] = "unavailable"
+
+    def observe(pid):
+        try:
+            record(pid)
+        except FileNotFoundError:
+            errors["missing"] += 1
+        except PermissionError:
+            errors["inaccessible"] += 1
+        except (OSError, ValueError):
+            errors["other"] += 1
+
+    observe(process.pid)  # The direct child takes priority over the bounded scan.
+    snapshot["scan"] = "complete"
+    with os.scandir(proc_root) as entries:
+        for count, entry in enumerate(entries):
+            if time.monotonic() >= deadline:
+                snapshot["scan"] = "time-limit"
+                break
+            if count >= 4096:
+                snapshot["scan"] = "entry-limit"
+                break
+            if len(snapshot["processes"]) >= 8:
+                snapshot["scan"] = "group-limit"
+                break
+            if entry.name.isascii() and entry.name.isdecimal():
+                pid = int(entry.name)
+                if pid != process.pid:
+                    observe(pid)
+    snapshot["errors"] = errors
+    return snapshot
+
+
 def sanitizer_merge_execute(original_run, completed, *args, **kwargs):
     kwargs["timeout"] = 30
+    original_communicate = subprocess.Popen.communicate
+    first_communicate = True
+
+    def communicate(process, *call_args, **call_kwargs):
+        nonlocal first_communicate
+        first = first_communicate
+        first_communicate = False
+        try:
+            return original_communicate(process, *call_args, **call_kwargs)
+        except subprocess.TimeoutExpired as error:
+            if first:
+                note = "merge pre-termination: <observer-error>"
+                # Failed/interrupted diagnostics must preserve the timeout and
+                # leave run_merge's termination/reaping path intact.
+                with suppress(BaseException):
+                    snapshot = merge_timeout_snapshot(process)
+                    payload = json.dumps(snapshot, sort_keys=True)
+                    suffix = " <truncated>" if len(payload) > 8192 else ""
+                    note = "merge pre-termination: " + payload[:8192] + suffix
+                error.add_note(note)
+            raise
+
     try:
-        result = original_run(
-            *args, **kwargs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-        )
+        with mock.patch.object(subprocess.Popen, "communicate", new=communicate):
+            result = original_run(
+                *args,
+                **kwargs,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
     except subprocess.TimeoutExpired as error:
         limit = 4096
 
@@ -1687,6 +1822,439 @@ def sanitizer_merge_execute(original_run, completed, *args, **kwargs):
         raise
     completed.append(result)
     return result
+
+
+class MergeTimeoutObserverTests(unittest.TestCase):
+    def test_success_and_first_timeout_only(self):
+        process = mock.Mock(pid=123)
+        first = subprocess.TimeoutExpired("merge", 30)
+        later = subprocess.TimeoutExpired("merge", 5)
+
+        def run(*_args, **_kwargs):
+            try:
+                process.communicate = lambda **kw: subprocess.Popen.communicate(
+                    process, **kw
+                )
+                process.communicate(timeout=30)
+            except subprocess.TimeoutExpired as error:
+                self.assertIs(error, first)
+                self.assertEqual(
+                    error.__notes__, ['merge pre-termination: {"pid": 123}']
+                )
+                with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                    process.communicate(timeout=5)
+                self.assertIs(raised.exception, later)
+                raise
+
+        with (
+            mock.patch.object(
+                subprocess.Popen, "communicate", side_effect=[first, later]
+            ) as wait,
+            mock.patch.object(
+                sys.modules[__name__],
+                "merge_timeout_snapshot",
+                return_value={"pid": 123},
+            ) as observe,
+            self.assertRaises(subprocess.TimeoutExpired) as raised,
+        ):
+            sanitizer_merge_execute(run, [], ["merge"])
+        self.assertIs(raised.exception, first)
+        self.assertEqual(wait.call_count, 2)
+        observe.assert_called_once_with(process)
+        self.assertFalse(hasattr(later, "__notes__"))
+        completed = []
+        with (
+            mock.patch.object(subprocess.Popen, "communicate", return_value=("ok", "")),
+            mock.patch.object(
+                sys.modules[__name__], "merge_timeout_snapshot"
+            ) as observe,
+        ):
+
+            def success(*_args, **kwargs):
+                self.assertEqual(kwargs["timeout"], 30)
+                subprocess.Popen.communicate(process, timeout=30)
+                return "success"
+
+            self.assertEqual(
+                sanitizer_merge_execute(success, completed, ["merge"]), "success"
+            )
+        observe.assert_not_called()
+        self.assertEqual(completed, ["success"])
+
+    def test_observer_errors_leave_same_timeout_and_cleanup(self):
+        for failure in (
+            OSError("unavailable"),
+            RuntimeError("broken"),
+            KeyboardInterrupt(),
+        ):
+            expired = subprocess.TimeoutExpired("merge", 30)
+            cleaned = []
+            process = mock.Mock(pid=123)
+
+            def run(*_args, process=process, cleaned=cleaned, **_kwargs):
+                try:
+                    subprocess.Popen.communicate(process, timeout=30)
+                finally:
+                    cleaned.append(True)
+
+            with (
+                self.subTest(failure=type(failure).__name__),
+                mock.patch.object(subprocess.Popen, "communicate", side_effect=expired),
+                mock.patch.object(
+                    sys.modules[__name__], "merge_timeout_snapshot", side_effect=failure
+                ),
+                self.assertRaises(subprocess.TimeoutExpired) as raised,
+            ):
+                sanitizer_merge_execute(run, [], ["merge"])
+            self.assertIs(raised.exception, expired)
+            self.assertEqual(cleaned, [True])
+            self.assertIn("merge pre-termination: <observer-error>", expired.__notes__)
+
+    def test_snapshot_note_output_is_bounded(self):
+        expired = subprocess.TimeoutExpired("merge", 30)
+        process = mock.Mock()
+
+        def run(*_args, **_kwargs):
+            subprocess.Popen.communicate(process, timeout=30)
+
+        with (
+            mock.patch.object(subprocess.Popen, "communicate", side_effect=expired),
+            mock.patch.object(
+                sys.modules[__name__],
+                "merge_timeout_snapshot",
+                return_value={"oversized": "x" * 10000},
+            ),
+            self.assertRaises(subprocess.TimeoutExpired) as raised,
+        ):
+            sanitizer_merge_execute(run, [], ["merge"])
+        self.assertIs(raised.exception, expired)
+        self.assertEqual(
+            len(expired.__notes__[0]),
+            len("merge pre-termination: ") + 8192 + len(" <truncated>"),
+        )
+        self.assertTrue(expired.__notes__[0].endswith(" <truncated>"))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux proc snapshot")
+    def test_missing_inaccessible_malformed_and_oversized_processes(self):
+        process = mock.Mock(pid=123, stdout=None, stderr=None)
+        process.poll.return_value = None
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for failure, counter in (
+                (FileNotFoundError(), "missing"),
+                (PermissionError(), "inaccessible"),
+                (OSError(), "other"),
+            ):
+                with mock.patch.object(Path, "open", side_effect=failure):
+                    result = merge_timeout_snapshot(process, proc_root=root)
+                self.assertEqual(result["errors"][counter], 1)
+                self.assertEqual(result["processes"], [])
+                self.assertEqual(
+                    result["pipes"], {"stdout": "unavailable", "stderr": "unavailable"}
+                )
+            child = root / "123"
+            child.mkdir()
+            for data in (b"short", b"x" * 4097):
+                (child / "stat").write_bytes(data)
+                self.assertEqual(
+                    merge_timeout_snapshot(process, proc_root=root)["errors"]["other"],
+                    1,
+                )
+            (child / "stat").write_bytes(
+                b"123 (private (name)) S 1 123 123 " + b"0 " * 16
+            )
+            (child / "wchan").write_bytes(b"w" * 65)
+            result = merge_timeout_snapshot(process, proc_root=root)
+            self.assertEqual(result["processes"][0]["wchan"], "unavailable")
+            self.assertEqual(result["processes"][0]["stdout"], "unavailable")
+            self.assertNotIn("private", json.dumps(result))
+            with (
+                mock.patch.object(os, "scandir", side_effect=PermissionError),
+                self.assertRaises(PermissionError),
+            ):
+                merge_timeout_snapshot(process, proc_root=root)
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertEqual(merge_timeout_snapshot(process)["scan"], "unsupported")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux proc snapshot")
+    def test_scan_time_entry_group_and_read_bounds(self):
+        process = mock.Mock(pid=123, stdout=None, stderr=None)
+        process.poll.return_value = None
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for pid in range(123, 133):
+                child = root / str(pid)
+                (child / "fd").mkdir(parents=True)
+                (child / "stat").write_bytes(
+                    f"{pid} (hidden name) S 1 123 123 ".encode() + b"0 " * 16
+                )
+                (child / "wchan").write_bytes(b"wait_for_test")
+                (child / "fd/1").symlink_to("pipe:[456]")
+                (child / "fd/2").symlink_to("/hidden/path")
+            result = merge_timeout_snapshot(process, proc_root=root)
+            self.assertEqual(result["scan"], "group-limit")
+            self.assertEqual(len(result["processes"]), 8)
+            self.assertEqual(result["processes"][0]["stdout"], 456)
+            self.assertEqual(result["processes"][0]["stderr"], "not-pipe")
+            self.assertLess(len(json.dumps(result)), 4096)
+            with mock.patch.object(time, "monotonic", side_effect=[0, 0.3]):
+                self.assertEqual(
+                    merge_timeout_snapshot(process, proc_root=root)["scan"],
+                    "time-limit",
+                )
+            entries = mock.MagicMock()
+            entry = mock.Mock()
+            entry.name = "999"
+            entries.__enter__.return_value = iter([entry] * 5000)
+            with (
+                mock.patch.object(os, "scandir", return_value=entries),
+                mock.patch.object(Path, "open", side_effect=FileNotFoundError) as read,
+                mock.patch.object(time, "monotonic", return_value=0),
+            ):
+                result = merge_timeout_snapshot(process, proc_root=root)
+            self.assertEqual(result["scan"], "entry-limit")
+            self.assertEqual(read.call_count, 4097)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux descendant ownership control")
+    def test_live_child_and_exited_parent_pipe_holder_before_termination(self):
+        # Adopt only this fixture's orphan, then restore the caller's setting.
+        libc = ctypes.CDLL(None, use_errno=True)
+        previous = ctypes.c_int()
+        self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+        self.addCleanup(lambda: libc.prctl(36, previous.value, 0, 0, 0))
+        for mode in ("success", "live", "holder", "observer-error"):
+            with self.subTest(mode=mode):
+                self.check_observed_process(mode)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux descendant ownership control")
+    def test_known_holder_membership_with_partial_host_snapshot(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        previous = ctypes.c_int()
+        self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+        self.addCleanup(lambda: libc.prctl(36, previous.value, 0, 0, 0))
+        for limit in ("entry-limit", "time-limit"):
+            with self.subTest(limit=limit):
+                self.check_observed_process("holder", partial_scan=limit)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux process ownership control")
+    def test_success_does_not_signal_reaped_process_group(self):
+        original_wait = subprocess.Popen.communicate
+        reaped = []
+
+        def wait(process, *args, **kwargs):
+            result = original_wait(process, *args, **kwargs)
+            self.assertEqual(process.returncode, 0)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(process.pid, 0)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(process.pid, os.WNOHANG)
+            reaped.append(process.pid)
+            return result
+
+        with (
+            mock.patch.object(subprocess.Popen, "communicate", new=wait),
+            # Suppress every signal, including any stale numeric group identity.
+            mock.patch.object(os, "killpg", side_effect=ProcessLookupError) as kill,
+        ):
+            self.check_observed_process("success")
+        self.assertEqual(len(reaped), 1)
+        kill.assert_not_called()
+
+    def check_observed_process(self, mode, *, partial_scan=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ready = root / "ready"
+            descendant = root / "descendant"
+            script = root / "probe.py"
+            script.write_text(
+                "import os, pathlib, sys, time\n"
+                "print('diagnostic marker', flush=True)\n"
+                "print('diagnostic marker', file=sys.stderr, flush=True)\n"
+                f"mode = {mode!r}\n"
+                "if mode == 'holder':\n"
+                "    pid = os.fork()\n"
+                "    if pid: os._exit(0)\n"
+                f"    pathlib.Path({str(descendant)!r}).write_text(str(os.getpid()))\n"
+                f"pathlib.Path({str(ready)!r}).touch()\n"
+                "if mode != 'success': time.sleep(60)\n"
+            )
+            original_wait = subprocess.Popen.communicate
+            original_kill = os.killpg
+            errors = []
+            termination_observations = []
+            holder_members = []
+            pids = []
+            first = True
+            original_snapshot = merge_timeout_snapshot
+
+            def observe(process):
+                if partial_scan is None:
+                    snapshot = original_snapshot(process)
+                else:
+                    # Exhaust the real observer's unchanged bounds without
+                    # depending on host process count, ordering or scheduler.
+                    entries = mock.MagicMock()
+                    entry = mock.Mock()
+                    entry.name = "fixture-unrelated"
+                    entries.__enter__.return_value = iter([entry] * 4097)
+                    clock = {"return_value": 0}
+                    if partial_scan == "time-limit":
+                        clock = {"side_effect": [0, 0.2]}
+                    with (
+                        mock.patch.object(os, "scandir", return_value=entries),
+                        mock.patch.object(time, "monotonic", **clock),
+                    ):
+                        snapshot = original_snapshot(process)
+                    self.assertEqual(snapshot["scan"], partial_scan)
+                    self.assertNotIn(
+                        int(descendant.read_text()),
+                        [member["pid"] for member in snapshot["processes"]],
+                    )
+                if mode == "holder":
+                    # The bounded host scan may omit this known fixture PID.
+                    # Capture its real ownership/pipes directly, before any
+                    # signal; keep the diagnostic host snapshot unmodified.
+                    target = int(descendant.read_text())
+                    member = {
+                        "pid": target,
+                        "pgrp": os.getpgid(target),
+                        "session": os.getsid(target),
+                    }
+                    self.assertEqual(termination_observations, [])
+                    self.assertEqual(member["pgrp"], process.pid)
+                    self.assertEqual(member["session"], process.pid)
+                    for fd, name in ((1, "stdout"), (2, "stderr")):
+                        self.assertEqual(
+                            os.readlink(f"/proc/{target}/fd/{fd}"),
+                            f"pipe:[{snapshot['pipes'][name]}]",
+                        )
+                        member[name] = snapshot["pipes"][name]
+                    holder_members.append(member)
+                return snapshot
+
+            def wait(process, *args, **kwargs):
+                nonlocal first
+                if first:
+                    first = False
+                    pids.append(process.pid)
+                    deadline = time.monotonic() + 5
+                    while not ready.exists() or (
+                        mode == "holder" and process.poll() is None
+                    ):
+                        self.assertLess(
+                            time.monotonic(),
+                            deadline,
+                            "fixture did not become ready",
+                        )
+                        time.sleep(0.01)
+                try:
+                    return original_wait(process, *args, **kwargs)
+                except subprocess.TimeoutExpired as error:
+                    errors.append(error)
+                    raise
+
+            def kill(pid, sig):
+                # No termination may precede the observation note.
+                termination_observations.append(
+                    bool(errors)
+                    and any(
+                        note.startswith("merge pre-termination: ")
+                        for note in getattr(errors[0], "__notes__", [])
+                    )
+                )
+                return original_kill(pid, sig)
+
+            def run(*args, **kwargs):
+                kwargs["timeout"] = 0.1
+                return fuzz.run_merge(*args, **kwargs)
+
+            completed = []
+            try:
+                with (
+                    mock.patch.object(subprocess.Popen, "communicate", new=wait),
+                    mock.patch.object(fuzz.os, "killpg", side_effect=kill),
+                    mock.patch.object(
+                        sys.modules[__name__],
+                        "merge_timeout_snapshot",
+                        side_effect=RuntimeError("observer failed")
+                        if mode == "observer-error"
+                        else observe,
+                    ),
+                ):
+                    if mode == "success":
+                        sanitizer_merge_execute(
+                            run, completed, [sys.executable, str(script)], cwd=root
+                        )
+                        self.assertEqual(len(completed), 1)
+                        self.assertEqual(errors, [])
+                    else:
+                        with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                            sanitizer_merge_execute(
+                                run,
+                                completed,
+                                [sys.executable, str(script)],
+                                cwd=root,
+                            )
+                        self.assertIs(raised.exception, errors[0])
+                        self.assertTrue(termination_observations)
+                        self.assertTrue(
+                            all(termination_observations),
+                            "termination preceded observation",
+                        )
+                        note = next(
+                            n
+                            for n in raised.exception.__notes__
+                            if n.startswith("merge pre-termination: ")
+                        )
+                        if mode == "observer-error":
+                            self.assertEqual(
+                                note, "merge pre-termination: <observer-error>"
+                            )
+                            self.assertEqual(completed, [])
+                            return
+                        snapshot = json.loads(note.partition(": ")[2])
+                        self.assertEqual(snapshot["pid"], pids[0])
+                        self.assertEqual(
+                            snapshot["poll"], None if mode == "live" else 0
+                        )
+                        target = (
+                            pids[0] if mode == "live" else int(descendant.read_text())
+                        )
+                        members = (
+                            holder_members
+                            if mode == "holder"
+                            else snapshot["processes"]
+                        )
+                        member = next((p for p in members if p["pid"] == target), None)
+                        self.assertIsNotNone(member, "known owned member absent")
+                        self.assertEqual(member["pgrp"], pids[0])
+                        self.assertEqual(member["stdout"], snapshot["pipes"]["stdout"])
+                        self.assertEqual(member["stderr"], snapshot["pipes"]["stderr"])
+                        self.assertEqual(completed, [])
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pids[0], 0)
+            finally:
+                # run_merge owns group termination and direct-child reaping.
+                for pid in pids:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                if descendant.exists():
+                    pid = int(descendant.read_text())
+                    deadline = time.monotonic() + 5
+                    while True:
+                        waited, _ = os.waitpid(pid, os.WNOHANG)
+                        if waited == pid:
+                            break
+                        self.assertLess(
+                            time.monotonic(),
+                            deadline,
+                            "owned orphan was not reaped",
+                        )
+                        time.sleep(0.01)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
 
 
 class FuzzMergeSanitizerTests(unittest.TestCase):
@@ -1744,19 +2312,46 @@ class FuzzMergeSanitizerTests(unittest.TestCase):
     def test_timeout_captures_stalled_child_before_cleanup(self):
         script = self.root / "stall.py"
         pidfile = self.root / "pid"
+        readyfile = self.root / "ready"
         script.write_text(
             f"#!{sys.executable}\n"
             "import os, pathlib, sys, time\n"
+            # Startup must not consume the deliberate 0.5s stall timeout.
+            "time.sleep(0.8)\n"
             f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\n"
             "control = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('-merge_control_file='))\n"
             "pathlib.Path(control).write_bytes(b'control marker\\xff')\n"
             "print('stdout marker', flush=True)\n"
             "print('stderr marker', file=sys.stderr, flush=True)\n"
+            f"pathlib.Path({str(readyfile)!r}).touch()\n"
             "time.sleep(60)\n"
         )
         script.chmod(0o755)
         (self.corpus / "good").write_bytes(b"AA")
-        with mock.patch.object(fuzz, "run_merge") as merge:
+        original_communicate = subprocess.Popen.communicate
+        first_communicate = True
+        timeout_errors = []
+
+        def communicate(process, *args, **kwargs):
+            nonlocal first_communicate
+            if first_communicate:
+                # Consume the handshake even on failure so cleanup can reap.
+                first_communicate = False
+                deadline = time.monotonic() + 30
+                while not readyfile.is_file():
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        self.fail("stall probe failed to become ready")
+                    time.sleep(0.01)
+            try:
+                return original_communicate(process, *args, **kwargs)
+            except subprocess.TimeoutExpired as error:
+                timeout_errors.append(error)
+                raise
+
+        with (
+            mock.patch.object(fuzz, "run_merge") as merge,
+            mock.patch.object(subprocess.Popen, "communicate", new=communicate),
+        ):
 
             def stalled(*args, **kwargs):
                 kwargs["timeout"] = 0.5
@@ -1767,6 +2362,7 @@ class FuzzMergeSanitizerTests(unittest.TestCase):
             )
             with self.assertRaises(subprocess.TimeoutExpired) as raised:
                 fuzz.minimize(script, self.corpus, self.root)
+        self.assertIs(raised.exception, timeout_errors[0])
         notes = "\n".join(getattr(raised.exception, "__notes__", []))
         self.assertIn("stdout marker", notes)
         self.assertIn("stderr marker", notes)
