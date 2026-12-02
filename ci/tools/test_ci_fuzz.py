@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import runpy
+import selectors
 import shlex
 import shutil
 import signal
@@ -15,7 +16,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 import unittest
 from builtins import BaseExceptionGroup
 from contextlib import nullcontext, suppress
@@ -2298,7 +2301,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 self.assertFalse(ready.exists())
 
     @staticmethod
-    def finish_pipe_fixture(process, *, startup_error=None):
+    def finish_pipe_fixture(process, *, startup_error=None, q_refusal=False):
         def signal_owned_group(sig):
             if process.returncode is not None:
                 return False
@@ -2319,26 +2322,54 @@ class MergeTimeoutObserverTests(unittest.TestCase):
         try:
             if startup_error is not None:
                 raise startup_error
-            process.communicate(b"Q", timeout=5)
+            if q_refusal:
+                output, stderr = MergeTimeoutObserverTests.wait_pipe_fixture_q_ack(
+                    process
+                )
+                try:
+                    # The refusal clock begins only after the actual Q read.
+                    process.communicate(timeout=5)
+                except subprocess.TimeoutExpired as error:
+                    error.output = output + (error.output or b"")
+                    error.stderr = stderr + (error.stderr or b"")
+                    raise
+            else:
+                process.communicate(b"Q", timeout=5)
         except BaseException as expired:
             try:
                 try:
                     if signal_owned_group(signal.SIGTERM):
-                        deadline = time.monotonic() + 5
-                        while (
-                            os.waitid(
-                                os.P_PID,
-                                process.pid,
-                                os.WEXITED | os.WNOHANG | os.WNOWAIT,
-                            )
-                            is None
-                        ):
-                            if time.monotonic() >= deadline:
-                                break
-                            time.sleep(0.01)
-                        # Even an exited leader can have a pipe-holding child.
-                        # Kill stragglers before reaping releases the group ID.
-                        signal_owned_group(signal.SIGKILL)
+                        grace_error = None
+                        try:
+                            deadline = time.monotonic() + 5
+                            while (
+                                os.waitid(
+                                    os.P_PID,
+                                    process.pid,
+                                    os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                                )
+                                is None
+                            ):
+                                if time.monotonic() >= deadline:
+                                    break
+                                time.sleep(0.01)
+                        except BaseException as error:
+                            grace_error = error
+                            raise
+                        finally:
+                            # An interruption must not strand pipe-holding
+                            # children. Escalate before releasing the group ID.
+                            try:
+                                signal_owned_group(signal.SIGKILL)
+                            except BaseException as escalation_error:
+                                if grace_error is not None:
+                                    # Re-raising grace changes its context to
+                                    # escalation; retain the earlier primary too.
+                                    escalation_error.__context__ = (
+                                        grace_error.__context__
+                                    )
+                                    raise grace_error from escalation_error
+                                raise
                 finally:
                     # Popen.kill checks its child status before signaling. This
                     # also handles a child that moved out of the owned group.
@@ -2491,6 +2522,475 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                     if stream is not None:
                         stream.close.assert_called_once_with()
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux nonreaping fixture cleanup")
+    def test_pipe_fixture_cleanup_escalates_when_grace_is_interrupted(self):
+        interruptions = [
+            (site, kind)
+            for site in ("waitid", "sleep", "deadline-clock", "loop-clock")
+            for kind in (TimeoutError, KeyboardInterrupt, SystemExit)
+        ] + [("none", None)]
+        for site, kind in interruptions:
+            for primary_kind in (subprocess.TimeoutExpired, KeyboardInterrupt):
+                for escalation_kind in (None, PermissionError, KeyboardInterrupt):
+                    with self.subTest(
+                        site=site,
+                        interrupt=kind,
+                        primary=primary_kind,
+                        escalation=escalation_kind,
+                    ):
+                        primary = (
+                            subprocess.TimeoutExpired("pipe fixture", 5)
+                            if primary_kind is subprocess.TimeoutExpired
+                            else primary_kind("primary interruption")
+                        )
+                        interrupt = kind("grace interruption") if kind else None
+                        escalation = (
+                            escalation_kind("group escalation failed")
+                            if escalation_kind
+                            else None
+                        )
+                        process = mock.Mock(pid=123, returncode=None)
+                        process.communicate.side_effect = primary
+                        events = []
+                        observations = 0
+                        ticks = 0
+
+                        def observe(*args, site=site, interrupt=interrupt):
+                            nonlocal observations
+                            self.assertEqual(
+                                args,
+                                (os.P_PID, 123, os.WEXITED | os.WNOHANG | os.WNOWAIT),
+                            )
+                            observations += 1
+                            if site == "waitid" and observations == 2:
+                                raise interrupt
+                            return mock.Mock(si_pid=123) if site == "none" else None
+
+                        def clock(site=site, interrupt=interrupt):
+                            nonlocal ticks
+                            ticks += 1
+                            if (site, ticks) in (
+                                ("deadline-clock", 1),
+                                ("loop-clock", 2),
+                            ):
+                                raise interrupt
+                            return 0
+
+                        def pause(duration, site=site, interrupt=interrupt):
+                            self.assertEqual(duration, 0.01)
+                            self.assertEqual(site, "sleep")
+                            raise interrupt
+
+                        def signal_group(
+                            pid,
+                            sig,
+                            process=process,
+                            events=events,
+                            escalation=escalation,
+                        ):
+                            self.assertEqual(pid, process.pid)
+                            self.assertIsNone(process.returncode)
+                            events.append(("group", sig))
+                            if sig == signal.SIGKILL and escalation is not None:
+                                raise escalation
+
+                        def kill_leader(events=events):
+                            events.append(("leader-kill",))
+
+                        def reap(*, timeout, events=events, process=process):
+                            self.assertEqual(timeout, 5)
+                            events.append(("leader-wait",))
+                            process.returncode = -signal.SIGKILL
+
+                        process.kill.side_effect = kill_leader
+                        process.wait.side_effect = reap
+                        expected = (
+                            interrupt
+                            if interrupt is not None
+                            and not isinstance(interrupt, Exception)
+                            else escalation
+                            if interrupt is None
+                            and escalation is not None
+                            and not isinstance(escalation, Exception)
+                            else primary
+                        )
+                        with (
+                            mock.patch.object(os, "waitid", side_effect=observe),
+                            mock.patch.object(os, "getpgid", return_value=123),
+                            mock.patch.object(os, "getsid", return_value=123),
+                            mock.patch.object(os, "killpg", side_effect=signal_group),
+                            mock.patch.object(time, "monotonic", side_effect=clock),
+                            mock.patch.object(time, "sleep", side_effect=pause),
+                            self.assertRaises(type(expected)) as raised,
+                        ):
+                            self.finish_pipe_fixture(process)
+                        self.assertEqual(
+                            events,
+                            [
+                                ("group", signal.SIGTERM),
+                                ("group", signal.SIGKILL),
+                                ("leader-kill",),
+                                ("leader-wait",),
+                            ],
+                            "owned-group SIGKILL must precede leader operations "
+                            "even when grace is interrupted",
+                        )
+                        self.assertIs(raised.exception, expected)
+                        if interrupt is not None:
+                            if isinstance(interrupt, Exception):
+                                self.assertIs(primary.__cause__, interrupt)
+                            elif escalation is not None:
+                                self.assertIs(escalation.__context__, primary)
+                            else:
+                                self.assertIs(interrupt.__context__, primary)
+                            self.assertIs(interrupt.__cause__, escalation)
+                        elif escalation is not None:
+                            if isinstance(escalation, Exception):
+                                self.assertIs(primary.__cause__, escalation)
+                            else:
+                                self.assertIs(escalation.__context__, primary)
+                        process.communicate.assert_called_once_with(b"Q", timeout=5)
+                        process.wait.assert_called_once_with(timeout=5)
+                        process.kill.assert_called_once_with()
+                        process.poll.assert_not_called()
+                        for stream in (process.stdin, process.stdout, process.stderr):
+                            stream.close.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux nonreaping fixture cleanup")
+    def test_pipe_fixture_interrupted_escalation_rechecks_group_ownership(self):
+        for mode in ("reaped", "not-child", "foreign-group", "foreign-session", "gone"):
+            with self.subTest(mode=mode):
+                primary = subprocess.TimeoutExpired("pipe fixture", 5)
+                interrupt = KeyboardInterrupt("grace interruption")
+                process = mock.Mock(pid=123, returncode=None)
+                process.communicate.side_effect = primary
+                observations = 0
+                events = []
+
+                def observe(*args, mode=mode, process=process, interrupt=interrupt):
+                    nonlocal observations
+                    self.assertEqual(
+                        args, (os.P_PID, 123, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    )
+                    observations += 1
+                    if observations == 2:
+                        if mode == "reaped":
+                            process.returncode = 0
+                        raise interrupt
+                    if observations == 3 and mode == "not-child":
+                        raise ChildProcessError
+
+                def signal_group(_pid, sig, process=process, events=events, mode=mode):
+                    self.assertIsNone(process.returncode)
+                    events.append(("group", sig))
+                    if sig == signal.SIGKILL:
+                        self.assertEqual(mode, "gone")
+                        raise ProcessLookupError
+
+                def reap(*, timeout, events=events, process=process):
+                    self.assertEqual(timeout, 5)
+                    events.append(("leader-wait",))
+                    process.returncode = 0
+
+                process.kill.side_effect = lambda events=events: events.append(
+                    ("leader-kill",)
+                )
+                process.wait.side_effect = reap
+                with (
+                    mock.patch.object(os, "waitid", side_effect=observe),
+                    mock.patch.object(
+                        os,
+                        "getpgid",
+                        side_effect=[123, 124 if mode == "foreign-group" else 123],
+                    ),
+                    mock.patch.object(
+                        os,
+                        "getsid",
+                        side_effect=[123, 124 if mode == "foreign-session" else 123],
+                    ),
+                    mock.patch.object(os, "killpg", side_effect=signal_group) as kill,
+                    mock.patch.object(time, "monotonic", return_value=0),
+                    mock.patch.object(time, "sleep") as sleep,
+                    self.assertRaises(KeyboardInterrupt) as raised,
+                ):
+                    self.finish_pipe_fixture(process)
+                self.assertIs(raised.exception, interrupt)
+                self.assertIs(interrupt.__context__, primary)
+                self.assertEqual(
+                    kill.call_args_list,
+                    [mock.call(123, signal.SIGTERM)]
+                    + ([mock.call(123, signal.SIGKILL)] if mode == "gone" else []),
+                )
+                self.assertEqual(events[-1], ("leader-wait",))
+                self.assertEqual(process.kill.call_count, int(mode != "reaped"))
+                process.wait.assert_called_once_with(timeout=5)
+                process.poll.assert_not_called()
+                sleep.assert_not_called()
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close.assert_called_once_with()
+
+    @staticmethod
+    def wait_pipe_fixture_q_ack(process):
+        output = {"stdout": b"", "stderr": b""}
+        deadline = time.monotonic() + 5
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+            selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+            process.stdin.write(b"Q")
+            process.stdin.flush()
+            while b"q-consumed\n" not in output["stdout"]:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.get_map():
+                    raise AssertionError(
+                        "refusal fixture did not acknowledge q-consumed"
+                    )
+                for key, _ in selector.select(timeout=remaining):
+                    chunk = os.read(key.fd, 65536)
+                    if chunk:
+                        output[key.data] += chunk
+                    else:
+                        selector.unregister(key.fileobj)
+        return output["stdout"], output["stderr"]
+
+    def test_pipe_fixture_q_ack_bounds_reads_and_preserves_output(self):
+        for mode in (
+            "ack",
+            "deadline",
+            "eof",
+            "read-error",
+            "select-error",
+            "write-error",
+        ):
+            with self.subTest(mode=mode):
+                process = mock.Mock()
+                stdout = mock.Mock(fd=10, data="stdout", fileobj=process.stdout)
+                stderr = mock.Mock(fd=11, data="stderr", fileobj=process.stderr)
+                selector = mock.MagicMock()
+                selector.__enter__.return_value = selector
+                selector.get_map.side_effect = [True, mode != "eof"]
+                selector.select.side_effect = (
+                    OSError("select failed")
+                    if mode == "select-error"
+                    else [[(stderr, 1), (stdout, 1)], [(stdout, 1)]]
+                )
+                if mode == "write-error":
+                    process.stdin.write.side_effect = BrokenPipeError("write failed")
+                error = (
+                    BrokenPipeError
+                    if mode == "write-error"
+                    else OSError
+                    if mode in ("read-error", "select-error")
+                    else AssertionError
+                )
+                with (
+                    mock.patch.object(
+                        selectors, "DefaultSelector", return_value=selector
+                    ),
+                    mock.patch.object(time, "monotonic", side_effect=[10, 14.7, 14.95]),
+                    mock.patch.object(
+                        os,
+                        "read",
+                        side_effect=OSError("read failed")
+                        if mode == "read-error"
+                        else [b"diagnostic\n", b"ready 456\nq-cons", b"umed\nextra\n"]
+                        if mode == "ack"
+                        else [b"", b""],
+                    ) as read,
+                ):
+                    if mode == "deadline":
+                        with (
+                            mock.patch.object(time, "monotonic", side_effect=[10, 15]),
+                            self.assertRaisesRegex(AssertionError, "q-consumed"),
+                        ):
+                            self.wait_pipe_fixture_q_ack(process)
+                    elif mode == "ack":
+                        self.assertEqual(
+                            self.wait_pipe_fixture_q_ack(process),
+                            (b"ready 456\nq-consumed\nextra\n", b"diagnostic\n"),
+                        )
+                    else:
+                        with self.assertRaises(error) as raised:
+                            self.wait_pipe_fixture_q_ack(process)
+                        self.assertIn(
+                            "q-consumed" if mode == "eof" else "failed",
+                            str(raised.exception),
+                        )
+                process.stdin.write.assert_called_once_with(b"Q")
+                self.assertEqual(
+                    process.stdin.flush.call_count, int(mode != "write-error")
+                )
+                selector.register.assert_has_calls(
+                    [
+                        mock.call(process.stdout, selectors.EVENT_READ, "stdout"),
+                        mock.call(process.stderr, selectors.EVENT_READ, "stderr"),
+                    ]
+                )
+                selector.__exit__.assert_called_once()
+                if mode == "ack":
+                    self.assertEqual(
+                        read.call_args_list,
+                        [
+                            mock.call(11, 65536),
+                            mock.call(10, 65536),
+                            mock.call(10, 65536),
+                        ],
+                    )
+                    self.assertEqual(selector.select.call_count, 2)
+                    self.assertAlmostEqual(
+                        selector.select.call_args_list[0].kwargs["timeout"], 0.3
+                    )
+                    self.assertAlmostEqual(
+                        selector.select.call_args_list[1].kwargs["timeout"], 0.05
+                    )
+                if mode == "eof":
+                    self.assertEqual(
+                        selector.unregister.call_args_list,
+                        [mock.call(process.stderr), mock.call(process.stdout)],
+                    )
+                process.communicate.assert_not_called()
+                process.poll.assert_not_called()
+
+    def test_pipe_fixture_q_ack_keeps_passive_timeout_and_primary(self):
+        for mode in (
+            "normal",
+            "timeout",
+            "empty-timeout",
+            "ack-error",
+            "communicate-error",
+        ):
+            with self.subTest(mode=mode):
+                process = mock.Mock(pid=123, returncode=None)
+                primary = (
+                    KeyboardInterrupt("ack interrupted")
+                    if mode == "ack-error"
+                    else BrokenPipeError("communicate failed")
+                    if mode == "communicate-error"
+                    else subprocess.TimeoutExpired(
+                        "refusal", 5, output=b"tail", stderr=b"err"
+                    )
+                    if mode == "timeout"
+                    else subprocess.TimeoutExpired("refusal", 5)
+                )
+                if mode not in ("normal", "ack-error"):
+                    process.communicate.side_effect = primary
+                with (
+                    mock.patch.object(
+                        self.__class__,
+                        "wait_pipe_fixture_q_ack",
+                        return_value=(b"ready 456\nq-consumed\n", b"prefix\n"),
+                        side_effect=primary if mode == "ack-error" else None,
+                    ) as acknowledge,
+                    mock.patch.object(os, "waitid", return_value=mock.Mock(si_pid=123)),
+                    mock.patch.object(os, "getpgid", return_value=123),
+                    mock.patch.object(os, "getsid", return_value=123),
+                    mock.patch.object(os, "killpg") as kill,
+                ):
+                    if mode == "normal":
+                        self.finish_pipe_fixture(process, q_refusal=True)
+                    else:
+                        with self.assertRaises(type(primary)) as raised:
+                            self.finish_pipe_fixture(process, q_refusal=True)
+                        self.assertIs(raised.exception, primary)
+                acknowledge.assert_called_once_with(process)
+                if mode == "ack-error":
+                    process.communicate.assert_not_called()
+                else:
+                    process.communicate.assert_called_once_with(timeout=5)
+                if mode in ("timeout", "empty-timeout"):
+                    self.assertEqual(
+                        primary.output,
+                        b"ready 456\nq-consumed\n"
+                        + (b"tail" if mode == "timeout" else b""),
+                    )
+                    self.assertEqual(
+                        primary.stderr,
+                        b"prefix\n" + (b"err" if mode == "timeout" else b""),
+                    )
+                    self.assertEqual(primary.timeout, 5)
+                if mode == "normal":
+                    kill.assert_not_called()
+                    process.wait.assert_not_called()
+                else:
+                    self.assertEqual(
+                        kill.call_args_list,
+                        [
+                            mock.call(123, signal.SIGTERM),
+                            mock.call(123, signal.SIGKILL),
+                        ],
+                    )
+                    process.wait.assert_called_once_with(timeout=5)
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
+    def test_pipe_fixture_refusal_observes_full_interval_after_q_ack(self):
+        self.run_pipe_fixture_adopter("check_pipe_fixture_q_clock")
+
+    def check_pipe_fixture_q_clock(self):
+        popen, killpg, finish = subprocess.Popen, os.killpg, self.finish_pipe_fixture
+        for offset in (0.0, 4.7, 4.95):
+            with (
+                self.subTest(offset=offset),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                acknowledgement = Path(temporary) / "ack-time"
+                timers, terms = [], []
+
+                def paused_popen(
+                    argv, *, offset=offset, acknowledgement=acknowledgement, **kwargs
+                ):
+                    if kwargs.get("stdout") == subprocess.PIPE:
+                        argv = list(argv)
+                        read = "assert sys.stdin.buffer.read(1) == b'Q'\n"
+                        self.assertEqual(argv[2].count(read), 1)
+                        argv[2] = argv[2].replace(
+                            read,
+                            ("signal.raise_signal(signal.SIGSTOP)\n" if offset else "")
+                            + read
+                            + f"pathlib.Path({str(acknowledgement)!r}).write_text(str(time.monotonic()))\n",
+                        )
+                    return popen(argv, **kwargs)
+
+                def resume_then_finish(
+                    process, *, offset=offset, timers=timers, **kwargs
+                ):
+                    if offset:
+                        timer = threading.Timer(
+                            offset, os.kill, args=(process.pid, signal.SIGCONT)
+                        )
+                        timer.start()
+                        timers.append(timer)
+                    return finish(process, **kwargs)
+
+                def record_signal(pid, sig, *, terms=terms):
+                    if sig == signal.SIGTERM:
+                        terms.append(time.monotonic())
+                    return killpg(pid, sig)
+
+                try:
+                    with (
+                        mock.patch.object(
+                            subprocess, "Popen", side_effect=paused_popen
+                        ),
+                        mock.patch.object(
+                            self, "finish_pipe_fixture", side_effect=resume_then_finish
+                        ),
+                        mock.patch.object(os, "killpg", side_effect=record_signal),
+                    ):
+                        self.check_pipe_fixture_q_refusal()
+                finally:
+                    for timer in timers:
+                        timer.join(timeout=5)
+                        self.assertFalse(
+                            timer.is_alive(), "Q resume timer survived cleanup"
+                        )
+                self.assertEqual(len(terms), 1)
+                self.assertGreaterEqual(
+                    terms[0] - float(acknowledgement.read_text()),
+                    5.0,
+                    "passive refusal observation shortened after Q acknowledgement",
+                )
+
     def wait_pipe_fixture_ready(self, process, ready):
         deadline = time.monotonic() + 5
         while not ready.is_file():
@@ -2589,8 +3089,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                         "finally:\n"
                         "    primary = sys.exc_info()[1]\n"
                         "    try:\n"
-                        "        if record.is_file():\n"
-                        "            case.reap_pipe_fixture_leaf(int(record.read_text()), allow_reaped=True)\n"
+                        "        case.drain_pipe_fixture_children()\n"
                         "    except BaseException as cleanup_error:\n"
                         "        if primary is not None:\n"
                         "            raise primary from cleanup_error\n"
@@ -2628,12 +3127,151 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                     except BaseException as error:  # noqa: BLE001 - defer cleanup errors
                         cleanup_errors.append(error)
                 if cleanup_errors:
-                    cleanup_error = BaseExceptionGroup(
+                    final_error = BaseExceptionGroup(
                         "pipe adopter cleanup failed", cleanup_errors
                     )
                     if primary_error is not None:
-                        raise primary_error from cleanup_error
-                    raise cleanup_error
+                        if primary_error.__cause__ is not None:
+                            combined_error = BaseExceptionGroup(
+                                "pipe cleanup failures",
+                                [primary_error.__cause__, final_error],
+                            )
+                            raise primary_error from combined_error
+                        raise primary_error from final_error
+                    raise final_error
+
+    @staticmethod
+    def drain_pipe_fixture_children():
+        # Called only by the exclusive adopter after all fixture checks and
+        # named-child cleanup unwind. A generic wait here cannot consume a
+        # child still needed by a later fixture assertion, or require its PID
+        # record to have been published before startup failed.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                child, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError("pipe fixture children remain unreaped")
+            if child == 0:
+                time.sleep(0.01)
+
+    def test_pipe_fixture_remaining_child_drain_is_bounded(self):
+        for mode in ("empty", "unpublished", "delayed", "timeout", "busy", "error"):
+            with self.subTest(mode=mode):
+                failure = OSError("child drain failed")
+                waits = {
+                    "empty": [ChildProcessError()],
+                    "unpublished": [(456, 0), ChildProcessError()],
+                    "delayed": [(0, 0), (456, 0), ChildProcessError()],
+                    "timeout": [(0, 0)],
+                    "busy": [(456, 0)],
+                    "error": [failure],
+                }[mode]
+                outcome = (
+                    self.assertRaisesRegex(TimeoutError, "children remain unreaped")
+                    if mode in ("timeout", "busy")
+                    else self.assertRaises(OSError)
+                    if mode == "error"
+                    else nullcontext()
+                )
+                with (
+                    mock.patch.object(os, "waitpid", side_effect=waits) as wait,
+                    mock.patch.object(
+                        time,
+                        "monotonic",
+                        side_effect=[10, 15, 15]
+                        if mode in ("timeout", "busy")
+                        else [10, 11, 12],
+                    ) as clock,
+                    mock.patch.object(time, "sleep") as sleep,
+                    mock.patch.object(os, "kill") as kill,
+                    mock.patch.object(os, "killpg") as killpg,
+                    outcome as raised,
+                ):
+                    self.drain_pipe_fixture_children()
+                self.assertEqual(wait.call_count, len(waits))
+                for call in wait.call_args_list:
+                    self.assertEqual(call, mock.call(-1, os.WNOHANG))
+                self.assertEqual(sleep.call_count, int(mode == "delayed"))
+                self.assertEqual(
+                    clock.call_count, 1 + sum(isinstance(w, tuple) for w in waits)
+                )
+                kill.assert_not_called()
+                killpg.assert_not_called()
+                if mode == "error":
+                    self.assertIs(raised.exception, failure)
+
+    def test_pipe_fixture_adopter_drains_only_after_checks_unwind(self):
+        for mode in (
+            "normal-q",
+            "unpublished",
+            "published",
+            "drain-error",
+            "primary-drain-error",
+        ):
+            with self.subTest(mode=mode):
+                process = mock.Mock(returncode=0)
+                process.communicate.return_value = (b"", b"")
+                with mock.patch.object(
+                    subprocess, "Popen", return_value=process
+                ) as popen:
+                    self.run_pipe_fixture_adopter("fixture_check")
+                script = popen.call_args.args[0][2]
+                finalizer = script[script.index("try:\n") :]
+                events = []
+                primary = AssertionError("unpublished startup failure")
+                drain_error = OSError("drain failed")
+                case = mock.Mock()
+
+                def check(events=events, mode=mode, primary=primary):
+                    try:
+                        events.append("later-child-assertion")
+                        if mode in ("unpublished", "published", "primary-drain-error"):
+                            raise primary
+                    finally:
+                        events.append("named-child-cleanup")
+
+                def drain(events=events, mode=mode, drain_error=drain_error):
+                    self.assertEqual(
+                        events, ["later-child-assertion", "named-child-cleanup"]
+                    )
+                    events.append("remaining-child-drain")
+                    if mode in ("drain-error", "primary-drain-error"):
+                        raise drain_error
+
+                case.fixture_check.side_effect = check
+                case.drain_pipe_fixture_children.side_effect = drain
+                outcome = (
+                    self.assertRaises(AssertionError)
+                    if mode in ("unpublished", "published", "primary-drain-error")
+                    else self.assertRaises(OSError)
+                    if mode == "drain-error"
+                    else nullcontext()
+                )
+                record = mock.Mock()
+                record.is_file.return_value = mode == "published"
+                record.read_text.return_value = "456"
+                with outcome as raised:
+                    exec(  # noqa: S102 - local adopter script
+                        finalizer, {"case": case, "sys": sys, "record": record}
+                    )
+                self.assertEqual(
+                    events[-1],
+                    "remaining-child-drain",
+                    "unpublished child drain was skipped",
+                )
+                case.drain_pipe_fixture_children.assert_called_once_with()
+                case.reap_pipe_fixture_leaf.assert_not_called()
+                if mode in ("unpublished", "published", "primary-drain-error"):
+                    self.assertIs(raised.exception, primary)
+                    self.assertIs(
+                        raised.exception.__cause__,
+                        drain_error if mode == "primary-drain-error" else None,
+                    )
+                elif mode == "drain-error":
+                    self.assertIs(raised.exception, drain_error)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux isolated adopter bounds")
     def test_pipe_fixture_adopter_bounds_and_retains_errors(self):
@@ -2646,9 +3284,10 @@ class MergeTimeoutObserverTests(unittest.TestCase):
             "interrupt",
             "system-exit",
             "final-cleanup",
+            "nonzero-final-cleanup",
         ):
             with self.subTest(mode=mode):
-                process = mock.Mock(returncode=1 if mode == "nonzero" else 0)
+                process = mock.Mock(returncode=1 if mode.startswith("nonzero") else 0)
                 process.communicate.return_value = (b"", b"helper diagnostic")
                 expired = (
                     KeyboardInterrupt("adopter interrupted")
@@ -2675,13 +3314,13 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 if mode == "terminate-error":
                     cleanup_error = ProcessLookupError("adopter exited at deadline")
                     process.terminate.side_effect = cleanup_error
-                if mode == "final-cleanup":
+                if mode in ("final-cleanup", "nonzero-final-cleanup"):
                     process.wait.side_effect = cleanup_error
                 outcome = (
                     self.assertRaises(type(expired))
                     if primary_failure
                     else self.assertRaisesRegex(AssertionError, "helper diagnostic")
-                    if mode == "nonzero"
+                    if mode.startswith("nonzero")
                     else self.assertRaises(BaseExceptionGroup)
                     if mode == "final-cleanup"
                     else nullcontext()
@@ -2711,6 +3350,10 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 else:
                     process.terminate.assert_not_called()
                     process.communicate.assert_called_once_with(timeout=90)
+                    if mode == "nonzero-final-cleanup":
+                        self.assertIs(
+                            raised.exception.__cause__.exceptions[0], cleanup_error
+                        )
 
     def reap_pipe_fixture_leaf(self, leaf, *, allow_reaped=False):
         deadline = time.monotonic() + 5
@@ -2817,7 +3460,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                         raise
                     raise
                 with self.assertRaises(subprocess.TimeoutExpired) as raised:
-                    self.finish_pipe_fixture(process)
+                    self.finish_pipe_fixture(process, q_refusal=True)
                 self.assertEqual(raised.exception.timeout, 5)
                 self.assertIn(b"ready", raised.exception.output)
                 self.assertIn(b"q-consumed\n", raised.exception.output)
@@ -2860,12 +3503,18 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                         except BaseException as error:  # noqa: BLE001 - defer cleanup errors
                             cleanup_errors.append(error)
             if cleanup_errors:
-                cleanup_error = BaseExceptionGroup(
+                final_error = BaseExceptionGroup(
                     "pipe refusal fixture cleanup failed", cleanup_errors
                 )
                 if primary_error is not None:
-                    raise primary_error from cleanup_error
-                raise cleanup_error
+                    if primary_error.__cause__ is not None:
+                        combined_error = BaseExceptionGroup(
+                            "pipe cleanup failures",
+                            [primary_error.__cause__, final_error],
+                        )
+                        raise primary_error from combined_error
+                    raise primary_error from final_error
+                raise final_error
 
     @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
     def test_pipe_fixture_refusal_rejects_startup_and_pre_q_pauses(self):
@@ -2926,9 +3575,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 ):
                     self.check_pipe_fixture_q_refusal()
                 finish.assert_called_once()
-                self.assertEqual(
-                    probes[1].communicate.call_count, int(stage == "post-ready-pre-q")
-                )
+                self.assertEqual(probes[1].communicate.call_count, 0)
                 self.assertEqual(len(probes), 2)
                 for child in probes:
                     self.assertIsNotNone(child.returncode)
@@ -2981,6 +3628,88 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                     child.wait.assert_called_once_with(timeout=5)
                 for stream in (process.stdin, process.stdout, process.stderr):
                     stream.close.assert_called_once_with()
+
+    def test_pipe_fixture_nested_cleanup_diagnostics(self):
+        for adopter in (False, True):
+            for first_failure in (False, True):
+                for final_failure in (False, True):
+                    with self.subTest(
+                        adopter=adopter, first=first_failure, final=final_failure
+                    ):
+                        primary = KeyboardInterrupt("primary marker")
+                        first = OSError("first cleanup marker")
+                        final = SystemExit("final cleanup marker")
+                        process = mock.Mock()
+                        bystander = mock.Mock()
+                        process.kill.side_effect = final if final_failure else None
+                        if adopter:
+                            process.communicate.side_effect = [
+                                primary,
+                                first
+                                if first_failure
+                                else (b"", b"adopter diagnostic"),
+                            ]
+                            patches = (
+                                mock.patch.object(
+                                    subprocess, "Popen", return_value=process
+                                ),
+                            )
+
+                            def run():
+                                self.run_pipe_fixture_adopter("fixture_check")
+                        else:
+                            patches = (
+                                mock.patch.object(
+                                    subprocess,
+                                    "Popen",
+                                    side_effect=[bystander, process],
+                                ),
+                                mock.patch.object(
+                                    self, "wait_pipe_fixture_ready", side_effect=primary
+                                ),
+                                mock.patch.object(
+                                    self,
+                                    "finish_pipe_fixture",
+                                    side_effect=first if first_failure else None,
+                                ),
+                            )
+                            run = self.check_pipe_fixture_q_refusal
+                        with (
+                            patches[0],
+                            patches[1] if not adopter else nullcontext(),
+                            patches[2] if not adopter else nullcontext(),
+                        ):
+                            try:
+                                run()
+                            except KeyboardInterrupt as observed:
+                                self.assertIs(observed, primary)
+                                rendered = "".join(traceback.format_exception(observed))
+                                cause = observed.__cause__
+                                if first_failure and final_failure:
+                                    self.assertIs(cause.exceptions[0], first)
+                                    self.assertIs(
+                                        cause.exceptions[1].exceptions[0], final
+                                    )
+                                elif first_failure:
+                                    self.assertIs(cause, first)
+                                elif final_failure:
+                                    if adopter:
+                                        self.assertIsInstance(
+                                            cause.exceptions[0], RuntimeError
+                                        )
+                                        self.assertIs(
+                                            cause.exceptions[1].exceptions[0], final
+                                        )
+                                    else:
+                                        self.assertIs(cause.exceptions[0], final)
+                                self.assertEqual(
+                                    "first cleanup marker" in rendered, first_failure
+                                )
+                                self.assertEqual(
+                                    "final cleanup marker" in rendered, final_failure
+                                )
+                            else:
+                                self.fail("primary exception was lost")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
     def test_pipe_fixture_refusal_cleanup_failures_remain_independent(self):
