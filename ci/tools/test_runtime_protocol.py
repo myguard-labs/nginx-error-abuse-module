@@ -4127,6 +4127,7 @@ class CoalescedBoundaryControls(unittest.TestCase):
                 },
                 access=lambda: lines,
                 batches=[saved, unstarted],
+                completed_batches=[saved],
             )
 
         with self.assertRaisesRegex(DeadlineInconclusive, "late resumed sample"):
@@ -5736,6 +5737,8 @@ def deadline_teardown(
     def check():
         final = log()
         deadline_check_log(final, inconclusive is not None)
+        # Validate even markers outside the abandoned command's ownership window.
+        deadline_rows(final, "arm")
         if abandoned is not None:
             rows = [
                 row
@@ -5788,11 +5791,6 @@ def deadline_teardown(
                 ] != [callback]:
                     raise AssertionError(
                         "DEADLINE saved successful callback ledger changed"
-                    )
-                if access is not None:
-                    coalesced_check_access(
-                        access(),
-                        [batch for batch in batches if batch.queued.is_set()],
                     )
             else:
                 if late_release is not None:
@@ -5886,6 +5884,8 @@ def deadline_teardown(
             raise AssertionError("DEADLINE timeout queue ledger changed")
         if expected is None:
             if access is not None:
+                # A saved Redis callback may finish while HTTP output is blocked.
+                # Only responses completed before client closure require rows.
                 coalesced_check_access(access(), completed_batches)
             return
         if inconclusive is None and deadline_expiries(final):

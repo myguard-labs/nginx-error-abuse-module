@@ -80,6 +80,97 @@ from test_runtime_protocol import (
 
 
 class DeadlineBaselineControls(unittest.TestCase):
+    def test_deadline_abandoned_shutdown_arm_markers(self):
+        queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+        setup = "EA_DEADLINE arm owner=0 queued=0 due=0 now=0 timer=1000\n"
+        arm = "EA_DEADLINE arm owner=2 queued=0 due=1000 now=850 timer=1000\n"
+        expiry = "EA_DEADLINE expiry owner=2 due=1000 now=1000\n"
+        complete = "EA_DEADLINE complete id=2 queued=0 due=1000 now=1001 null=1\n"
+        callback = "EA_COALESCE get id=7 kind=0 failures=1\n"
+        timeout = queue + arm + expiry + complete + callback
+        bare = "EA_DEADLINE arm\n"
+        partial = "EA_DEADLINE arm owner=0\n"
+        malformed = "DEADLINE malformed arm marker"
+        late = "late release"
+
+        for name, initial, shutdown, error, message in (
+            ("valid-timeout", timeout, "", DeadlineInconclusive, late),
+            (
+                "valid-owner-zero",
+                queue,
+                setup + arm + expiry + complete + callback,
+                DeadlineInconclusive,
+                late,
+            ),
+            ("bare-shutdown", timeout, bare, AssertionError, malformed),
+            ("bare-shutdown-eof", timeout, bare.rstrip(), AssertionError, malformed),
+            ("partial-shutdown", timeout, partial, AssertionError, malformed),
+            (
+                "extra-field-shutdown",
+                timeout,
+                arm.rstrip() + " owner=2\n",
+                AssertionError,
+                malformed,
+            ),
+            (
+                "bare-live",
+                timeout.replace(expiry, bare + expiry),
+                "",
+                AssertionError,
+                malformed,
+            ),
+            (
+                "partial-owner-zero-live",
+                queue + partial + arm + expiry + complete + callback,
+                "",
+                AssertionError,
+                malformed,
+            ),
+            ("bare-live-suffix", timeout + bare, "", AssertionError, malformed),
+            (
+                "invalid-owner-shutdown",
+                timeout,
+                arm.replace("owner=2", "owner=3").replace("now=850", "now=1002"),
+                AssertionError,
+                "DEADLINE invalid abandoned command timer",
+            ),
+        ):
+            with self.subTest(case=name):
+                # The full snapshot and lifecycle must agree on marker syntax.
+                if message == malformed:
+                    with self.assertRaisesRegex(AssertionError, malformed):
+                        deadline_rows(initial + shutdown, "arm")
+                else:
+                    self.assertTrue(deadline_rows(initial + shutdown, "arm"))
+                lines = [initial]
+                nginx, peer = mock.Mock(), mock.Mock()
+                nginx.stop.side_effect = lambda lines=lines, shutdown=shutdown: (
+                    lines.append(shutdown)
+                )
+                started = CoalescedBatch(
+                    [CoalescedFrame("get", "deadline-get", b"$-1\r\n")]
+                )
+                started.queued.set()
+                unstarted = CoalescedBatch(
+                    [CoalescedFrame("record", "deadline-record", b":1\r\n", status=404)]
+                )
+                with self.assertRaisesRegex(error, message) as caught:
+                    deadline_teardown(
+                        nginx,
+                        peer,
+                        lambda lines=lines: "".join(lines),
+                        None,
+                        inconclusive=late,
+                        abandoned=(2, 1000),
+                        abandoned_get="7",
+                        batches=[started, unstarted],
+                        access=list,
+                    )
+                self.assertIs(type(caught.exception), error)
+                nginx.stop.assert_called_once_with()
+                peer.wait_closed.assert_called_once_with()
+                peer.stop.assert_called_once_with()
+
     def test_deadline_due_yield_cannot_settle_read_local(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
         begin = "EA_DRAIN begin id=8 fd=10 now=999\n"
@@ -254,6 +345,71 @@ class DeadlineBaselineControls(unittest.TestCase):
             AssertionError, "DEADLINE prefix reader entered at or after oldest due"
         ):
             protocol.deadline_prefix_yield(older + younger + progress, {"id": 7})
+
+    def test_deadline_saved_success_http_completion_contract(self):
+        log = (
+            "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+            "EA_DEADLINE arm owner=2 queued=0 due=1000 now=150 timer=1000\n"
+            "EA_DRAIN begin id=7 fd=10 now=150\nEA_DRAIN end id=7 fd=10\n"
+            "EA_DRAIN begin id=8 fd=10 command=AA timer=1 due=1000 reconnect=BB retry=0 now=991\n"
+            "EA_DEADLINE complete id=2 queued=0 due=1000 now=991 null=0\n"
+            "EA_COALESCE get id=7 kind=4 failures=0\n"
+            "EA_GET state=read len=5 pos=5 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=3a310d0a00\n"
+            "EA_DRAIN end id=8 fd=-1 command=AA timer=1 due=1000 reconnect=BB retry=0\n"
+        )
+        # Both outcomes have the same successful Redis callback/drain. Output
+        # EAGAIN can leave no access row even after client close and clean stop.
+        for name, http_completed, initial, shutdown, error in (
+            ("normal-200", True, ["saved 200"], [], DeadlineInconclusive),
+            ("output-eagain-no-access", False, [], [], DeadlineInconclusive),
+            ("completed-missing", True, [], [], AssertionError),
+            ("completed-duplicate", True, ["saved 200"], ["saved 200"], AssertionError),
+            ("completed-wrong-status", True, ["saved 429"], [], AssertionError),
+        ):
+            with self.subTest(case=name):
+                saved = CoalescedBatch([CoalescedFrame("get", "saved", b"$-1\r\n")], 1)
+                saved.queued.set()
+                unstarted = CoalescedBatch(
+                    [CoalescedFrame("record", "unstarted", b":1\r\n", status=404)]
+                )
+                lines = list(initial)
+                nginx, peer = mock.Mock(), mock.Mock()
+                nginx.stop.side_effect = lambda lines=lines, shutdown=shutdown: (
+                    lines.extend(shutdown)
+                )
+                # This is the caller's HTTP receipt, separate from queue and
+                # callback receipts; an unstarted batch never contributes one.
+                completed = [saved] if http_completed else []
+                message = (
+                    "late resumed sample"
+                    if error is DeadlineInconclusive
+                    else "HTTP completion"
+                )
+                with self.assertRaisesRegex(error, message) as caught:
+                    deadline_teardown(
+                        nginx,
+                        peer,
+                        lambda: log,
+                        None,
+                        inconclusive="late resumed sample",
+                        abandoned=(2, 1000),
+                        abandoned_get="7",
+                        late_release={
+                            "prefix_drain": 7,
+                            "release_ms": 990.9,
+                            "callback": ("get", "7", 4, 0),
+                            "length": 5,
+                        },
+                        access=lambda lines=lines: lines,
+                        batches=[saved, unstarted],
+                        completed_batches=completed,
+                    )
+                self.assertIs(type(caught.exception), error)
+                nginx.stop.assert_called_once_with()
+                peer.wait_closed.assert_called_once_with()
+                peer.stop.assert_called_once_with()
+                if not http_completed:
+                    self.assertEqual(lines, [])
 
     def test_deadline_saved_success_requires_exact_started_queue(self):
         queue = "EA_DEADLINE queue id=2 queued=0 due=1000\n"
