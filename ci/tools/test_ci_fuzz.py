@@ -1747,10 +1747,29 @@ def merge_timeout_snapshot(process, *, proc_root=Path("/proc")):
                 for line in data.splitlines()
                 if line.startswith(b"flags:")
             )
-            mode = int(flags, 8) & os.O_ACCMODE
+            parsed_flags = int(flags, 8)
+            if parsed_flags & os.O_PATH:
+                return None
+            mode = parsed_flags & os.O_ACCMODE
             if mode not in (os.O_RDONLY, os.O_WRONLY, os.O_RDWR):
                 raise ValueError("invalid access mode")
-            if os.readlink(directory / "fd" / str(fd)) != target:
+            record_inode = next(
+                line[4:].strip()
+                for line in data.splitlines()
+                if line.startswith(b"ino:")
+            )
+            if not (
+                len(record_inode) <= 20
+                and record_inode.isdigit()
+                and int(record_inode) <= 18446744073709551615
+            ):
+                endpoint["state"] = "malformed"
+                return endpoint
+            # Bind flags to this fdinfo record's inode even when both links
+            # match. This remains a best-effort, non-atomic observation.
+            if os.readlink(directory / "fd" / str(fd)) != target or int(
+                record_inode
+            ) != int(inode):
                 endpoint["state"] = "raced"
             else:
                 endpoint.update(
@@ -2005,7 +2024,119 @@ class MergeTimeoutObserverTests(unittest.TestCase):
 
     def identity_pipe(self, directory, fd, inode, flags):
         (directory / "fd" / str(fd)).symlink_to(f"pipe:[{inode}]")
-        (directory / "fdinfo" / str(fd)).write_text(f"flags:\t{flags:o}\n")
+        (directory / "fdinfo" / str(fd)).write_text(
+            f"flags:\t{flags:o}\nino:\t{inode}\n"
+        )
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux executable/fd identity")
+    def test_identity_fdinfo_inode_mismatch_is_raced(self):
+        process = mock.Mock(pid=123, returncode=0, stdout=None, stderr=None)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.identity_fixture(root)
+            self.identity_pipe(directory, 3, 901, os.O_WRONLY)
+            (directory / "fdinfo/3").write_bytes(b"flags: 1\nino: 902\n")
+            with (
+                mock.patch.object(time, "monotonic", return_value=0),
+                mock.patch.object(os, "readlink", wraps=os.readlink) as links,
+            ):
+                result = merge_timeout_snapshot(process, proc_root=root)
+            self.assertEqual(
+                result["processes"][0]["detail"]["fds"],
+                [{"fd": 3, "state": "raced"}],
+            )
+            self.assertEqual(
+                sum(
+                    call.args == (directory / "fd/3",) for call in links.call_args_list
+                ),
+                2,
+            )
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux executable/fd identity")
+    def test_identity_fdinfo_inode_validation_and_matching_modes(self):
+        process = mock.Mock(pid=123, returncode=0, stdout=None, stderr=None)
+        cases = (
+            ("901", os.O_RDONLY, b"ino: 901\n", {"pipe": 901, "mode": "read"}),
+            ("901", os.O_WRONLY, b"ino: 901\n", {"pipe": 901, "mode": "write"}),
+            ("901", os.O_RDWR, b"ino: 901\n", {"pipe": 901, "mode": "read-write"}),
+            ("0", os.O_RDONLY, b"ino: 0\n", {"pipe": 0, "mode": "read"}),
+            (
+                "18446744073709551615",
+                os.O_RDONLY,
+                b"ino: 18446744073709551615\n",
+                {"pipe": 18446744073709551615, "mode": "read"},
+            ),
+            ("901", os.O_RDONLY, b"other: 901\n", {"state": "malformed"}),
+            ("901", os.O_RDONLY, b"ino:\n", {"state": "malformed"}),
+            ("901", os.O_RDONLY, b"ino: bad\n", {"state": "malformed"}),
+            ("901", os.O_RDONLY, b"ino: -901\n", {"state": "malformed"}),
+            ("901", os.O_RDONLY, b"ino: +901\n", {"state": "malformed"}),
+            ("901", os.O_RDONLY, b"ino: 0x385\n", {"state": "malformed"}),
+            ("901", os.O_RDONLY, b"ino: 9\x0001\n", {"state": "malformed"}),
+            ("901", os.O_RDONLY, b"ino: \xff\n", {"state": "malformed"}),
+            (
+                "901",
+                os.O_RDONLY,
+                b"ino: 18446744073709551616\n",
+                {"state": "malformed"},
+            ),
+            ("901", os.O_RDONLY, b"ino: " + b"1" * 21 + b"\n", {"state": "malformed"}),
+        )
+        for inode, flags, record, expected in cases:
+            with (
+                self.subTest(inode=inode, flags=flags, record=record),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary)
+                directory, _ = self.identity_fixture(root)
+                self.identity_pipe(directory, 3, inode, flags)
+                (directory / "fdinfo/3").write_bytes(
+                    f"flags: {flags:o}\n".encode() + record
+                )
+                with mock.patch.object(time, "monotonic", return_value=0):
+                    result = merge_timeout_snapshot(process, proc_root=root)
+                self.assertEqual(
+                    result["processes"][0]["detail"]["fds"],
+                    [{"fd": 3, **expected}],
+                )
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux executable/fd identity")
+    def test_identity_opath_is_omitted_and_access_modes_are_preserved(self):
+        process = mock.Mock(pid=123, returncode=0, stdout=None, stderr=None)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, _ = self.identity_fixture(root)
+            cases = (
+                (os.O_PATH, None),
+                (os.O_PATH | os.O_CLOEXEC, None),
+                (os.O_RDONLY, {"fd": 3, "pipe": 901, "mode": "read"}),
+                (os.O_WRONLY, {"fd": 4, "pipe": 902, "mode": "write"}),
+                (os.O_RDWR, {"fd": 5, "pipe": 903, "mode": "read-write"}),
+            )
+            for fd, (flags, _) in enumerate(cases, start=3):
+                self.identity_pipe(directory, fd, 898 + fd, flags)
+            self.identity_pipe(directory, 8, 906, os.O_RDONLY)
+            (directory / "fdinfo/8").write_text("other: 1\n")
+            self.identity_pipe(directory, 9, 907, os.O_RDONLY)
+            (directory / "fdinfo/9").write_text("flags: bad\n")
+            (directory / "fd/10").symlink_to("socket:[908]")
+            (directory / "fdinfo/10").write_text(f"flags: {os.O_RDONLY:o}\n")
+            with mock.patch.object(time, "monotonic", return_value=0):
+                result = merge_timeout_snapshot(process, proc_root=root)
+            endpoints = sorted(
+                result["processes"][0]["detail"]["fds"], key=lambda item: item["fd"]
+            )
+            self.assertEqual(
+                endpoints,
+                [
+                    {"fd": 5, "pipe": 903, "mode": "read"},
+                    {"fd": 6, "pipe": 904, "mode": "write"},
+                    {"fd": 7, "pipe": 905, "mode": "read-write"},
+                    {"fd": 8, "state": "malformed"},
+                    {"fd": 9, "state": "truncated"},
+                ],
+            )
+            self.assertNotIn("path-only", json.dumps(result))
 
     @unittest.skipUnless(sys.platform == "linux", "Linux executable/fd identity")
     def test_identity_modes_distinguish_internal_edge_from_shared_stderr(self):
@@ -2020,7 +2151,8 @@ class MergeTimeoutObserverTests(unittest.TestCase):
             self.identity_pipe(leaf, 4, 901, os.O_WRONLY)
             self.identity_pipe(reporter, 5, 902, os.O_WRONLY)
             self.identity_pipe(leaf, 6, 902, os.O_RDONLY)
-            result = merge_timeout_snapshot(process, proc_root=root)
+            with mock.patch.object(time, "monotonic", return_value=0):
+                result = merge_timeout_snapshot(process, proc_root=root)
             members = {
                 member["pid"]: member["detail"] for member in result["processes"]
             }
@@ -2049,6 +2181,337 @@ class MergeTimeoutObserverTests(unittest.TestCase):
             self.assertNotIn("llvm-symbolizer", json.dumps(result))
             self.assertNotIn("private", json.dumps(result))
 
+    @staticmethod
+    def ready_json_script(ready):
+        return (
+            f"ready = pathlib.Path({str(ready)!r})\n"
+            "pending = ready.with_name(ready.name + '.tmp')\n"
+            "pending.write_text(json.dumps(data))\n"
+            "pending.replace(ready)\n"
+        )
+
+    def test_ready_json_is_absent_during_write_and_complete_on_publication(self):
+        for data in ({}, {"leaf": 123, "read_fd": 4}, {"value": '"\nλ'}):
+            with (
+                self.subTest(data=data),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                ready = Path(temporary) / "ready"
+                script = ready.parent / "publish.py"
+                script.write_text(
+                    "import json, pathlib\n" + self.ready_json_script(ready)
+                )
+                pauses = []
+
+                def assert_unpublished(ready=ready, data=data, pauses=pauses):
+                    if ready.exists():
+                        try:
+                            published = json.loads(ready.read_text())
+                        except json.JSONDecodeError as error:
+                            self.fail(f"ready exposed incomplete JSON: {error}")
+                        self.assertEqual(published, data)
+                    self.assertFalse(ready.exists())
+                    pauses.append(True)
+
+                def paused_write(path, text, ready=ready, check=assert_unpublished):
+                    self.assertEqual(path.parent, ready.parent)
+                    with path.open("w") as stream:
+                        check()
+                        stream.write(text[:1])
+                        stream.flush()
+                        self.assertEqual(path.read_text(), text[:1])
+                        check()
+                        stream.write(text[1:])
+                    check()
+                    return len(text)
+
+                with mock.patch.object(Path, "write_text", paused_write):
+                    runpy.run_path(str(script), init_globals={"data": data})
+                self.assertEqual(pauses, [True, True, True])
+                self.assertEqual(json.loads(ready.read_text()), data)
+                self.assertEqual(set(ready.parent.iterdir()), {ready, script})
+
+    def test_ready_json_write_or_rename_failure_does_not_publish(self):
+        for operation in ("write_text", "replace"):
+            with (
+                self.subTest(operation=operation),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                ready = Path(temporary) / "ready"
+                script = ready.parent / "publish.py"
+                script.write_text(
+                    "import json, pathlib\n" + self.ready_json_script(ready)
+                )
+                with (
+                    mock.patch.object(
+                        Path, operation, side_effect=OSError("publication failed")
+                    ),
+                    self.assertRaisesRegex(OSError, "publication failed"),
+                ):
+                    runpy.run_path(str(script), init_globals={"data": {"leaf": 123}})
+                self.assertFalse(ready.exists())
+
+    @staticmethod
+    def finish_pipe_fixture(process):
+        def signal_owned_group(sig):
+            if process.returncode is not None:
+                return False
+            try:
+                # Verify a waitable child without releasing its PID. This fixture
+                # alone waits for it, so the PID stays reserved through signaling.
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if (
+                    os.getpgid(process.pid) != process.pid
+                    or os.getsid(process.pid) != process.pid
+                ):
+                    return False
+                os.killpg(process.pid, sig)
+            except (ChildProcessError, ProcessLookupError):
+                return False
+            return True
+
+        try:
+            process.communicate(b"Q", timeout=5)
+        except BaseException as expired:
+            try:
+                try:
+                    if signal_owned_group(signal.SIGTERM):
+                        deadline = time.monotonic() + 5
+                        while (
+                            os.waitid(
+                                os.P_PID,
+                                process.pid,
+                                os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                            )
+                            is None
+                        ):
+                            if time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.01)
+                        # Even an exited leader can have a pipe-holding child.
+                        # Kill stragglers before reaping releases the group ID.
+                        signal_owned_group(signal.SIGKILL)
+                finally:
+                    # Popen.kill checks its child status before signaling. This
+                    # also handles a child that moved out of the owned group.
+                    if process.returncode is None:
+                        process.kill()
+                    process.wait(timeout=5)
+            except Exception as cleanup_error:
+                raise expired from cleanup_error
+            raise
+        finally:
+            # An explicit lifetime avoids Popen.__exit__'s unbounded wait if a
+            # final bounded wait itself fails (for example an unkillable child).
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux nonreaping fixture cleanup")
+    def test_pipe_fixture_cleanup_bounds_escalation_and_reaping(self):
+        for mode in (
+            "normal",
+            "no-streams",
+            "communicate-error",
+            "term-exit",
+            "term-timeout",
+            "reaped",
+            "not-child",
+            "foreign-group",
+            "foreign-session",
+            "gone",
+            "signal-error",
+            "wait-error",
+        ):
+            with self.subTest(mode=mode):
+                process = mock.Mock(pid=123, returncode=None)
+                expired = (
+                    BrokenPipeError("fixture communication failed")
+                    if mode == "communicate-error"
+                    else subprocess.TimeoutExpired("pipe fixture", 5)
+                )
+                if mode == "no-streams":
+                    process.stdin = process.stdout = process.stderr = None
+                if mode not in ("normal", "no-streams"):
+                    process.communicate.side_effect = expired
+                if mode == "reaped":
+                    process.returncode = 0
+                events = []
+
+                def signal_group(
+                    pid, sig, *, process=process, events=events, mode=mode
+                ):
+                    self.assertIsNone(process.returncode, "group signaled after reap")
+                    events.append(("signal", pid, sig))
+                    if mode == "gone":
+                        raise ProcessLookupError
+                    if mode == "signal-error":
+                        raise PermissionError("group signal denied")
+
+                def wait(*, timeout=None, process=process, events=events, mode=mode):
+                    self.assertEqual(timeout, 5, "fixture wait must be bounded")
+                    events.append(("wait", timeout))
+                    if mode == "wait-error":
+                        raise subprocess.TimeoutExpired("final reap", timeout)
+                    process.returncode = 0
+
+                process.wait.side_effect = wait
+                status = None if mode == "term-timeout" else mock.Mock(si_pid=123)
+                with (
+                    mock.patch.object(
+                        os,
+                        "waitid",
+                        return_value=status,
+                        side_effect=ChildProcessError if mode == "not-child" else None,
+                    ) as observe,
+                    mock.patch.object(
+                        os,
+                        "getpgid",
+                        return_value=124 if mode == "foreign-group" else 123,
+                    ),
+                    mock.patch.object(
+                        os,
+                        "getsid",
+                        return_value=124 if mode == "foreign-session" else 123,
+                    ),
+                    mock.patch.object(os, "killpg", side_effect=signal_group) as kill,
+                    mock.patch.object(time, "monotonic", side_effect=[0, 0, 5]),
+                    mock.patch.object(time, "sleep") as sleep,
+                ):
+                    if mode in ("normal", "no-streams"):
+                        self.finish_pipe_fixture(process)
+                    else:
+                        with self.assertRaises(type(expired)) as raised:
+                            self.finish_pipe_fixture(process)
+                        self.assertIs(raised.exception, expired)
+                process.communicate.assert_called_once_with(b"Q", timeout=5)
+                if mode in ("normal", "no-streams"):
+                    observe.assert_not_called()
+                    process.kill.assert_not_called()
+                    process.wait.assert_not_called()
+                else:
+                    process.wait.assert_called_once_with(timeout=5)
+                    self.assertEqual(events[-1], ("wait", 5))
+                    if mode == "reaped":
+                        observe.assert_not_called()
+                        process.kill.assert_not_called()
+                    else:
+                        process.kill.assert_called_once_with()
+                if mode in (
+                    "communicate-error",
+                    "term-exit",
+                    "term-timeout",
+                    "wait-error",
+                ):
+                    self.assertEqual(
+                        kill.call_args_list,
+                        [
+                            mock.call(123, signal.SIGTERM),
+                            mock.call(123, signal.SIGKILL),
+                        ],
+                        "fixture timeout must escalate before reaping",
+                    )
+                    for call in observe.call_args_list:
+                        self.assertEqual(
+                            call,
+                            mock.call(
+                                os.P_PID, 123, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                            ),
+                        )
+                elif mode in ("gone", "signal-error"):
+                    kill.assert_called_once_with(123, signal.SIGTERM)
+                else:
+                    kill.assert_not_called()
+                self.assertEqual(sleep.call_count, int(mode == "term-timeout"))
+                if mode == "signal-error":
+                    self.assertIsInstance(raised.exception.__cause__, PermissionError)
+                if mode == "wait-error":
+                    self.assertEqual(raised.exception.__cause__.cmd, "final reap")
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
+    def test_pipe_fixture_cleanup_reaps_real_q_refusal_and_preserves_bystander(self):
+        bystander = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+        process = None
+        try:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os, signal, sys, time\n"
+                        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                        "leaf = os.fork()\n"
+                        "if not leaf:\n"
+                        "    while True: time.sleep(1)\n"
+                        "print('ready', leaf, flush=True)\n"
+                        "assert sys.stdin.buffer.read(1) == b'Q'\n"
+                        "while True: time.sleep(1)\n"
+                    ),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            # communicate's timeout covers startup as well as controlled Q refusal.
+            with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                self.finish_pipe_fixture(process)
+            self.assertEqual(raised.exception.timeout, 5)
+            self.assertIn(b"ready", raised.exception.output)
+            self.assertEqual(process.returncode, -signal.SIGKILL)
+            leaf = int(raised.exception.output.split()[1])
+            deadline = time.monotonic() + 5
+            while not MergeProcessTests.worker_stopped(leaf):
+                self.assertLess(
+                    time.monotonic(), deadline, "fixture leaf survived cleanup"
+                )
+                time.sleep(0.01)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(process.pid, os.WNOHANG)
+            self.assertIsNone(bystander.poll(), "cleanup signaled an unrelated group")
+        finally:
+            for child in (process, bystander):
+                if child is not None:
+                    child.kill()
+                    child.wait(timeout=5)
+            if process is not None:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
+    def test_pipe_fixture_refusal_spawn_failure_cleans_bystander(self):
+        bystander = mock.Mock()
+        for spawned in ([], [bystander]):
+            with (
+                self.subTest(bystander_spawned=bool(spawned)),
+                mock.patch.object(
+                    subprocess, "Popen", side_effect=[*spawned, OSError("spawn failed")]
+                ) as popen,
+                self.assertRaisesRegex(OSError, "spawn failed"),
+            ):
+                self.test_pipe_fixture_cleanup_reaps_real_q_refusal_and_preserves_bystander()
+            self.assertEqual(popen.call_count, len(spawned) + 1)
+        bystander.kill.assert_called_once_with()
+        bystander.wait.assert_called_once_with(timeout=5)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
+    def test_pipe_fixture_normal_q_exit_uses_cleanup_without_signals(self):
+        with (
+            mock.patch.object(
+                self, "finish_pipe_fixture", wraps=self.finish_pipe_fixture
+            ) as cleanup,
+            mock.patch.object(os, "killpg") as kill,
+        ):
+            self.test_live_two_way_pipe_executable_and_exact_access_identities()
+        cleanup.assert_called_once()
+        kill.assert_not_called()
+
     @unittest.skipUnless(sys.platform == "linux", "Linux executable/fd identity")
     def test_live_two_way_pipe_executable_and_exact_access_identities(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2071,81 +2534,117 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 "        'leaf_read': a, 'leaf_write': d,\n"
                 "        'read_pipe': os.fstat(c).st_ino,\n"
                 "        'write_pipe': os.fstat(b).st_ino}\n"
-                f"pathlib.Path({str(ready)!r}).write_text(json.dumps(data))\n"
-                "sys.stdin.buffer.read(1)\n"
+                + self.ready_json_script(ready)
+                + "sys.stdin.buffer.read(1)\n"
                 "os.write(b, b'Q')\n"
                 "assert os.waitpid(leaf, 0)[0] == leaf\n"
             )
-            with subprocess.Popen(
+            process = subprocess.Popen(
                 [sys.executable, "-c", script],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
-            ) as process:
-                try:
-                    deadline = time.monotonic() + 5
-                    while not ready.exists():
-                        self.assertLess(
-                            time.monotonic(), deadline, "pipe fixture not ready"
-                        )
-                        time.sleep(0.01)
-                    data = json.loads(ready.read_text())
-                    proc = root / "proc"
-                    proc.mkdir()
-                    for pid in (process.pid, data["leaf"]):
-                        (proc / str(pid)).symlink_to(f"/proc/{pid}")
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists():
+                    self.assertLess(
+                        time.monotonic(), deadline, "pipe fixture not ready"
+                    )
+                    time.sleep(0.01)
+                data = json.loads(ready.read_text())
+                proc = root / "proc"
+                proc.mkdir()
+                for pid in (process.pid, data["leaf"]):
+                    (proc / str(pid)).symlink_to(f"/proc/{pid}")
+                with mock.patch.object(time, "monotonic", return_value=0):
                     result = merge_timeout_snapshot(process, proc_root=proc)
-                    members = {
-                        member["pid"]: member["detail"]
-                        for member in result["processes"]
-                    }
-                    expected_exe = Path(sys.executable).resolve()
-                    for detail in members.values():
-                        self.assertEqual(detail["identity"], "stable")
-                        self.assertEqual(detail["exe"]["name"], expected_exe.name)
-                        self.assertEqual(
-                            detail["exe"]["ino"], expected_exe.stat().st_ino
-                        )
-                        self.assertEqual(
-                            detail["exe"]["dev"], expected_exe.stat().st_dev
-                        )
-                        self.assertEqual(detail["fd_scan"], "complete")
-                    self.assertEqual(set(members), {process.pid, data["leaf"]})
-                    endpoints = {
-                        (pid, fd["fd"], fd["pipe"], fd["mode"])
-                        for pid, detail in members.items()
-                        for fd in detail["fds"]
-                    }
+                members = {
+                    member["pid"]: member["detail"] for member in result["processes"]
+                }
+                expected_exe = Path(sys.executable).resolve()
+                for detail in members.values():
+                    self.assertEqual(detail["identity"], "stable")
+                    self.assertEqual(detail["exe"]["name"], expected_exe.name)
+                    self.assertEqual(detail["exe"]["ino"], expected_exe.stat().st_ino)
+                    self.assertEqual(detail["exe"]["dev"], expected_exe.stat().st_dev)
+                    self.assertEqual(detail["fd_scan"], "complete")
+                self.assertEqual(set(members), {process.pid, data["leaf"]})
+                endpoints = {
+                    (pid, fd["fd"], fd["pipe"], fd["mode"])
+                    for pid, detail in members.items()
+                    for fd in detail["fds"]
+                }
+                self.assertIn(
+                    (process.pid, data["read_fd"], data["read_pipe"], "read"),
+                    endpoints,
+                )
+                self.assertIn(
+                    (data["leaf"], data["leaf_write"], data["read_pipe"], "write"),
+                    endpoints,
+                )
+                self.assertIn(
+                    (process.pid, data["write_fd"], data["write_pipe"], "write"),
+                    endpoints,
+                )
+                self.assertIn(
+                    (data["leaf"], data["leaf_read"], data["write_pipe"], "read"),
+                    endpoints,
+                )
+                for pid in members:
                     self.assertIn(
-                        (process.pid, data["read_fd"], data["read_pipe"], "read"),
-                        endpoints,
+                        (pid, 2, result["pipes"]["stderr"], "write"), endpoints
                     )
-                    self.assertIn(
-                        (data["leaf"], data["leaf_write"], data["read_pipe"], "write"),
-                        endpoints,
+                    self.assertNotIn(
+                        (pid, 2, result["pipes"]["stderr"], "read"), endpoints
                     )
-                    self.assertIn(
-                        (process.pid, data["write_fd"], data["write_pipe"], "write"),
-                        endpoints,
-                    )
-                    self.assertIn(
-                        (data["leaf"], data["leaf_read"], data["write_pipe"], "read"),
-                        endpoints,
-                    )
-                    for pid in members:
-                        self.assertIn(
-                            (pid, 2, result["pipes"]["stderr"], "write"), endpoints
-                        )
-                        self.assertNotIn(
-                            (pid, 2, result["pipes"]["stderr"], "read"), endpoints
-                        )
-                    self.assertNotIn("llvm-symbolizer", json.dumps(result))
+                self.assertNotIn("llvm-symbolizer", json.dumps(result))
+            finally:
+                self.finish_pipe_fixture(process)
+            self.assertEqual(process.returncode, 0)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(data["leaf"], 0)
+
+    def test_exact_identity_fixtures_freeze_observer_clock_during_host_pause(self):
+        def make_advancing_clock(state, original):
+            def advancing_clock():
+                if state["observer_active"]:
+                    state["injected_calls"].append(True)
+                    return (0, 1)[len(state["injected_calls"]) - 1]
+                return original()
+
+            return advancing_clock
+
+        def make_observer_pause(state, observer):
+            def pause_during_observer(*args, **kwargs):
+                state["calls"].append(True)
+                state["observer_active"] = True
+                try:
+                    return observer(*args, **kwargs)
                 finally:
-                    process.communicate(b"Q", timeout=5)
-                self.assertEqual(process.returncode, 0)
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(data["leaf"], 0)
+                    state["observer_active"] = False
+
+            return pause_during_observer
+
+        original_observer = merge_timeout_snapshot
+        for name in (
+            "test_identity_modes_distinguish_internal_edge_from_shared_stderr",
+            "test_live_two_way_pipe_executable_and_exact_access_identities",
+        ):
+            with self.subTest(fixture=name):
+                state = {"calls": [], "injected_calls": [], "observer_active": False}
+                advancing_clock = make_advancing_clock(state, time.monotonic)
+                pause_during_observer = make_observer_pause(state, original_observer)
+                with (
+                    mock.patch.object(time, "monotonic", advancing_clock),
+                    mock.patch(
+                        __name__ + ".merge_timeout_snapshot", pause_during_observer
+                    ),
+                ):
+                    getattr(self, name)()
+                self.assertEqual(state["calls"], [True])
+                self.assertEqual(state["injected_calls"], [])
 
     @unittest.skipUnless(sys.platform == "linux", "Linux executable/fd identity")
     def test_identity_unavailable_and_starttime_race_are_explicit(self):
@@ -2245,7 +2744,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 "detail"
             ]
             self.assertEqual(detail["fds"], [{"fd": 3, "state": "missing"}])
-            info.write_bytes(b"flags: 0\n")
+            info.write_bytes(b"flags: 0\nino: 901\n")
             original_read = Path.open
 
             def denied(path, *args, **kwargs):
