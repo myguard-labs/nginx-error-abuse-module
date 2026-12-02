@@ -1646,6 +1646,49 @@ class FuzzTests(unittest.TestCase):
             fuzz.run(self.root, "120")
 
 
+def sanitizer_merge_execute(original_run, completed, *args, **kwargs):
+    kwargs["timeout"] = 30
+    try:
+        result = original_run(
+            *args, **kwargs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+    except subprocess.TimeoutExpired as error:
+        limit = 4096
+
+        def bounded(value):
+            if value is None:
+                return "<absent>"
+            suffix = " <truncated>" if len(value) > limit else ""
+            return repr(value[:limit]) + suffix
+
+        control = next(
+            (
+                arg.partition("=")[2]
+                for arg in args[0]
+                if arg.startswith("-merge_control_file=")
+            ),
+            None,
+        )
+        try:
+            if control is None:
+                control_data = "<absent>"
+            else:
+                with open(control, "rb") as stream:
+                    control_data = bounded(stream.read(limit + 1))
+        except FileNotFoundError:
+            control_data = "<absent>"
+        except OSError as read_error:
+            control_data = f"<read-error: {read_error}>"
+        error.add_note(
+            f"merge timeout stdout: {bounded(error.stdout)}\n"
+            f"merge timeout stderr: {bounded(error.stderr)}\n"
+            f"merge timeout control: {control_data}"
+        )
+        raise
+    completed.append(result)
+    return result
+
+
 class FuzzMergeSanitizerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1687,22 +1730,88 @@ class FuzzMergeSanitizerTests(unittest.TestCase):
         (self.minimized / "previous.bin").write_bytes(b"previous")
         self.completed = []
         original_run = fuzz.run_merge
+        self.production_run = original_run
 
         def execute(*args, **kwargs):
-            kwargs["timeout"] = 30  # Bound this single-input sanitizer diagnostic.
-            result = original_run(
-                *args,
-                **kwargs,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+            return sanitizer_merge_execute(
+                original_run, self.completed, *args, **kwargs
             )
-            self.completed.append(result)
-            return result
 
         patcher = mock.patch.object(fuzz, "run_merge", side_effect=execute)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_timeout_captures_stalled_child_before_cleanup(self):
+        script = self.root / "stall.py"
+        pidfile = self.root / "pid"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, sys, time\n"
+            f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\n"
+            "control = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('-merge_control_file='))\n"
+            "pathlib.Path(control).write_bytes(b'control marker\\xff')\n"
+            "print('stdout marker', flush=True)\n"
+            "print('stderr marker', file=sys.stderr, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        script.chmod(0o755)
+        (self.corpus / "good").write_bytes(b"AA")
+        with mock.patch.object(fuzz, "run_merge") as merge:
+
+            def stalled(*args, **kwargs):
+                kwargs["timeout"] = 0.5
+                return self.production_run(*args, **kwargs)
+
+            merge.side_effect = lambda *a, **kw: sanitizer_merge_execute(
+                stalled, self.completed, *a, **kw
+            )
+            with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                fuzz.minimize(script, self.corpus, self.root)
+        notes = "\n".join(getattr(raised.exception, "__notes__", []))
+        self.assertIn("stdout marker", notes)
+        self.assertIn("stderr marker", notes)
+        self.assertIn(r"control marker\xff", notes)
+        self.assertEqual(self.completed, [])
+        self.assertEqual((self.minimized / "previous.bin").read_bytes(), b"previous")
+        self.assertEqual(list(self.root.glob(".corpus*-*")), [])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pidfile.read_text()), 0)
+
+    def test_timeout_diagnostics_bound_and_report_missing_or_unreadable_control(self):
+        for control, expected in (
+            (self.root / "missing", "<absent>"),
+            (self.root, "<read-error:"),
+        ):
+            with self.subTest(control=control):
+                error = subprocess.TimeoutExpired(
+                    "merge", 30, output=b"x" * 4097, stderr=None
+                )
+                with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                    sanitizer_merge_execute(
+                        mock.Mock(side_effect=error),
+                        self.completed,
+                        [f"-merge_control_file={control}"],
+                        cwd=self.root,
+                    )
+                self.assertIs(raised.exception, error)
+                notes = "\n".join(error.__notes__)
+                self.assertIn("<truncated>", notes)
+                self.assertIn("merge timeout stderr: <absent>", notes)
+                self.assertIn(expected, notes)
+                self.assertEqual(self.completed, [])
+
+    def test_timeout_diagnostics_truncate_control_bytes(self):
+        control = self.root / "control"
+        control.write_bytes(b"z" * 4097)
+        error = subprocess.TimeoutExpired("merge", 30)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            sanitizer_merge_execute(
+                mock.Mock(side_effect=error),
+                self.completed,
+                [f"-merge_control_file={control}"],
+                cwd=self.root,
+            )
+        self.assertIn("<truncated>", error.__notes__[0])
 
     def test_safe_merge_ignores_preexisting_crashes(self):
         stale = self.root / "crash-unrelated"
