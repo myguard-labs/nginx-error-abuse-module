@@ -1,4 +1,4 @@
-# sync-sha: c05d993d2458ab5519e092c8fb4617fcf21941a533e469fe3a29e5f47dbe47d8
+# sync-sha: d0fbcd1a759a38a2406611fd47f189ceca4cbaa9f477dbd326bb49e327b45067
 name: Build and Test
 
 env:
@@ -360,6 +360,21 @@ jobs:
               --root "$RUNNER_TEMP/deadline-$case" \
               --port "$TEST_BASE_PORT" --family deadline --case "$case"
           done
+
+      - name: Run real HUP and old-generation ownership controls
+        run: |
+          build="$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}-debug-get-trace/objs"
+          PYTHONPATH=ci/tools python3 -m unittest -v test_redis_hup_controls
+          # nginx drops worker privileges; root must read /proc/<worker>/fd
+          # while both generations are live to attribute their Redis sockets.
+          hup_root="$(mktemp -d "$RUNNER_TEMP/hup.XXXXXXXX")"
+          trap 'sudo rm -rf -- "$hup_root"' EXIT
+          chmod 755 "$hup_root"
+          sudo python3 ci/tools/test_runtime_hup.py \
+            --nginx-binary "$build/nginx" \
+            --module "$build/ngx_http_error_abuse_module.so" \
+            --root "$hup_root" \
+            --port "$TEST_BASE_PORT"
 
       - name: Run secret configuration and reload controls
         run: |

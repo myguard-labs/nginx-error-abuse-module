@@ -299,6 +299,7 @@ case "${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}" in
         TRUSTED_CACHE=1 ;;
 esac
 if [[ "$NO_CACHE" != "1" && "$TRUSTED_CACHE" == "1" \
+    && "${TEST_GET_TRACE:-0}" != "1" \
     && "${CI_BUILD_CACHE_HIT:-}" == "true" \
     && "$(bash "$MODULE_DIR/ci/tools/build-identity.sh" --executable-cache-eligible)" == true \
     && "${CI_BUILD_CACHE_IDENTITY:-}" == "$BUILD_IDENTITY" \
@@ -398,3 +399,34 @@ fi
 
 # Publish only after every requested make target succeeded.
 printf '%s\n' "$BUILD_IDENTITY" > .build-identity
+if [[ "$FLAVOR" == nginx && "$MODE" == debug && "${TEST_GET_TRACE:-0}" == 1 ]]; then
+    # This record is made only by the successful trace build. Trace builds do
+    # not reuse executable trees, so every record follows this run's make.
+    python3 - "$MODULE_DIR" "$BUILD_IDENTITY" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+module_root = pathlib.Path(sys.argv[1])
+tree = pathlib.Path.cwd()
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+record = {
+    "schema": "hup-trace-build-v1",
+    "build_identity": sys.argv[2],
+    "source_sha256": digest(module_root / "src/ngx_http_error_abuse_module.c"),
+    "core_sha256": {
+        name: digest(tree / name)
+        for name in ("src/core/ngx_cycle.c", "src/os/unix/ngx_process_cycle.c")
+    },
+    "binary_sha256": digest(tree / "objs/nginx"),
+    "module_sha256": digest(tree / "objs/ngx_http_error_abuse_module.so"),
+}
+(tree / ".hup-build-manifest.json").write_text(json.dumps(record, sort_keys=True) + "\n")
+PY
+fi

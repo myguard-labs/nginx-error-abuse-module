@@ -94,6 +94,12 @@ resolver metadata, archives and signatures require HTTPS, including redirects.
 Any download, key or verification failure leaves `versions.env` unchanged.
 Pinned-hash downloads and warm caches still verify their existing SHA-256 pins.
 
+The real-HUP Runtime fixture is admitted for nginx 1.31.3 and the recorded
+module and nginx core source digests. A change to `NGINX_VERSION` or those
+sources must update the fixture's admission constants and rerun its live and
+negative controls in the same change; the fixture deliberately fails before
+running when its build no longer matches that admission.
+
 Release trust anchors are checked in under `.github/scripts/release-keys/`:
 
 | Upstream | Reviewed full primary fingerprint | Official key source |
