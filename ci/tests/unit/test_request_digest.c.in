@@ -1,0 +1,264 @@
+/*
+ * Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Synthetic nginx and SHA256 API boundaries for the production request path.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef unsigned char u_char;
+typedef long ngx_int_t;
+typedef unsigned long ngx_uint_t;
+typedef int ngx_flag_t;
+typedef struct { size_t len; u_char *data; } ngx_str_t;
+typedef struct { ngx_str_t key; } ngx_http_error_abuse_zone_t;
+typedef struct {
+    int enabled;
+    ngx_http_error_abuse_zone_t *zone;
+    int dry_run;
+} ngx_http_error_abuse_loc_conf_t;
+typedef struct ngx_http_error_abuse_req_ctx_s ngx_http_error_abuse_req_ctx_t;
+struct ngx_http_error_abuse_req_ctx_s {
+    ngx_http_error_abuse_zone_t *zone;
+    ngx_str_t key, log_key;
+    int state, dry_run;
+    unsigned from_anchor:1;
+    unsigned prepare_failed:1;
+};
+typedef struct ngx_http_request_s ngx_http_request_t;
+struct ngx_http_request_s {
+    void *pool;
+    ngx_http_error_abuse_req_ctx_t *ctx, *anchor;
+};
+
+#define NGX_OK 0
+#define NGX_ERROR -1
+#define NGX_DECLINED -5
+#define NGX_HTTP_INTERNAL_SERVER_ERROR 500
+#define NGX_HTTP_ERROR_ABUSE_BYPASSED 0
+#define NGX_HTTP_ERROR_ABUSE_PASSED 1
+#define NGX_HTTP_ERROR_ABUSE_DIGEST_LEN 32
+#define NGX_HTTP_ERROR_ABUSE_LOG_KEY_LEN 64
+#define ngx_http_error_abuse_module 0
+#define ngx_http_get_module_ctx(r, module) ((r)->ctx)
+#define ngx_http_set_ctx(r, value, module) ((r)->ctx = (value))
+
+static void *allocations[8];
+static size_t allocation_count;
+static int fail_alloc_at, fail_anchor, fail_complex, sha_fail;
+static int pnalloc_calls, sha_calls, hex_calls, wipe_calls, anchor_calls;
+static u_char *digest_output;
+
+static void require(int ok, const char *message) {
+    if (!ok) { fprintf(stderr, "FAIL: %s\n", message); exit(1); }
+}
+
+static void *test_alloc(size_t n) {
+    void *p = calloc(1, n);
+    require(p != NULL && allocation_count < 8, "fixture allocation");
+    allocations[allocation_count++] = p;
+    return p;
+}
+
+static void *ngx_pcalloc(void *pool, size_t n) {
+    (void) pool;
+    return test_alloc(n);
+}
+
+static void *ngx_pnalloc(void *pool, size_t n) {
+    void *p;
+    (void) pool;
+    pnalloc_calls++;
+    if (pnalloc_calls == fail_alloc_at) { return NULL; }
+    p = test_alloc(n);
+    memset(p, 0xa5, n);
+    return p;
+}
+
+static ngx_int_t ngx_http_complex_value(ngx_http_request_t *r,
+    ngx_str_t *configured, ngx_str_t *key) {
+    (void) r;
+    if (fail_complex) { return NGX_ERROR; }
+    *key = *configured;
+    return NGX_OK;
+}
+
+static ngx_http_error_abuse_req_ctx_t *
+ngx_http_error_abuse_find_anchor_ctx(ngx_http_request_t *r) {
+    return r->anchor;
+}
+
+static ngx_int_t ngx_http_error_abuse_register_anchor(ngx_http_request_t *r,
+    ngx_http_error_abuse_req_ctx_t *ctx) {
+    anchor_calls++;
+    if (fail_anchor) { return NGX_ERROR; }
+    r->anchor = ctx;
+    return NGX_OK;
+}
+
+static u_char *SHA256(const u_char *data, size_t len, u_char *out) {
+    size_t i;
+    sha_calls++;
+    require(data != NULL && len != 0, "SHA256 received nonempty key");
+    digest_output = out;
+    for (i = 0; i < (sha_fail ? 8u : 32u); i++) { out[i] = (u_char) (i + 1); }
+    return sha_fail ? NULL : out;
+}
+
+static void ngx_explicit_memzero(void *data, size_t n) {
+    volatile u_char *p = data;
+    wipe_calls++;
+    while (n--) { *p++ = 0; }
+}
+
+static u_char *ngx_hex_dump(u_char *dst, const u_char *src, size_t n) {
+    static const char digits[] = "0123456789abcdef";
+    size_t i;
+    hex_calls++;
+    for (i = 0; i < n; i++) {
+        dst[2 * i] = digits[src[i] >> 4];
+        dst[2 * i + 1] = digits[src[i] & 15];
+    }
+    return dst + 2 * n;
+}
+
+/* REQUEST_PREPARATION */
+
+static ngx_int_t preaccess_gate(ngx_http_request_t *r,
+    ngx_http_error_abuse_loc_conf_t *conf) {
+    ngx_http_error_abuse_req_ctx_t *ctx;
+    /* PREACCESS_NULL_GATE */
+    return 777;
+}
+
+static void reset_fixture(void) {
+    size_t i;
+    for (i = 0; i < allocation_count; i++) { free(allocations[i]); }
+    allocation_count = 0;
+    fail_alloc_at = fail_anchor = fail_complex = sha_fail = 0;
+    pnalloc_calls = sha_calls = hex_calls = wipe_calls = anchor_calls = 0;
+    digest_output = NULL;
+}
+
+static void check_reuse(ngx_http_request_t *r,
+    ngx_http_error_abuse_loc_conf_t *conf) {
+    ngx_http_error_abuse_req_ctx_t *anchor = r->anchor;
+    ngx_http_error_abuse_zone_t other_zone = {conf->zone->key};
+    ngx_http_error_abuse_loc_conf_t destination = {1, &other_zone, 0};
+    int hashes = sha_calls;
+    require(preaccess_gate(r, conf) == 500,
+            "enabled zoned direct reuse must keep preparation error");
+    require(r->anchor == anchor && sha_calls == hashes,
+            "direct reuse must preserve anchor and avoid a second hash");
+    r->ctx = NULL;
+    require(preaccess_gate(r, conf) == 500,
+            "enabled zoned redirect reuse must keep preparation error");
+    require(r->ctx == anchor && r->anchor == anchor && sha_calls == hashes,
+            "redirect reuse must restore the original failed anchor");
+    r->ctx = NULL;
+    require(preaccess_gate(r, &destination) == 500 && r->ctx == anchor,
+            "differently zoned redirect must retain preparation error");
+    destination.enabled = 0;
+    r->ctx = NULL;
+    require(preaccess_gate(r, &destination) == NGX_DECLINED && r->ctx == anchor,
+            "disabled destination retains the anchor without a new error");
+    destination.enabled = 1; destination.zone = NULL;
+    r->ctx = NULL;
+    require(preaccess_gate(r, &destination) == NGX_DECLINED && r->ctx == anchor
+            && sha_calls == hashes,
+            "unzoned destination retains the anchor without a new hash");
+}
+
+int main(void) {
+    static u_char raw[] = "client-one";
+    ngx_http_error_abuse_zone_t zone = {{sizeof(raw) - 1, raw}};
+    ngx_http_error_abuse_loc_conf_t conf = {1, &zone, 0};
+    ngx_http_request_t r = {0};
+    ngx_http_error_abuse_req_ctx_t *ctx;
+    size_t i;
+
+    require(preaccess_gate(&r, &conf) == 777, "successful digest reaches request path");
+    ctx = r.ctx;
+    require(ctx != NULL && ctx == r.anchor && anchor_calls == 1,
+            "successful preparation retains one cleanup anchor");
+    require(ctx->zone == &zone && ctx->state == NGX_HTTP_ERROR_ABUSE_PASSED,
+            "successful digest publishes the zone and passed state");
+    require(ctx->key.len == 32 && ctx->log_key.len == 64 && sha_calls == 1
+            && hex_calls == 1 && wipe_calls == 0,
+            "successful digest publishes exact key and log lengths");
+    require(ctx->key.data[0] == 1 && ctx->key.data[31] == 32
+            && ctx->log_key.data[0] == '0' && ctx->log_key.data[1] == '1',
+            "successful digest and hex representation retain content");
+    r.ctx = NULL;
+    require(preaccess_gate(&r, &conf) == 777 && r.ctx == ctx
+            && sha_calls == 1 && anchor_calls == 1,
+            "successful redirect reuses the anchored digest");
+    reset_fixture(); r = (ngx_http_request_t) {0};
+
+    zone.key.len = 0;
+    require(preaccess_gate(&r, &conf) == 777,
+            "empty key retains normal bypass context");
+    require(r.ctx == r.anchor && r.ctx->zone == NULL
+            && r.ctx->state == NGX_HTTP_ERROR_ABUSE_BYPASSED
+            && sha_calls == 0 && pnalloc_calls == 0,
+            "empty key never hashes or publishes a zone");
+    reset_fixture(); r = (ngx_http_request_t) {0}; zone.key.len = sizeof(raw) - 1;
+
+    sha_fail = 1;
+    require(preaccess_gate(&r, &conf) == 500,
+            "failed SHA256 must become enabled zoned request error");
+    require(r.ctx == r.anchor && r.ctx->prepare_failed && r.ctx->zone == NULL
+            && r.ctx->key.data == NULL && r.ctx->key.len == 0
+            && r.ctx->log_key.data == NULL && r.ctx->log_key.len == 0
+            && hex_calls == 0 && wipe_calls == 1,
+            "failed SHA256 must not publish digest or log bytes");
+    for (i = 0; i < 32; i++) {
+        require(digest_output[i] == 0, "failed SHA256 output must be cleared");
+    }
+    check_reuse(&r, &conf);
+    reset_fixture(); r = (ngx_http_request_t) {0};
+
+    fail_alloc_at = 1;
+    require(preaccess_gate(&r, &conf) == 500 && r.anchor == r.ctx,
+            "digest allocation failure retains anchored error");
+    check_reuse(&r, &conf);
+    reset_fixture(); r = (ngx_http_request_t) {0};
+
+    fail_alloc_at = 2;
+    require(preaccess_gate(&r, &conf) == 500 && r.anchor == r.ctx
+            && r.ctx->zone == NULL && r.ctx->key.data == NULL
+            && r.ctx->key.len == 0 && r.ctx->log_key.data == NULL
+            && r.ctx->log_key.len == 0 && wipe_calls == 1,
+            "log allocation failure retains anchored error");
+    for (i = 0; i < 32; i++) {
+        require(digest_output[i] == 0,
+                "log allocation failure must clear unused digest");
+    }
+    check_reuse(&r, &conf);
+    reset_fixture(); r = (ngx_http_request_t) {0};
+
+    fail_anchor = 1;
+    require(preaccess_gate(&r, &conf) == 500 && r.ctx != NULL
+            && r.anchor == NULL && r.ctx->prepare_failed,
+            "anchor registration failure remains an error");
+    require(preaccess_gate(&r, &conf) == 500 && anchor_calls == 1,
+            "failed anchor cannot become a bypass on direct reuse");
+    reset_fixture(); r = (ngx_http_request_t) {0};
+
+    fail_complex = 1;
+    require(preaccess_gate(&r, &conf) == 500 && r.ctx == NULL
+            && r.anchor == NULL && sha_calls == 0,
+            "key evaluation failure returns error before context creation");
+    reset_fixture(); r = (ngx_http_request_t) {0};
+
+    conf.enabled = 0;
+    require(preaccess_gate(&r, &conf) == NGX_DECLINED && r.ctx == NULL,
+            "disabled location without an anchor declines");
+    conf.enabled = 1; conf.zone = NULL;
+    require(preaccess_gate(&r, &conf) == NGX_DECLINED && r.ctx == NULL,
+            "unzoned location without an anchor declines");
+    reset_fixture();
+    puts("OK: request digest success, empty, failure, reuse and gate controls");
+    return 0;
+}
