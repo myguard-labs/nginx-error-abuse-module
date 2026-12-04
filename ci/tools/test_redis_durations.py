@@ -5,7 +5,8 @@
 
 No nginx/Redis process or multilib libc is required. UBSan checks the actual
 production arithmetic; the fixture substitutes only external API boundaries.
-Use --negative-controls to remove each widening in turn and require UBSan red.
+Use --negative-controls to require a missing queue wrapper to fail compilation
+and remove each widening in turn to require UBSan red.
 """
 
 import argparse
@@ -33,7 +34,9 @@ def main() -> None:
         build = pathlib.Path(directory)
         include = build / "redis_record.inc"
 
-        def run(body: str, label: str, width: str) -> subprocess.CompletedProcess:
+        def run(
+            body: str, label: str, width: str, *, missing_wrapper: bool = False
+        ) -> subprocess.CompletedProcess:
             include.write_text(body)
             binary = build / label
             command = [
@@ -54,8 +57,27 @@ def main() -> None:
                 "-o",
                 str(binary),
             ]
+            if missing_wrapper:
+                command.append("-DTEST_MISSING_QUEUE_WRAPPER=1")
             print(shlex.join(command), flush=True)
-            subprocess.run(command, check=True)
+            compiled = subprocess.run(
+                command, capture_output=True, text=True, check=False
+            )
+            print(compiled.stdout + compiled.stderr, end="", flush=True)
+            if missing_wrapper:
+                if (
+                    compiled.returncode == 0
+                    or "ngx_http_error_abuse_redis_command_argv" not in compiled.stderr
+                    or not re.search(
+                        r"implicit declaration|undeclared function", compiled.stderr
+                    )
+                ):
+                    raise AssertionError(
+                        "missing queue wrapper did not fail compilation"
+                    )
+                print("OK: missing queue wrapper observed red", flush=True)
+                return compiled
+            compiled.check_returncode()
             info = binary.stat()
             print(
                 f"binary={binary} mtime_ns={info.st_mtime_ns} size={info.st_size}",
@@ -70,6 +92,7 @@ def main() -> None:
         for width in ("int32_t", "time_t"):
             run(record, f"green-{width}", width).check_returncode()
         if args.negative_controls:
+            run(record, "missing-queue-wrapper", "int32_t", missing_wrapper=True)
             for field in ("interval", "block", "inactive"):
                 widened = f"(int64_t) ctx->zone->{field} * 1000"
                 if record.count(widened) != 1:

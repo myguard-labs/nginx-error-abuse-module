@@ -282,7 +282,18 @@ typedef struct {
     redisAsyncContext  *context;
     ngx_connection_t   *conn;
     ngx_event_t         timeout;
+    ngx_queue_t         commands;
+    ngx_uint_t          command_sequence;
 } ngx_http_error_abuse_redis_event_t;
+
+typedef struct {
+    ngx_queue_t         queue;
+    redisCallbackFn    *callback;
+    void               *data;
+    ngx_msec_t          queued;
+    ngx_msec_t          due;
+    ngx_uint_t          id;
+} ngx_http_error_abuse_redis_command_t;
 
 typedef struct {
     redisAsyncContext                   *context;
@@ -378,6 +389,14 @@ static void ngx_http_error_abuse_redis_check_callback(
 static void ngx_http_error_abuse_redis_handshake_callback(
     redisAsyncContext *ac, void *reply, void *privdata);
 
+static void ngx_http_error_abuse_redis_schedule_timer(void *privdata,
+    struct timeval tv);
+static int ngx_http_error_abuse_redis_command(redisAsyncContext *ac,
+    redisCallbackFn *callback, void *data, const char *format, ...);
+static int ngx_http_error_abuse_redis_command_argv(redisAsyncContext *ac,
+    redisCallbackFn *callback, void *data, int argc, const char **argv,
+    const size_t *argvlen);
+
 static ngx_http_output_header_filter_pt ngx_http_error_abuse_next_header_filter;
 static ngx_http_error_abuse_redis_worker_t ngx_http_error_abuse_redis_worker;
 
@@ -400,11 +419,11 @@ ngx_http_error_abuse_test_drain_snapshot(const char *where, ngx_socket_t fd)
     worker = &ngx_http_error_abuse_redis_worker;
     ngx_log_error(NGX_LOG_NOTICE, worker->log, 0,
                   "EA_DRAIN %s id=%ui fd=%i command=%p timer=%d due=%M "
-                  "reconnect=%p retry=%d", where,
+                  "reconnect=%p retry=%d now=%M", where,
                   ngx_http_error_abuse_test_drain, (ngx_int_t) fd,
                   &worker->adapter.timeout, worker->adapter.timeout.timer_set,
                   worker->adapter.timeout.timer.key, &worker->reconnect,
-                  worker->reconnect.timer_set);
+                  worker->reconnect.timer_set, ngx_current_msec);
 }
 
 /* Two initial SCRIPT callbacks only. Static tokens carry no request/context
@@ -4071,9 +4090,9 @@ ngx_http_error_abuse_redis_check(ngx_http_request_t *r,
     cln->handler = ngx_http_error_abuse_redis_check_cleanup;
 
     ctx->redis_pending = 1;
-    rc = redisAsyncCommandArgv(ngx_http_error_abuse_redis_worker.context,
-                               ngx_http_error_abuse_redis_check_callback,
-                               check, 4, argv, argvlen);
+    rc = ngx_http_error_abuse_redis_command_argv(
+        ngx_http_error_abuse_redis_worker.context,
+        ngx_http_error_abuse_redis_check_callback, check, 4, argv, argvlen);
     if (rc != REDIS_OK) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "error_abuse: failed to queue Redis check command");
@@ -4210,7 +4229,7 @@ ngx_http_error_abuse_redis_check_callback(redisAsyncContext *ac, void *data,
     {
         /* Fail open for this request and restore the atomic check for the
          * next one. A cache miss is not a connection failure. */
-        (void) redisAsyncCommand(ac,
+        (void) ngx_http_error_abuse_redis_command(ac,
             ngx_http_error_abuse_redis_handshake_callback, NULL,
             "SCRIPT LOAD %b",
             (const char *) ngx_http_error_abuse_redis_check_script,
@@ -4265,7 +4284,8 @@ ngx_http_error_abuse_redis_check_callback(redisAsyncContext *ac, void *data,
 
 static void
 ngx_http_error_abuse_redis_record_callback_impl(redisAsyncContext *ac,
-    void *data, ngx_http_error_abuse_zone_t *zone, ngx_flag_t local_armed)
+    void *data, ngx_http_error_abuse_zone_t *zone, ngx_flag_t local_armed,
+    ngx_flag_t timed_out)
 {
     ngx_flag_t   armed_now, marker;
     redisReply  *reply;
@@ -4274,8 +4294,13 @@ ngx_http_error_abuse_redis_record_callback_impl(redisAsyncContext *ac,
     armed_now = 0;
     marker = 0;
 
-    if (reply == NULL) {
+    if (timed_out) {
         ngx_http_error_abuse_redis_record_failure(ngx_time());
+    }
+    if (reply == NULL) {
+        if (!timed_out) {
+            ngx_http_error_abuse_redis_record_failure(ngx_time());
+        }
         if (local_armed) {
             ngx_http_error_abuse_stats_count_ban(zone);
         }
@@ -4316,21 +4341,23 @@ ngx_http_error_abuse_redis_record_callback_impl(redisAsyncContext *ac,
             marker = 1;
             armed_now = (reply->element[3]->integer == 1);
         }
-        ngx_http_error_abuse_redis_worker.consecutive_failures = 0;
+        if (!timed_out) {
+            ngx_http_error_abuse_redis_worker.consecutive_failures = 0;
+        }
         if (armed_now || (!marker && local_armed)) {
             ngx_http_error_abuse_stats_count_ban(zone);
         }
         return;
     }
 
-    if (reply->type == REDIS_REPLY_ERROR && reply->str
+    if (!timed_out && reply->type == REDIS_REPLY_ERROR && reply->str
         && ngx_strncmp(reply->str, "NOSCRIPT", 8) == 0)
     {
         /* The script cache was flushed (e.g. SCRIPT FLUSH on the server). This
          * one request's event is lost, but it is not a connection failure, so
          * do not trip the breaker; re-prime the cache so subsequent EVALSHA
          * calls succeed. */
-        (void) redisAsyncCommand(ac,
+        (void) ngx_http_error_abuse_redis_command(ac,
             ngx_http_error_abuse_redis_handshake_callback, NULL,
             "SCRIPT LOAD %b",
             (const char *) ngx_http_error_abuse_redis_record_script,
@@ -4344,69 +4371,61 @@ ngx_http_error_abuse_redis_record_callback_impl(redisAsyncContext *ac,
         return;
     }
 
-    ngx_http_error_abuse_redis_record_failure(ngx_time());
-    ngx_log_error(NGX_LOG_WARN, ngx_http_error_abuse_redis_worker.log, 0,
-                  "error_abuse: Redis EVAL returned unexpected reply "
-                  "(type=%d, detail_len=%uz)", reply->type,
-                  reply->type == REDIS_REPLY_ERROR && reply->str
-                      ? reply->len : 0);
+    if (!timed_out) {
+        ngx_http_error_abuse_redis_record_failure(ngx_time());
+        ngx_log_error(NGX_LOG_WARN, ngx_http_error_abuse_redis_worker.log, 0,
+                      "error_abuse: Redis EVAL returned unexpected reply "
+                      "(type=%d, detail_len=%uz)", reply->type,
+                      reply->type == REDIS_REPLY_ERROR && reply->str
+                          ? reply->len : 0);
+    }
     if (local_armed) {
         ngx_http_error_abuse_stats_count_ban(zone);
     }
 }
 
-/* COR-5/EA-06: hiredis invokes one callback per queued EVAL, including a
- * NULL reply on disconnect. Separate wrappers carry whether the local zone
- * armed on this response without retaining request memory or allocating a
- * callback token. */
+/* Preserve a late write acknowledgement for atomic ban ownership while
+ * retaining its timeout status. No request pointer or extra token is needed. */
 static void
-ngx_http_error_abuse_redis_record_callback(redisAsyncContext *ac, void *data,
-    void *privdata)
+ngx_http_error_abuse_redis_record_done(redisAsyncContext *ac, void *data,
+    void *privdata, ngx_flag_t local_armed, ngx_flag_t timed_out)
 {
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
     uint64_t                       before, after;
     ngx_http_error_abuse_zone_t   *zone = privdata;
+    void                          *reported = timed_out ? NULL : data;
 
     before = ngx_http_error_abuse_test_record_bans(zone);
     ngx_http_error_abuse_test_record_called++;
-    ngx_http_error_abuse_test_record_nulls += (data == NULL);
-    ngx_http_error_abuse_redis_record_callback_impl(ac, data, zone, 0);
+    ngx_http_error_abuse_test_record_nulls += (reported == NULL);
+    ngx_http_error_abuse_redis_record_callback_impl(ac, data, zone, local_armed,
+                                                    timed_out);
     after = ngx_http_error_abuse_test_record_bans(zone);
     ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
                   "EA_COALESCE record id=%ui kind=%d failures=%ui",
                   ngx_http_error_abuse_test_record_called,
-                  data != NULL ? ((redisReply *) data)->type : 0,
+                  reported != NULL ? ((redisReply *) reported)->type : 0,
                   ngx_http_error_abuse_redis_worker.consecutive_failures);
-    ngx_http_error_abuse_test_record_snapshot("callback", 0, data, before,
-                                               after);
+    ngx_http_error_abuse_test_record_snapshot("callback", local_armed, reported,
+                                               before, after);
 #else
-    ngx_http_error_abuse_redis_record_callback_impl(ac, data, privdata, 0);
+    ngx_http_error_abuse_redis_record_callback_impl(ac, data, privdata,
+                                                    local_armed, timed_out);
 #endif
+}
+
+static void
+ngx_http_error_abuse_redis_record_callback(redisAsyncContext *ac, void *data,
+    void *privdata)
+{
+    ngx_http_error_abuse_redis_record_done(ac, data, privdata, 0, 0);
 }
 
 static void
 ngx_http_error_abuse_redis_record_local_callback(redisAsyncContext *ac,
     void *data, void *privdata)
 {
-#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
-    uint64_t                       before, after;
-    ngx_http_error_abuse_zone_t   *zone = privdata;
-
-    before = ngx_http_error_abuse_test_record_bans(zone);
-    ngx_http_error_abuse_test_record_called++;
-    ngx_http_error_abuse_test_record_nulls += (data == NULL);
-    ngx_http_error_abuse_redis_record_callback_impl(ac, data, zone, 1);
-    after = ngx_http_error_abuse_test_record_bans(zone);
-    ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
-                  "EA_COALESCE record id=%ui kind=%d failures=%ui",
-                  ngx_http_error_abuse_test_record_called,
-                  data != NULL ? ((redisReply *) data)->type : 0,
-                  ngx_http_error_abuse_redis_worker.consecutive_failures);
-    ngx_http_error_abuse_test_record_snapshot("callback", 1, data, before,
-                                               after);
-#else
-    ngx_http_error_abuse_redis_record_callback_impl(ac, data, privdata, 1);
-#endif
+    ngx_http_error_abuse_redis_record_done(ac, data, privdata, 1, 0);
 }
 
 static void
@@ -4480,9 +4499,9 @@ ngx_http_error_abuse_redis_record(ngx_http_request_t *r,
     callback = local_armed
                ? ngx_http_error_abuse_redis_record_local_callback
                : ngx_http_error_abuse_redis_record_callback;
-    if (redisAsyncCommandArgv(ngx_http_error_abuse_redis_worker.context,
-                              callback,
-                              ctx->zone, 10, argv, argvlen) != REDIS_OK)
+    if (ngx_http_error_abuse_redis_command_argv(
+            ngx_http_error_abuse_redis_worker.context, callback,
+            ctx->zone, 10, argv, argvlen) != REDIS_OK)
     {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "error_abuse could not queue Redis event");
@@ -4519,15 +4538,35 @@ ngx_http_error_abuse_redis_read_handler(ngx_event_t *rev)
 {
     ngx_connection_t                    *c;
     ngx_http_error_abuse_redis_event_t  *ev;
+    ngx_http_error_abuse_redis_command_t *oldest;
 
     c = rev->data;
     ev = c->data;
 
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    /* Witness actual dispatch after SIGCONT, independently of loop cache. */
+    ngx_time_update();
     ngx_http_error_abuse_test_drain++;
     ngx_http_error_abuse_test_drain_snapshot("begin", c->fd);
 #endif
     while (ev->context != NULL) {
+        /* A readable incomplete reply must not monopolize the event loop
+         * beyond its command deadline. The armed timer owns settlement. */
+        ngx_time_update();
+        if (!ngx_queue_empty(&ev->commands)) {
+            oldest = ngx_queue_data(ngx_queue_head(&ev->commands),
+                                   ngx_http_error_abuse_redis_command_t, queue);
+            if ((ngx_msec_int_t) (oldest->due - ngx_current_msec) <= 0) {
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+                ngx_log_error(NGX_LOG_NOTICE,
+                              ngx_http_error_abuse_redis_worker.log, 0,
+                              "EA_DRAIN yield id=%ui owner=%ui due=%M now=%M",
+                              ngx_http_error_abuse_test_drain, oldest->id,
+                              oldest->due, ngx_current_msec);
+#endif
+                break;
+            }
+        }
         redisAsyncHandleRead(ev->context);
 
         if (ev->context == NULL) {
@@ -4578,6 +4617,21 @@ ngx_http_error_abuse_redis_timeout_handler(ngx_event_t *t)
 {
     ngx_http_error_abuse_redis_event_t *ev = t->data;
 
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    ngx_http_error_abuse_redis_command_t *oldest = NULL;
+
+    /* nginx clears an expired timer key before dispatch. The queued command
+     * retains its original owner/due even when expiry precedes suffix read. */
+    if (!ngx_queue_empty(&ev->commands)) {
+        oldest = ngx_queue_data(ngx_queue_head(&ev->commands),
+                               ngx_http_error_abuse_redis_command_t, queue);
+    }
+    ngx_time_update();
+    ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
+                  "EA_DEADLINE expiry owner=%ui due=%M now=%M",
+                  oldest != NULL ? oldest->id : 0,
+                  oldest != NULL ? oldest->due : 0, ngx_current_msec);
+#endif
     if (ev->context != NULL) {
         redisAsyncHandleTimeout(ev->context);
     }
@@ -4586,11 +4640,185 @@ ngx_http_error_abuse_redis_timeout_handler(ngx_event_t *t)
 #endif
 }
 
-/* hiredis asks us to (re)arm a one-shot command-timeout timer. */
+/* Each submitted command retains its enqueue deadline independently of
+ * hiredis's read/write refreshes. Remove it before invoking the application
+ * callback: a callback may queue another command or disconnect the context. */
+static void
+ngx_http_error_abuse_redis_command_done(redisAsyncContext *ac, void *reply,
+    void *privdata)
+{
+    ngx_http_error_abuse_redis_command_t *command = privdata;
+    ngx_http_error_abuse_redis_event_t   *ev;
+    redisCallbackFn                    *callback;
+    void                               *data, *original_reply = reply;
+    ngx_flag_t                          timed_out;
+    struct timeval                      tv;
+
+    ev = &ngx_http_error_abuse_redis_worker.adapter;
+    callback = command->callback;
+    data = command->data;
+    /* Read dispatch can precede expiry dispatch. Sample completion time
+     * independently of the event-loop cache and reject replies at or after
+     * the original due time, using nginx's wrap-safe signed difference. */
+    ngx_time_update();
+    timed_out = (ngx_msec_int_t) (command->due - ngx_current_msec) <= 0;
+    if (timed_out
+        && !(callback == ngx_http_error_abuse_redis_handshake_callback
+             && reply != NULL
+             && ((redisReply *) reply)->type == REDIS_REPLY_ERROR))
+    {
+        /* AUTH/SELECT rejection must invalidate readiness even if late.
+         * Ordinary request replies, including errors, expire as NULL. */
+        reply = NULL;
+    }
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
+                  "EA_DEADLINE complete id=%ui queued=%M due=%M now=%M null=%d",
+                  command->id, command->queued, command->due, ngx_current_msec,
+                  reply == NULL);
+#endif
+    ngx_queue_remove(&command->queue);
+    ngx_free(command);
+    if (!ngx_queue_empty(&ev->commands)) {
+        tv.tv_sec = ngx_http_error_abuse_redis_worker.conf->timeout / 1000;
+        tv.tv_usec = (ngx_http_error_abuse_redis_worker.conf->timeout % 1000)
+                     * 1000;
+        ngx_http_error_abuse_redis_schedule_timer(ev, tv);
+    }
+    /* An empty queue has no command owner. Keep hiredis's harmless idle
+     * wakeup; HandleTimeout ignores it when no callbacks remain. */
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    else {
+        ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
+                      "EA_DEADLINE idle owner=0 now=%M", ngx_current_msec);
+    }
+#endif
+    if (timed_out) {
+        /* A resumed request can synchronously reach log phase. Publish the
+         * lost connection before that callback can submit another record.
+         * Reconnect primes both scripts on a new connection. */
+        ngx_http_error_abuse_redis_worker.ready = 0;
+    }
+    if (timed_out
+        && (callback == ngx_http_error_abuse_redis_record_callback
+            || callback == ngx_http_error_abuse_redis_record_local_callback))
+    {
+        ngx_http_error_abuse_redis_record_done(ac, original_reply, data,
+            callback == ngx_http_error_abuse_redis_record_local_callback, 1);
+    } else {
+        callback(ac, reply, data);
+    }
+    if (timed_out && original_reply != NULL
+        && !(ac->c.flags & REDIS_FREEING))
+    {
+        /* Match timer-first connection expiry after request/record accounting.
+         * HandleTimeout cannot run inside a hiredis callback.
+         * Disconnect rejects new commands; Free defers the pending NULL drain
+         * until this callback returns, before another buffered reply is used.
+         * A callback's own Free already owns that drain. NULL replies arrive
+         * from an error/free drain and must not initiate another one. */
+        redisAsyncDisconnect(ac);
+        redisAsyncFree(ac);
+    }
+}
+
+static ngx_http_error_abuse_redis_command_t *
+ngx_http_error_abuse_redis_command_begin(redisCallbackFn *callback, void *data)
+{
+    ngx_http_error_abuse_redis_command_t *command;
+    ngx_http_error_abuse_redis_event_t   *ev;
+
+    ev = &ngx_http_error_abuse_redis_worker.adapter;
+    command = ngx_alloc(sizeof(*command),
+                        ngx_http_error_abuse_redis_worker.log);
+    if (command == NULL) {
+        return NULL;
+    }
+    command->callback = callback;
+    command->data = data;
+    ngx_time_update();
+    command->queued = ngx_current_msec;
+    command->due = command->queued
+                   + ngx_http_error_abuse_redis_worker.conf->timeout;
+    command->id = ++ev->command_sequence;
+    ngx_queue_insert_tail(&ev->commands, &command->queue);
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
+                  "EA_DEADLINE queue id=%ui queued=%M due=%M",
+                  command->id, command->queued, command->due);
+#endif
+    return command;
+}
+
+static int
+ngx_http_error_abuse_redis_command_end(
+    ngx_http_error_abuse_redis_command_t *command, int rc)
+{
+    if (rc != REDIS_OK) {
+        ngx_queue_remove(&command->queue);
+        ngx_free(command);
+    }
+    return rc;
+}
+
+static int
+ngx_http_error_abuse_redis_command(redisAsyncContext *ac,
+    redisCallbackFn *callback, void *data, const char *format, ...)
+{
+    ngx_http_error_abuse_redis_command_t *command;
+    va_list                             ap;
+    int                                 rc;
+
+    command = ngx_http_error_abuse_redis_command_begin(callback, data);
+    if (command == NULL) {
+        return REDIS_ERR;
+    }
+    va_start(ap, format);
+    rc = redisvAsyncCommand(ac, ngx_http_error_abuse_redis_command_done,
+                           command, format, ap);
+    va_end(ap);
+    return ngx_http_error_abuse_redis_command_end(command, rc);
+}
+
+static int
+ngx_http_error_abuse_redis_command_argv(redisAsyncContext *ac,
+    redisCallbackFn *callback, void *data, int argc, const char **argv,
+    const size_t *argvlen)
+{
+    ngx_http_error_abuse_redis_command_t *command;
+    int                                 rc;
+
+    command = ngx_http_error_abuse_redis_command_begin(callback, data);
+    if (command == NULL) {
+        return REDIS_ERR;
+    }
+    rc = redisAsyncCommandArgv(ac, ngx_http_error_abuse_redis_command_done,
+                              command, argc, argv, argvlen);
+    return ngx_http_error_abuse_redis_command_end(command, rc);
+}
+
+/* hiredis refreshes on read/write activity; only connection establishment
+ * uses a relative timer. Connected commands always use the oldest deadline. */
+static ngx_inline void
+ngx_http_error_abuse_redis_update_timer(ngx_event_t *timer, ngx_msec_t delay)
+{
+    ngx_msec_t key = ngx_current_msec + delay;
+
+    if (timer->timer_set && timer->timer.key == key) {
+        return;
+    }
+    if (timer->timer_set) {
+        ngx_del_timer(timer);
+    }
+    ngx_add_timer(timer, delay);
+}
+
 static void
 ngx_http_error_abuse_redis_schedule_timer(void *privdata, struct timeval tv)
 {
     ngx_msec_t                           t;
+    ngx_msec_int_t                       remaining;
+    ngx_http_error_abuse_redis_command_t *oldest;
     ngx_http_error_abuse_redis_event_t  *ev = privdata;
 
     if (ev->conn == NULL) {
@@ -4602,10 +4830,26 @@ ngx_http_error_abuse_redis_schedule_timer(void *privdata, struct timeval tv)
         t = 1;
     }
 
-    if (ev->timeout.timer_set) {
-        ngx_del_timer(&ev->timeout);
+    oldest = NULL;
+    if (ev->context != NULL && (ev->context->c.flags & REDIS_CONNECTED)
+        && !ngx_queue_empty(&ev->commands))
+    {
+        oldest = ngx_queue_data(ngx_queue_head(&ev->commands),
+                               ngx_http_error_abuse_redis_command_t, queue);
     }
-    ngx_add_timer(&ev->timeout, t);
+    if (oldest != NULL) {
+        remaining = (ngx_msec_int_t) (oldest->due - ngx_current_msec);
+        t = remaining > 0 ? (ngx_msec_t) remaining : 0;
+    }
+    ngx_http_error_abuse_redis_update_timer(&ev->timeout, t);
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    ngx_log_error(NGX_LOG_NOTICE, ngx_http_error_abuse_redis_worker.log, 0,
+                  "EA_DEADLINE arm owner=%ui queued=%M due=%M now=%M timer=%M",
+                  oldest != NULL ? oldest->id : 0,
+                  oldest != NULL ? oldest->queued : 0,
+                  oldest != NULL ? oldest->due : 0,
+                  ngx_current_msec, ev->timeout.timer.key);
+#endif
 }
 
 static void
@@ -4751,6 +4995,8 @@ ngx_http_error_abuse_redis_attach(redisAsyncContext *ac, ngx_log_t *log)
     ev = &ngx_http_error_abuse_redis_worker.adapter;
     ev->context = ac;
     ev->conn = c;
+    ngx_queue_init(&ev->commands);
+    ev->command_sequence = 0;
     ev->timeout.handler = ngx_http_error_abuse_redis_timeout_handler;
     ev->timeout.data = ev;
     ev->timeout.log = log;
@@ -4836,7 +5082,7 @@ ngx_http_error_abuse_redis_connect_callback(const redisAsyncContext *ac,
          * disconnect so the reconnect path retries cleanly. */
         if (worker->conf->password.len) {
             if (worker->conf->user.len) {
-                rc = redisAsyncCommand(worker->context,
+                rc = ngx_http_error_abuse_redis_command(worker->context,
                     ngx_http_error_abuse_redis_handshake_callback, NULL,
                     "AUTH %b %b",
                     worker->conf->user.data,
@@ -4844,7 +5090,7 @@ ngx_http_error_abuse_redis_connect_callback(const redisAsyncContext *ac,
                     worker->conf->password.data,
                     (size_t) worker->conf->password.len);
             } else {
-                rc = redisAsyncCommand(worker->context,
+                rc = ngx_http_error_abuse_redis_command(worker->context,
                     ngx_http_error_abuse_redis_handshake_callback, NULL,
                     "AUTH %b",
                     worker->conf->password.data,
@@ -4852,14 +5098,14 @@ ngx_http_error_abuse_redis_connect_callback(const redisAsyncContext *ac,
             }
         }
         if (rc == REDIS_OK && worker->conf->db > 0) {
-            rc = redisAsyncCommand(worker->context,
+            rc = ngx_http_error_abuse_redis_command(worker->context,
                 ngx_http_error_abuse_redis_handshake_callback, NULL,
                 "SELECT %d", (int) worker->conf->db);
         }
         if (rc == REDIS_OK) {
             /* Prime the script cache so request-path EVALSHA calls hit. hiredis
              * preserves order, so this completes before any queued EVALSHA. */
-            rc = redisAsyncCommand(worker->context,
+            rc = ngx_http_error_abuse_redis_command(worker->context,
                 ngx_http_error_abuse_redis_handshake_callback,
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
                 &ngx_http_error_abuse_test_scripts[0],
@@ -4875,7 +5121,7 @@ ngx_http_error_abuse_redis_connect_callback(const redisAsyncContext *ac,
 #endif
         }
         if (rc == REDIS_OK) {
-            rc = redisAsyncCommand(worker->context,
+            rc = ngx_http_error_abuse_redis_command(worker->context,
                 ngx_http_error_abuse_redis_handshake_callback,
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
                 &ngx_http_error_abuse_test_scripts[1],

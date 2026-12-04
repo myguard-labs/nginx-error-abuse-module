@@ -28,6 +28,113 @@ def require_script_dependencies(functions, template):
             raise AssertionError(f"fixture must define production dependency: {symbol}")
 
 
+def run_fixture(build, template, functions, label, *, missing_queue_wrapper=False):
+    generated = build / f"{label}.c"
+    generated.write_text(template.replace("/* REDIS_LIFECYCLE */", functions))
+    binary = build / label
+    command = [
+        *shlex.split(os.environ.get("CC", "cc")),
+        "-O2",
+        "-g",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        str(generated),
+        "-lhiredis",
+        "-o",
+        str(binary),
+    ]
+    if missing_queue_wrapper:
+        command.append("-DTEST_MISSING_QUEUE_WRAPPER=1")
+    print(shlex.join(command), flush=True)
+    compiled = subprocess.run(command, capture_output=True, text=True, check=False)
+    print(compiled.stdout + compiled.stderr, end="", flush=True)
+    if missing_queue_wrapper:
+        if (
+            compiled.returncode == 0
+            or "ngx_http_error_abuse_redis_command" not in compiled.stderr
+            or not any(
+                marker in compiled.stderr
+                for marker in ("implicit declaration", "undeclared function")
+            )
+        ):
+            raise AssertionError("missing queue wrapper did not fail compilation")
+        print("OK: missing queue wrapper observed red", flush=True)
+        return compiled
+    compiled.check_returncode()
+    info = binary.stat()
+    print(
+        f"binary={binary} mtime_ns={info.st_mtime_ns} size={info.st_size} "
+        f"sha256={hashlib.sha256(binary.read_bytes()).hexdigest()}",
+        flush=True,
+    )
+    result = subprocess.run(
+        [str(binary)], capture_output=True, text=True, check=False, timeout=10
+    )
+    print(result.stdout + result.stderr, end="", flush=True)
+    return result
+
+
+def run_negative_controls(build, template, body):
+    run_fixture(
+        build,
+        template,
+        body,
+        "missing-queue-wrapper",
+        missing_queue_wrapper=True,
+    )
+    missing_check_script = template.replace(
+        'static const char ngx_http_error_abuse_redis_check_script[] = "return 1";\n',
+        "",
+    )
+    try:
+        require_script_dependencies(body, missing_check_script)
+    except AssertionError as error:
+        expected = (
+            "fixture must define production dependency: "
+            "ngx_http_error_abuse_redis_check_script"
+        )
+        if str(error) != expected:
+            raise
+        print("OK: check-script-dependency observed red", flush=True)
+    else:
+        raise AssertionError("missing check-script dependency was accepted")
+
+    controls = (
+        (
+            "initial-reconnect",
+            "worker->context = NULL;\n        ngx_http_error_abuse_redis_arm_reconnect();",
+            "(void) worker;",
+            "initial failure retained freed context",
+        ),
+        (
+            "cleanup-detach",
+            "ngx_free_connection(c);",
+            "(void) ngx_free_connection;",
+            "adapter connection was not released exactly once",
+        ),
+        (
+            "cleanup-timer",
+            "ngx_del_timer(&ev->timeout);",
+            "(void) ev;",
+            "adapter timeout survived context cleanup",
+        ),
+    )
+    for label, original, replacement, failure in controls:
+        if body.count(original) != 1:
+            raise AssertionError(f"expected one production mutation: {label}")
+        result = run_fixture(
+            build, template, body.replace(original, replacement), label
+        )
+        if result.returncode != 1 or result.stderr.strip() != f"FAIL: {failure}":
+            raise AssertionError(f"{label} did not fail its lifecycle oracle")
+        print(f"OK: {label} observed red", flush=True)
+    run_fixture(build, template, body, "restored").check_returncode()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--negative-controls", action="store_true")
@@ -43,90 +150,9 @@ def main():
     require_script_dependencies(body, template)
     with tempfile.TemporaryDirectory(prefix="redis-initial-") as directory:
         build = pathlib.Path(directory)
-
-        def run(functions, label):
-            generated = build / f"{label}.c"
-            generated.write_text(template.replace("/* REDIS_LIFECYCLE */", functions))
-            binary = build / label
-            command = [
-                *shlex.split(os.environ.get("CC", "cc")),
-                "-O2",
-                "-g",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-Wno-unused-parameter",
-                "-fsanitize=address,undefined",
-                "-fno-sanitize-recover=all",
-                str(generated),
-                "-lhiredis",
-                "-o",
-                str(binary),
-            ]
-            print(shlex.join(command), flush=True)
-            subprocess.run(command, check=True)
-            info = binary.stat()
-            print(
-                f"binary={binary} mtime_ns={info.st_mtime_ns} size={info.st_size} "
-                f"sha256={hashlib.sha256(binary.read_bytes()).hexdigest()}",
-                flush=True,
-            )
-            result = subprocess.run(
-                [str(binary)], capture_output=True, text=True, check=False, timeout=10
-            )
-            print(result.stdout + result.stderr, end="", flush=True)
-            return result
-
-        run(body, "green").check_returncode()
+        run_fixture(build, template, body, "green").check_returncode()
         if args.negative_controls:
-            missing_check_script = template.replace(
-                'static const char ngx_http_error_abuse_redis_check_script[] = "return 1";\n',
-                "",
-            )
-            try:
-                require_script_dependencies(body, missing_check_script)
-            except AssertionError as error:
-                expected = (
-                    "fixture must define production dependency: "
-                    "ngx_http_error_abuse_redis_check_script"
-                )
-                if str(error) != expected:
-                    raise
-                print("OK: check-script-dependency observed red", flush=True)
-            else:
-                raise AssertionError("missing check-script dependency was accepted")
-
-            controls = (
-                (
-                    "initial-reconnect",
-                    "worker->context = NULL;\n        ngx_http_error_abuse_redis_arm_reconnect();",
-                    "(void) worker;",
-                    "initial failure retained freed context",
-                ),
-                (
-                    "cleanup-detach",
-                    "ngx_free_connection(c);",
-                    "(void) ngx_free_connection;",
-                    "adapter connection was not released exactly once",
-                ),
-                (
-                    "cleanup-timer",
-                    "ngx_del_timer(&ev->timeout);",
-                    "(void) ev;",
-                    "adapter timeout survived context cleanup",
-                ),
-            )
-            for label, original, replacement, failure in controls:
-                if body.count(original) != 1:
-                    raise AssertionError(f"expected one production mutation: {label}")
-                result = run(body.replace(original, replacement), label)
-                if (
-                    result.returncode != 1
-                    or result.stderr.strip() != f"FAIL: {failure}"
-                ):
-                    raise AssertionError(f"{label} did not fail its lifecycle oracle")
-                print(f"OK: {label} observed red", flush=True)
-            run(body, "restored").check_returncode()
+            run_negative_controls(build, template, body)
 
 
 if __name__ == "__main__":
