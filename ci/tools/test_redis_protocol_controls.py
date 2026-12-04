@@ -54,8 +54,12 @@ from test_runtime_protocol import (
     deadline_abandon_batch,
     deadline_acquire_prefix,
     deadline_completion,
+    deadline_drip_reconnect_timer,
+    deadline_drip_settlement,
+    deadline_mixed_handoff,
     deadline_observed_completion,
     deadline_owner,
+    deadline_redis_socket,
     deadline_release_on_time,
     deadline_release_prefix,
     deadline_rows,
@@ -78,6 +82,248 @@ from test_runtime_protocol import (
 from test_runtime_protocol import (
     main as protocol_main,
 )
+
+
+class DeadlineDripControls(unittest.TestCase):
+    def test_drip_socket_snapshot_survives_closed_fd(self):
+        class SnapshotReached(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            fd_dir = root / "fd"
+            fd_dir.mkdir()
+            transient = fd_dir / "0"
+            transient.symlink_to("socket:[99]")
+            redis = fd_dir / "1"
+            redis.symlink_to("socket:[101]")
+            worker = pathlib.Path("/proc/1357")
+            master = pathlib.Path("/proc/2468/task/2468/children")
+            tcp = worker / "net/tcp"
+            log_path = root / "logs/error.log"
+
+            def row(inode):
+                return (
+                    "0: 0100007F:AAAA 0100007F:3039 01 "
+                    f"00000000:00000000 00:00000000 00000000 0 0 {inode}\n"
+                )
+
+            table = "sl local rem st tx tr tm retr uid timeout inode\n" + row(99)
+            table += row(101)
+            original_iterdir = pathlib.Path.iterdir
+            original_readlink = pathlib.Path.readlink
+            original_read_text = pathlib.Path.read_text
+
+            def fd_entries(path):
+                if path == worker / "fd":
+                    return iter((transient, redis))
+                return original_iterdir(path)
+
+            def closing_readlink(path):
+                if path == transient:
+                    transient.unlink()
+                return original_readlink(path)
+
+            def proc_text(path, *args, **kwargs):
+                if path == master:
+                    return "1357\n"
+                if path == tcp:
+                    return table
+                if path == log_path:
+                    return ""
+                return original_read_text(path, *args, **kwargs)
+
+            peer = mock.Mock(port=12345)
+            nginx = mock.Mock()
+            nginx.process.pid = 2468
+            target = {"id": 3, "queued": 1000, "due": 2000}
+            with (
+                mock.patch.object(protocol, "scripts", return_value=(b"", b"")),
+                mock.patch.object(protocol, "DeadlineDripPeer", return_value=peer),
+                mock.patch.object(protocol, "Nginx", return_value=nginx),
+                mock.patch.object(protocol, "fetch"),
+                mock.patch.object(protocol, "deadline_rows", return_value=[target]),
+                mock.patch.object(protocol, "states", return_value=[]),
+                mock.patch.object(
+                    protocol, "deadline_wait", side_effect=SnapshotReached
+                ) as wait,
+                mock.patch.object(protocol, "coalesced_teardown"),
+                mock.patch.object(
+                    pathlib.Path, "iterdir", autospec=True, side_effect=fd_entries
+                ),
+                mock.patch.object(
+                    pathlib.Path,
+                    "readlink",
+                    autospec=True,
+                    side_effect=closing_readlink,
+                ),
+                mock.patch.object(
+                    pathlib.Path, "read_text", autospec=True, side_effect=proc_text
+                ),
+                self.assertRaises(SnapshotReached),
+            ):
+                protocol.test_deadline_drip(
+                    root / "nginx", root / "module.so", root, 18080, "script"
+                )
+            wait.assert_called_once_with(1150)
+
+    def test_consumed_prefix_requires_one_owned_bounded_null_settlement(self):
+        expiry = "EA_DEADLINE expiry owner=3 due=1000 now=1015\n"
+        complete = "EA_DEADLINE complete id=3 queued=0 due=1000 now=1015 null=1\n"
+        valid = expiry + complete
+        self.assertEqual(deadline_drip_settlement(valid, 3, 1000)["expiry"], 1015)
+        for invalid in (
+            complete,
+            expiry + expiry + complete,
+            expiry + complete + complete,
+            complete + expiry,
+            valid.replace("owner=3", "owner=4"),
+            valid.replace("null=1", "null=0"),
+            valid.replace("now=1015", "now=1201"),
+            valid.replace("due=1000", "due=1001"),
+        ):
+            with (
+                self.subTest(log=invalid),
+                self.assertRaisesRegex(
+                    AssertionError, "consumed prefix did not settle"
+                ),
+            ):
+                deadline_drip_settlement(invalid, 3, 1000)
+
+    def test_consumed_prefix_expiry_owner_due_and_window(self):
+        complete = "EA_DEADLINE complete id=3 queued=0 due=1000 now=1015 null=1\n"
+        expiry = "EA_DEADLINE expiry owner=3 due=1000 now=1015\n"
+        for now in (1000, 1200):
+            with self.subTest(now=now):
+                bounded = expiry.replace("now=1015", f"now={now}")
+                self.assertEqual(
+                    deadline_drip_settlement(bounded + complete, 3, 1000)["expiry"],
+                    now,
+                )
+        self.assertEqual(
+            deadline_drip_settlement(
+                "EA_DEADLINE expiry owner=30 due=1000 now=1015\n" + expiry + complete,
+                3,
+                1000,
+            )["expiry"],
+            1015,
+        )
+        for invalid in (
+            expiry.replace("now=1015", "now=999") + complete,
+            expiry.replace("now=1015", "now=1201") + complete,
+            expiry.replace("due=1000", "due=1001") + complete,
+            expiry.replace("due=1000", "due=bad") + complete,
+            expiry + "EA_DEADLINE expiry owner=3\n" + complete,
+            expiry.replace("due=1000", "due=1001") + expiry + complete,
+            expiry + expiry.replace("due=1000", "due=1001") + complete,
+        ):
+            with (
+                self.subTest(log=invalid),
+                self.assertRaisesRegex(
+                    AssertionError, "consumed prefix did not settle"
+                ),
+            ):
+                deadline_drip_settlement(invalid, 3, 1000)
+
+    def test_reconnect_timer_is_one_add_and_matching_delete(self):
+        cleanup = "EA_SCRIPT state=cleanup gen=1 slot=0\n"
+        add = "event timer add: 0: 875:1875\n"
+        delete = "event timer del: 0: 1875\n"
+        previous = "EA_SCRIPT state=previous gen=1 slot=0\n"
+        valid = cleanup + add + delete + previous
+        self.assertEqual(deadline_drip_reconnect_timer(valid)["due"], 1875)
+        for invalid in (
+            valid.replace(add, ""),
+            valid.replace(delete, ""),
+            valid.replace(add, add + add),
+            valid.replace(delete, delete + delete),
+            valid.replace("del: 0: 1875", "del: 0: 1876"),
+            cleanup + delete + add + previous,
+        ):
+            with (
+                self.subTest(log=invalid),
+                self.assertRaisesRegex(
+                    AssertionError, "reconnect timer accounting drift"
+                ),
+            ):
+                deadline_drip_reconnect_timer(invalid)
+
+
+class DeadlineMixedControls(unittest.TestCase):
+    def test_redis_socket_ignores_closed_fd_but_requires_one_owned_inode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            worker = pathlib.Path(temp)
+            (worker / "fd").mkdir()
+            (worker / "net").mkdir()
+            transient = worker / "fd/0"
+            transient.symlink_to("socket:[99]")
+            redis = worker / "fd/1"
+            redis.symlink_to("socket:[101]")
+            tcp = worker / "net/tcp"
+
+            def row(inode):
+                return (
+                    "0: 0100007F:AAAA 0100007F:3039 01 "
+                    f"00000000:00000000 00:00000000 00000000 0 0 {inode}\n"
+                )
+
+            tcp.write_text(
+                "sl local rem st tx tr tm retr uid timeout inode\n" + row(99) + row(101)
+            )
+            original_readlink = pathlib.Path.readlink
+
+            def closing_readlink(fd):
+                if fd == transient:
+                    transient.unlink()
+                return original_readlink(fd)
+
+            with mock.patch.object(
+                pathlib.Path, "readlink", autospec=True, side_effect=closing_readlink
+            ):
+                self.assertEqual(deadline_redis_socket(worker, 12345), "socket:[101]")
+
+            redis.unlink()
+            with self.assertRaisesRegex(AssertionError, "socket identity drift"):
+                deadline_redis_socket(worker, 12345)
+            redis.symlink_to("socket:[101]")
+            (worker / "fd/2").symlink_to("socket:[102]")
+            tcp.write_text(tcp.read_text() + row(102))
+            with self.assertRaisesRegex(AssertionError, "socket identity drift"):
+                deadline_redis_socket(worker, 12345)
+
+    def test_oldest_owner_then_live_younger_handoff(self):
+        log = (
+            "EA_DEADLINE queue id=2 queued=0 due=1000\n"
+            "EA_DEADLINE complete id=2 queued=0 due=1000 now=0 null=0\n"
+            "EA_DEADLINE queue id=3 queued=100 due=1100\n"
+            "EA_DEADLINE arm owner=3 queued=100 due=1100 now=100 timer=1100\n"
+            "EA_DEADLINE queue id=4 queued=350 due=1350\n"
+            "EA_DEADLINE arm owner=3 queued=100 due=1100 now=350 timer=1100\n"
+            "EA_DEADLINE arm owner=3 queued=100 due=1100 now=750 timer=1100\n"
+            "EA_DEADLINE complete id=3 queued=100 due=1100 now=750 null=0\n"
+            "EA_DEADLINE arm owner=4 queued=350 due=1350 now=750 timer=1350\n"
+            "EA_DEADLINE arm owner=4 queued=350 due=1350 now=1170 timer=1350\n"
+            "EA_DEADLINE complete id=4 queued=350 due=1350 now=1170 null=0\n"
+        )
+        result = deadline_mixed_handoff(log, 3, 4)
+        self.assertEqual([row["owner"] for row in result["overlap"]], [3, 3])
+        self.assertEqual([row["owner"] for row in result["handoff"]], [4, 4])
+        for invalid in (
+            log.replace(
+                "owner=3 queued=100 due=1100 now=350 timer=1100",
+                "owner=4 queued=350 due=1350 now=350 timer=1350",
+            ),
+            log.replace("now=350 timer=1100", "now=350 timer=1350"),
+            log.replace(
+                "owner=4 queued=350 due=1350 now=750 timer=1350",
+                "owner=3 queued=100 due=1100 now=750 timer=1100",
+            ),
+            log.replace("now=1170 null=0", "now=1370 null=0"),
+            log.replace("now=1170 null=0", "now=1170 null=1"),
+            log + "EA_DEADLINE complete id=4 queued=350 due=1350 now=1170 null=0\n",
+        ):
+            with self.subTest(log=invalid), self.assertRaises(AssertionError):
+                deadline_mixed_handoff(invalid, 3, 4)
 
 
 class DeadlineBaselineControls(unittest.TestCase):

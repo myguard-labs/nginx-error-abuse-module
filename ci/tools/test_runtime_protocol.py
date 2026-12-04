@@ -6413,6 +6413,873 @@ http {{
     print(f"OK: DEADLINE-BASELINE {case}", flush=True)
 
 
+class DeadlineDripPeer(RecordPeer):
+    """Two exact Redis generations; the first holds an incomplete reply."""
+
+    def __init__(self, check, record, kind):
+        super().__init__(check, record, 10, ack_timeout=3.0)
+        self.kind = kind
+        self.target = threading.Event()
+        self.release = [threading.Event() for _ in range(3)]
+        self.sent = [threading.Event() for _ in range(3)]
+        self.ack = [threading.Event() for _ in range(3)]
+        self.old_closed = threading.Event()
+        self.reconnected = threading.Event()
+        self.reuse_get = threading.Event()
+        self.reuse_record = threading.Event()
+
+    def start(self):
+        super().start()
+
+        def allow_two(request, _address):
+            with self.condition:
+                self.sessions += 1
+                if self.sessions > 2:
+                    self.error = AssertionError(
+                        "DEADLINE unexpected third Redis generation"
+                    )
+                    self.condition.notify_all()
+                    return False
+                self.connections.add(request)
+                self.condition.notify_all()
+                return True
+
+        self.server.verify_request = allow_two
+
+    def _command(self, stream, expected, record=False):
+        command = read_record_command(stream) if record else read_command(stream)
+        if record:
+            self.record_vector(command, RecordReply(expected, b"", 0, 0, 4))
+            self.record_vectors.append(command)
+        elif command != expected:
+            raise AssertionError("DEADLINE wrong generation command vector")
+        self.history.append(command)
+        return command
+
+    def serve(self, stream):
+        with self.condition:
+            generation = self.sessions
+        for script in self.expected_scripts:
+            self._command(stream, [b"SCRIPT", b"LOAD", script])
+            if generation == 2 or self.kind != "script":
+                stream.write(b"$40\r\n" + digest(script) + b"\r\n")
+                stream.flush()
+        if generation == 1:
+            if self.kind == "get":
+                self._command(
+                    stream,
+                    [
+                        b"EVALSHA",
+                        digest(self.expected_scripts[0]),
+                        b"1",
+                        block_key("deadline-drip-get"),
+                    ],
+                )
+            elif self.kind == "record":
+                self._command(stream, "deadline-drip-record", record=True)
+            self.notify(self.target)
+            for index, value in enumerate(
+                b"$40"
+                if self.kind == "script"
+                else b"$-1"
+                if self.kind == "get"
+                else b"*4\r"[:3]
+            ):
+                if not self.release[index].wait(self.ack_timeout):
+                    raise AssertionError("DEADLINE missing drip release")
+                if self.stopping.is_set():
+                    return
+                stream.write(bytes([value]))
+                stream.flush()
+                self.notify(self.sent[index])
+                if not self.ack[index].wait(self.ack_timeout):
+                    raise AssertionError(
+                        "DEADLINE missing consumed drip acknowledgement"
+                    )
+            try:
+                if stream.read(1):
+                    raise AssertionError("DEADLINE old generation sent extra command")
+            except ConnectionResetError:
+                pass
+            self.notify(self.old_closed)
+            return
+        self.notify(self.reconnected)
+        self._command(
+            stream,
+            [
+                b"EVALSHA",
+                digest(self.expected_scripts[0]),
+                b"1",
+                block_key("deadline-reuse-get"),
+            ],
+        )
+        stream.write(b"$-1\r\n")
+        stream.flush()
+        self.notify(self.reuse_get)
+        self._command(stream, "deadline-reuse-record", record=True)
+        stream.write(integer_reply(1, 1, 0, 0))
+        stream.flush()
+        self.notify(self.reuse_record)
+        if stream.read(1):
+            raise AssertionError("DEADLINE new generation sent extra command")
+
+    def stop(self):
+        for event in (*self.release, *self.ack):
+            event.set()
+        super().stop()
+
+
+def deadline_drip_settlement(log, identity, due):
+    """Require the production timer to settle the oldest consumed prefix."""
+    expiries = list(
+        re.finditer(rf"EA_DEADLINE expiry owner={identity}(?=\s|$)[^\n]*", log)
+    )
+    expiry = (
+        re.fullmatch(
+            rf"EA_DEADLINE expiry owner={identity} due=(\d+) now=(\d+)",
+            expiries[0][0],
+        )
+        if len(expiries) == 1
+        else None
+    )
+    completion = re.search(rf"EA_DEADLINE complete id={identity} [^\n]*", log)
+    rows = [row for row in deadline_rows(log, "complete") if row["id"] == identity]
+    if (
+        len(expiries) != 1
+        or expiry is None
+        or int(expiry[1]) != due
+        or not due <= int(expiry[2]) <= due + 200
+        or completion is None
+        or len(rows) != 1
+        or rows[0]["null"] != 1
+        or not expiries[0].end() < completion.start()
+        or rows[0]["due"] != due
+        or rows[0]["now"] < due
+        or rows[0]["now"] > due + 200
+    ):
+        raise AssertionError("DEADLINE consumed prefix did not settle at due")
+    return {"expiry": int(expiry[2]), "completion": rows[0]}
+
+
+def deadline_drip_reconnect_timer(log):
+    cleanup = re.search(r"EA_SCRIPT state=cleanup gen=1 [^\n]*", log)
+    previous = re.search(r"EA_SCRIPT state=previous gen=1 [^\n]*", log)
+    if cleanup is None or previous is None or cleanup.end() >= previous.start():
+        raise AssertionError("DEADLINE reconnect generation boundary missing")
+    segment = log[cleanup.end() : previous.start()]
+    adds = list(re.finditer(r"event timer add: 0: (\d+):(\d+)", segment))
+    deletes = list(re.finditer(r"event timer del: 0: (\d+)", segment))
+    if (
+        len(adds) != 1
+        or len(deletes) != 1
+        or adds[0].end() >= deletes[0].start()
+        or int(adds[0][1]) <= 0
+        or adds[0][2] != deletes[0][1]
+    ):
+        raise AssertionError("DEADLINE reconnect timer accounting drift")
+    return {"delay_ms": int(adds[0][1]), "due": int(adds[0][2])}
+
+
+def deadline_mixed_handoff(log, older_id, younger_id):
+    """Bind every mixed-queue arm and completion to its live FIFO owner."""
+    queues = deadline_rows(log, "queue")
+    older = [row for row in queues if row["id"] == older_id]
+    younger = [row for row in queues if row["id"] == younger_id]
+    older_done = list(re.finditer(rf"EA_DEADLINE complete id={older_id} [^\n]*", log))
+    younger_done = list(
+        re.finditer(rf"EA_DEADLINE complete id={younger_id} [^\n]*", log)
+    )
+    younger_queue = re.search(rf"EA_DEADLINE queue id={younger_id} [^\n]*", log)
+    if (
+        len(older) != 1
+        or len(younger) != 1
+        or len(older_done) != 1
+        or len(younger_done) != 1
+        or younger_queue is None
+        or not younger_queue.end() < older_done[0].start() < younger_done[0].start()
+        or not older[0]["queued"] < younger[0]["queued"]
+        or older[0]["due"] >= younger[0]["due"]
+    ):
+        raise AssertionError("DEADLINE mixed FIFO ownership missing")
+    overlapping = deadline_rows(log[younger_queue.end() : older_done[0].start()], "arm")
+    handoff = deadline_rows(log[older_done[0].end() : younger_done[0].start()], "arm")
+    if (
+        not overlapping
+        or not handoff
+        or any(
+            (row["owner"], row["due"], row["timer"])
+            != (older_id, older[0]["due"], max(older[0]["due"], row["now"]))
+            for row in overlapping
+        )
+        or any(
+            (row["owner"], row["due"], row["timer"])
+            != (younger_id, younger[0]["due"], max(younger[0]["due"], row["now"]))
+            for row in handoff
+        )
+    ):
+        raise AssertionError("DEADLINE younger command displaced oldest timer")
+    completions = deadline_rows(log, "complete")
+    completed = [row for row in completions if row["id"] in (older_id, younger_id)]
+    if (
+        [row["id"] for row in completed] != [older_id, younger_id]
+        or any(row["null"] for row in completed)
+        or completed[0]["now"] >= older[0]["due"]
+        or not older[0]["due"] < completed[1]["now"] < younger[0]["due"]
+        or deadline_expiries(log)
+    ):
+        raise AssertionError("DEADLINE mixed one-time completion drift")
+    deadline_owner(log, older_id)
+    deadline_owner(log, younger_id)
+    return {
+        "older": older[0],
+        "younger": younger[0],
+        "overlap": overlapping,
+        "handoff": handoff,
+        "completions": completed,
+    }
+
+
+class DeadlineMixedPeer(RecordPeer):
+    def __init__(self, check, record, case):
+        super().__init__(check, record, 10, ack_timeout=3.0)
+        self.case = case
+        self.get_seen = threading.Event()
+        self.record_seen = threading.Event()
+        self.prefix_sent = threading.Event()
+        self.older_release = threading.Event()
+        self.older_sent = threading.Event()
+        self.younger_release = threading.Event()
+        self.younger_sent = threading.Event()
+
+    def serve(self, stream):
+        for script in self.expected_scripts:
+            command = read_command(stream)
+            if command != [b"SCRIPT", b"LOAD", script]:
+                raise AssertionError("DEADLINE mixed SCRIPT vector")
+            self.history.append(command)
+            stream.write(b"$40\r\n" + digest(script) + b"\r\n")
+            stream.flush()
+        command = read_command(stream)
+        if command != [
+            b"EVALSHA",
+            digest(self.expected_scripts[0]),
+            b"1",
+            block_key("deadline-mixed-get"),
+        ]:
+            raise AssertionError("DEADLINE mixed GET vector")
+        self.history.append(command)
+        self.notify(self.get_seen)
+        stream.write(b"-" if self.case == "error" else b"$")
+        stream.flush()
+        self.notify(self.prefix_sent)
+        command = read_record_command(stream)
+        self.record_vector(command, RecordReply("deadline-mixed-record", b"", 0, 0, 4))
+        self.record_vectors.append(command)
+        self.history.append(command)
+        self.notify(self.record_seen)
+        if not self.older_release.wait(self.ack_timeout):
+            raise AssertionError("DEADLINE mixed older release missing")
+        if self.stopping.is_set():
+            return
+        stream.write(ERROR[1:] if self.case == "error" else b"-1\r\n")
+        stream.flush()
+        self.notify(self.older_sent)
+        if not self.younger_release.wait(self.ack_timeout):
+            raise AssertionError("DEADLINE mixed younger release missing")
+        if self.stopping.is_set():
+            return
+        stream.write(integer_reply(1, 1, 0, 0))
+        stream.flush()
+        self.notify(self.younger_sent)
+        if stream.read(1):
+            raise AssertionError("DEADLINE mixed extra command")
+
+    def stop(self):
+        self.older_release.set()
+        self.younger_release.set()
+        super().stop()
+
+
+def deadline_redis_socket(worker, peer_port):
+    owned = set()
+    for fd in (worker / "fd").iterdir():
+        try:
+            owned.add(str(fd.readlink()))
+        except FileNotFoundError:
+            # Other worker descriptors can close during the snapshot.
+            continue
+    sockets = [
+        f"socket:[{fields[9]}]"
+        for line in (worker / "net/tcp").read_text().splitlines()[1:]
+        if (fields := line.split())
+        and int(fields[2].split(":")[1], 16) == peer_port
+        and fields[3] == "01"
+        and f"socket:[{fields[9]}]" in owned
+    ]
+    if len(sockets) != 1:
+        raise AssertionError("DEADLINE mixed Redis socket identity drift")
+    return sockets[0]
+
+
+def test_deadline_mixed(binary, module, root, port, case):
+    check, record = scripts(
+        pathlib.Path(__file__).resolve().parents[2]
+        / "src/ngx_http_error_abuse_module.c"
+    )
+    peer = DeadlineMixedPeer(check, record, case)
+    peer.start()
+    nginx = Nginx(binary, module, root, port, "", False, peer.port)
+    log_path = root / "logs/error.log"
+    client = None
+    settled_ledger = None
+    expected = None
+
+    def log():
+        return log_path.read_text(encoding="ascii", errors="replace")
+
+    try:
+        (root / "conf").mkdir(parents=True)
+        (root / "logs").mkdir()
+        (root / "conf/nginx.conf").write_text(
+            f"""load_module {module};
+worker_processes 1;
+pid {root}/nginx.pid;
+error_log {root}/logs/error.log debug;
+events {{ worker_connections 64; }}
+http {{
+ log_format protocol '$arg_client $status';
+ access_log {root}/access.log protocol;
+ error_abuse_redis host=127.0.0.1 port={peer.port} prefix=ea02-get: timeout=1s;
+ error_abuse_zone zone=get:1m key=$arg_client statuses=404 interval=60s threshold=10 block=60s inactive=120s redis=on;
+ server {{ listen 127.0.0.1:{port};
+ location = /get.gif {{ error_abuse zone=get; empty_gif; }}
+ location = /record.gif {{ error_abuse zone=get; return 404; }}
+ location = /health.gif {{ empty_gif; }}
+ }}
+}}
+""",
+            encoding="ascii",
+        )
+        with mock.patch.object(nginx, "write_config"):
+            nginx.start()
+        fetch(port, "/health.gif")
+        assert nginx.process is not None
+        children = (
+            pathlib.Path(f"/proc/{nginx.process.pid}/task/{nginx.process.pid}/children")
+            .read_text(encoding="ascii")
+            .split()
+        )
+        if len(children) != 1:
+            raise AssertionError("DEADLINE mixed requires one owned worker")
+        worker = pathlib.Path(f"/proc/{children[0]}")
+        warm_fds = wait_until(
+            lambda: worker_fds(worker, port),
+            "DEADLINE mixed warm fd baseline missing",
+            peer,
+            0.5,
+        )
+        inode = deadline_redis_socket(worker, peer.port)
+        client = socket.create_connection(("127.0.0.1", port))
+        client.sendall(
+            b"GET /get.gif?client=deadline-mixed-get HTTP/1.0\r\n"
+            b"Host: localhost\r\n\r\n"
+        )
+        peer.wait(peer.prefix_sent, "DEADLINE mixed prefix write")
+        queues = deadline_rows(log(), "queue")
+        older = queues[-1]
+        prefix = b"-" if case == "error" else b"$"
+        consumed = wait_until(
+            lambda: next(
+                (
+                    row
+                    for row in states(log())
+                    if row["where"] == "read"
+                    and row["bytes"].endswith(prefix.hex())
+                    and row["tokens"] == row["parked"] == 1
+                ),
+                None,
+            ),
+            "DEADLINE mixed prefix not consumed",
+            peer,
+            0.5,
+        )
+        deadline_wait(older["queued"] + 250)
+        if http_call(port, "/record.gif?client=deadline-mixed-record")[0] != 404:
+            raise AssertionError("DEADLINE mixed record HTTP status")
+        peer.wait(peer.record_seen, "DEADLINE mixed record vector")
+        younger = deadline_rows(log(), "queue")[-1]
+        if younger["id"] == older["id"] or younger["queued"] >= older["due"]:
+            raise AssertionError("DEADLINE mixed commands did not overlap")
+        before = log()
+        if any(
+            row[0] in ("get", "record") for row in coalesced_callbacks(before)
+        ) or any(row["owner"] == younger["id"] for row in deadline_rows(before, "arm")):
+            raise AssertionError(
+                "DEADLINE younger command settled or owned timer early"
+            )
+        if deadline_redis_socket(worker, peer.port) != inode:
+            raise AssertionError("DEADLINE mixed pending socket changed")
+        deadline_wait(older["queued"] + (800 if case == "boundary" else 650))
+        if time.monotonic() * 1000 >= older["due"]:
+            raise AssertionError("DEADLINE mixed older release missed due")
+        peer.older_release.set()
+        peer.wait(peer.older_sent, "DEADLINE mixed older write")
+        older_done = wait_until(
+            lambda: next(
+                (
+                    row
+                    for row in deadline_rows(log(), "complete")
+                    if row["id"] == older["id"]
+                ),
+                None,
+            ),
+            "DEADLINE mixed older completion missing",
+            peer,
+            0.5,
+        )
+        if older_done["null"] or older_done["now"] >= older["due"]:
+            raise AssertionError("DEADLINE mixed older expired")
+        after_older = log()
+        if [
+            row
+            for row in deadline_rows(after_older, "complete")
+            if row["id"] == younger["id"]
+        ]:
+            raise AssertionError("DEADLINE mixed younger completed early")
+        deadline_wait(older["due"] + 70)
+        if time.monotonic() * 1000 >= younger["due"]:
+            raise AssertionError("DEADLINE mixed younger release missed due")
+        peer.younger_release.set()
+        peer.wait(peer.younger_sent, "DEADLINE mixed younger write")
+        wait_until(
+            lambda: any(
+                row["id"] == younger["id"] for row in deadline_rows(log(), "complete")
+            ),
+            "DEADLINE mixed younger completion missing",
+            peer,
+            0.5,
+        )
+        coalesced_http(client, CoalescedFrame("get", "deadline-mixed-get", b"$-1\r\n"))
+        client = None
+        final = log()
+        ledger = deadline_mixed_handoff(final, older["id"], younger["id"])
+        expected = [
+            ("script", "1", 1, 0),
+            ("script", "2", 1, 0),
+            (
+                "get",
+                events(final)[0][1],
+                6 if case == "error" else 4,
+                1 if case == "error" else 0,
+            ),
+            ("record", "1", 2, 0),
+        ]
+        coalesced_check_callbacks(final, expected)
+        assert_completion(final)
+        last_get = states(final)[-1]
+        live = script_states(final)[-1]
+        if (
+            any(last_get[key] for key in ("pending", "tokens", "parked"))
+            or (
+                live["connected"],
+                live["timer"],
+                live["outstanding"],
+                live["reconnect"],
+                live["cleanup"],
+            )
+            != (1, 1, 0, 0, 0)
+            or not deadline_idle(final, ledger["completions"][-1])
+        ):
+            raise AssertionError("DEADLINE mixed live lifecycle/timer drift")
+        final_fds = wait_until(
+            lambda: worker_fds(worker, port),
+            "DEADLINE mixed final fd snapshot missing",
+            peer,
+            0.5,
+        )
+        if (
+            final_fds != warm_fds
+            or deadline_redis_socket(worker, peer.port) != inode
+            or len(peer.history) != 4
+        ):
+            raise AssertionError("DEADLINE mixed generation resource drift")
+        lines = (root / "access.log").read_text().splitlines()
+        assert_one_completion(lines, "deadline-mixed-get", "200")
+        assert_one_completion(lines, "deadline-mixed-record", "404")
+        coalesced_check_log(final, int(case == "error"))
+        settled_ledger = deadline_rows(final, "complete")
+        (root / "deadline-mixed-evidence.json").write_text(
+            json.dumps(
+                {
+                    "case": case,
+                    "consumed": consumed,
+                    "ledger": ledger,
+                    "callbacks": expected,
+                    "socket_fds": {
+                        "warm": warm_fds,
+                        "final": final_fds,
+                        "redis_inode": inode,
+                    },
+                    "vectors_hex": [
+                        [item.hex() for item in vector] for vector in peer.history
+                    ],
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+    finally:
+        if client is not None:
+            client.close()
+
+        def check_shutdown():
+            if settled_ledger is not None:
+                ended = log()
+                cleanup = [
+                    row
+                    for row in script_states(ended)
+                    if row["where"] == "cleanup" and row["gen"] == 1
+                ]
+                if (
+                    deadline_rows(ended, "complete") != settled_ledger
+                    or coalesced_callbacks(ended) != expected
+                    or len(cleanup) != 1
+                    or any(
+                        cleanup[0][key]
+                        for key in ("connected", "timer", "outstanding", "reconnect")
+                    )
+                ):
+                    raise AssertionError("DEADLINE mixed shutdown resource drift")
+
+        coalesced_teardown(
+            nginx, peer, nginx.output_path, log_path, check_log=check_shutdown
+        )
+    print(f"OK: DEADLINE-MIXED {case}", flush=True)
+
+
+def test_deadline_drip(binary, module, root, port, kind):
+    check, record = scripts(
+        pathlib.Path(__file__).resolve().parents[2]
+        / "src/ngx_http_error_abuse_module.c"
+    )
+    peer = DeadlineDripPeer(check, record, kind)
+    peer.start()
+    nginx = Nginx(binary, module, root, port, "", False, peer.port)
+    log_path = root / "logs/error.log"
+    client = None
+    worker = None
+
+    def log():
+        return log_path.read_text(encoding="ascii", errors="replace")
+
+    try:
+        (root / "conf").mkdir(parents=True)
+        (root / "logs").mkdir()
+        (root / "conf/nginx.conf").write_text(
+            f"""load_module {module};
+worker_processes 1;
+pid {root}/nginx.pid;
+error_log {root}/logs/error.log debug;
+events {{ worker_connections 64; }}
+http {{
+ log_format protocol '$arg_client $status';
+ access_log {root}/access.log protocol;
+ error_abuse_redis host=127.0.0.1 port={peer.port} prefix=ea02-get: timeout=1s;
+ error_abuse_zone zone=get:1m key=$arg_client statuses=404 interval=60s threshold=10 block=60s inactive=120s redis=on;
+ server {{ listen 127.0.0.1:{port};
+ location = /get.gif {{ error_abuse zone=get; empty_gif; }}
+ location = /record.gif {{ error_abuse zone=get; return 404; }}
+ location = /health.gif {{ empty_gif; }}
+ }}
+}}
+""",
+            encoding="ascii",
+        )
+        with mock.patch.object(nginx, "write_config"):
+            nginx.start()
+        fetch(port, "/health.gif")
+        assert nginx.process is not None
+        children = (
+            pathlib.Path(f"/proc/{nginx.process.pid}/task/{nginx.process.pid}/children")
+            .read_text()
+            .split()
+        )
+        if len(children) != 1:
+            raise AssertionError("DEADLINE requires one owned normal worker")
+        worker = pathlib.Path(f"/proc/{children[0]}")
+        if kind == "get":
+            client = socket.create_connection(("127.0.0.1", port))
+            client.sendall(
+                b"GET /get.gif?client=deadline-drip-get HTTP/1.0\r\n"
+                b"Host: localhost\r\n\r\n"
+            )
+        elif kind == "record":
+            if http_call(port, "/record.gif?client=deadline-drip-record")[0] != 404:
+                raise AssertionError("DEADLINE record HTTP status")
+        peer.wait(peer.target, "DEADLINE target command", 1.0)
+        queues = deadline_rows(log(), "queue")
+        target = queues[0] if kind == "script" else queues[-1]
+        identity, due = target["id"], target["due"]
+        prior_states = states(log())
+        before = prior_states[-1] if prior_states else {"length": 0, "pos": 0}
+        if before["length"] != before["pos"]:
+            raise AssertionError("DEADLINE prior frame not complete")
+        base = before["length"]
+        inode = deadline_redis_socket(worker, peer.port)
+        prefix = b"$4" if kind == "script" else b"$-" if kind == "get" else b"*4"
+        consumed = []
+        for index, offset in enumerate((150, 400)):
+            deadline_wait(target["queued"] + offset)
+            start = len(log())
+            peer.release[index].set()
+            peer.wait(peer.sent[index], "DEADLINE drip write", 0.5)
+            state = wait_until(
+                lambda start=start, index=index: next(
+                    (
+                        row
+                        for row in states(log()[start:])
+                        if row["where"] == "read"
+                        and row["length"] == base + index + 1
+                        and row["pos"] == base + 1
+                        and row["task"] == 0
+                        and row["bytes"].endswith(prefix[: index + 1].hex())
+                        and row["pending"] == row["timer"] == 1
+                        and row["tokens"] == row["parked"] == int(kind == "get")
+                    ),
+                    None,
+                ),
+                "DEADLINE consumed drip missing",
+                peer,
+                0.5,
+            )
+            if time.monotonic() * 1000 >= due:
+                raise AssertionError("DEADLINE prefix acknowledgement was late")
+            consumed.append(state)
+            peer.ack[index].set()
+            deadline_owner(log(), identity)
+        os.kill(int(worker.name), signal.SIGSTOP)
+        try:
+            wait_until(
+                lambda: re.search(
+                    r"^State:\s+T", (worker / "status").read_text(), re.MULTILINE
+                ),
+                "DEADLINE worker stop missing",
+                peer,
+                0.5,
+            )
+            peer.release[2].set()
+            peer.wait(peer.sent[2], "DEADLINE due drip write", 0.5)
+            wait_until(
+                lambda: coalesced_receive_queue(worker, inode, 1),
+                "DEADLINE due drip TCP delivery missing",
+                peer,
+                0.5,
+            )
+            deadline_wait(due + 15)
+        finally:
+            os.kill(int(worker.name), signal.SIGCONT)
+        settled = wait_until(
+            lambda: (
+                deadline_drip_settlement(log(), identity, due)
+                if re.search(rf"EA_DEADLINE complete id={identity} ", log())
+                else None
+            ),
+            "DEADLINE consumed prefix settlement missing",
+            peer,
+            1.0,
+        )
+        peer.ack[2].set()
+        peer.wait(peer.old_closed, "DEADLINE old Redis socket release", 1.0)
+        old_log = log()
+        if kind == "script":
+            old_callbacks = [
+                row
+                for row in script_states(old_log)
+                if row["where"] == "callback" and row["gen"] == 1
+            ]
+            if [(row["slot"], row["kind"]) for row in old_callbacks] != [
+                (1, 0),
+                (2, 0),
+            ]:
+                raise AssertionError("DEADLINE SCRIPT FIFO NULL settlement")
+        else:
+            callbacks = [row for row in coalesced_callbacks(old_log) if row[0] == kind]
+            expected = (kind, "1", 0, 1) if kind == "record" else None
+            if kind == "record" and callbacks != [expected]:
+                raise AssertionError("DEADLINE record NULL settlement")
+            if kind == "get":
+                if (
+                    len(callbacks) != 1
+                    or callbacks[0][0::2] != ("get", 0)
+                    or callbacks[0][3] != 1
+                ):
+                    raise AssertionError("DEADLINE GET NULL settlement")
+                assert_completion(old_log)
+                coalesced_http(
+                    client, CoalescedFrame("get", "deadline-drip-get", b"$-1\r\n")
+                )
+                client = None
+        old_cleanups = [
+            row
+            for row in script_states(old_log)
+            if row["where"] == "cleanup" and row["gen"] == 1
+        ]
+        if (
+            len(
+                [
+                    row
+                    for row in deadline_rows(old_log, "complete")
+                    if row["id"] == identity
+                ]
+            )
+            != 1
+            or len(old_cleanups) != 1
+            or any(
+                old_cleanups[0][key]
+                for key in ("connected", "timer", "outstanding", "reconnect")
+            )
+            or inode in (worker_fds(worker, port) or {}).values()
+        ):
+            raise AssertionError("DEADLINE old generation resource drift")
+        disconnected_fds = wait_until(
+            lambda: worker_fds(worker, port),
+            "DEADLINE disconnected fd baseline missing",
+            peer,
+            0.5,
+        )
+        peer.wait(peer.reconnected, "DEADLINE later Redis generation", 2.5)
+        reused = wait_until(
+            lambda: any(
+                row["where"] == "post"
+                and row["gen"] == 2
+                and row["slot"] == 2
+                and row["kind"] == 1
+                for row in script_states(log())
+            ),
+            "DEADLINE reconnect script load missing",
+            peer,
+            1.0,
+        )
+        if not reused:
+            raise AssertionError("DEADLINE reconnect not ready")
+        if http_call(port, "/get.gif?client=deadline-reuse-get")[0] != 200:
+            raise AssertionError("DEADLINE reused GET failed")
+        peer.wait(peer.reuse_get, "DEADLINE reused GET vector")
+        if http_call(port, "/record.gif?client=deadline-reuse-record")[0] != 404:
+            raise AssertionError("DEADLINE reused record failed")
+        peer.wait(peer.reuse_record, "DEADLINE reused record vector")
+        wait_until(
+            lambda: any(
+                row["gen"] == 2 and row["where"] == "callback" and row["nulls"] == 0
+                for row in record_states(log())
+            ),
+            "DEADLINE reused record callback missing",
+            peer,
+            0.5,
+        )
+        final_log = log()
+        assert_completion(final_log[len(old_log) :])
+        deadline_check_log(final_log, True)
+        reconnect_timer = deadline_drip_reconnect_timer(final_log)
+        if peer.sessions != 2 or len(peer.history) != (6 if kind == "script" else 7):
+            raise AssertionError("DEADLINE generation command count")
+        assert_one_completion(
+            (root / "access.log").read_text().splitlines(), "deadline-reuse-get", "200"
+        )
+        assert_one_completion(
+            (root / "access.log").read_text().splitlines(),
+            "deadline-reuse-record",
+            "404",
+        )
+        if kind != "script":
+            assert_one_completion(
+                (root / "access.log").read_text().splitlines(),
+                f"deadline-drip-{kind}",
+                "200" if kind == "get" else "404",
+            )
+        if any(
+            row["null"]
+            for row in deadline_rows(final_log, "complete")
+            if row["id"] != identity and row["queued"] > settled["completion"]["now"]
+        ):
+            raise AssertionError("DEADLINE stale callback changed new generation")
+        if [
+            row
+            for row in script_states(final_log)
+            if row["gen"] == 1 and row["where"] == "callback"
+        ] != [
+            row
+            for row in script_states(old_log)
+            if row["gen"] == 1 and row["where"] == "callback"
+        ]:
+            raise AssertionError("DEADLINE old callback changed after reconnect")
+        new_posts = [
+            row
+            for row in script_states(final_log)
+            if row["gen"] == 2 and row["where"] == "post"
+        ]
+        if (
+            [(row["slot"], row["kind"]) for row in new_posts] != [(1, 1), (2, 1)]
+            or new_posts[-1]["outstanding"] != 0
+            or (
+                new_posts[-1]["ready"],
+                new_posts[-1]["connected"],
+                new_posts[-1]["timer"],
+                new_posts[-1]["reconnect"],
+            )
+            != (1, 1, 1, 0)
+            or len(
+                [
+                    row
+                    for row in record_states(final_log)
+                    if row["gen"] == 2
+                    and row["where"] == "callback"
+                    and row["nulls"] == 0
+                ]
+            )
+            != 1
+        ):
+            raise AssertionError("DEADLINE new generation callback/timer drift")
+        connected_fds = wait_until(
+            lambda: worker_fds(worker, port),
+            "DEADLINE connected fd baseline missing",
+            peer,
+            0.5,
+        )
+        new_inode = deadline_redis_socket(worker, peer.port)
+        if (
+            new_inode == inode
+            or new_inode not in connected_fds.values()
+            or {fd: value for fd, value in connected_fds.items() if value != new_inode}
+            != disconnected_fds
+        ):
+            raise AssertionError("DEADLINE later generation fd drift")
+        (root / "deadline-drip-evidence.json").write_text(
+            json.dumps(
+                {
+                    "kind": kind,
+                    "target": target,
+                    "consumed": consumed,
+                    "settled": settled,
+                    "sessions": peer.sessions,
+                    "vectors_hex": [
+                        [item.hex() for item in vector] for vector in peer.history
+                    ],
+                    "old_inode": inode,
+                    "new_inode": new_inode,
+                    "reconnect_timer": reconnect_timer,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+    finally:
+        if client is not None:
+            client.close()
+        coalesced_teardown(nginx, peer, nginx.output_path, log_path)
+    print(f"OK: DEADLINE-DRIP {kind}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nginx-binary", type=pathlib.Path, required=True)
@@ -6435,6 +7302,12 @@ def main() -> None:
             "error-check",
             "error-record",
             "error-split",
+            "drip-script",
+            "drip-get",
+            "drip-record",
+            "mixed",
+            "mixed-boundary",
+            "mixed-error",
         ),
         required=True,
     )
@@ -6442,18 +7315,46 @@ def main() -> None:
     if args.case == "boundary" and args.family != "deadline":
         parser.error("boundary is only valid for DEADLINE")
     if args.family == "deadline":
-        if args.case not in ("whole", "boundary"):
+        if args.case not in (
+            "whole",
+            "boundary",
+            "drip-script",
+            "drip-get",
+            "drip-record",
+            "mixed",
+            "mixed-boundary",
+            "mixed-error",
+        ):
             parser.error(f"case {args.case} is not valid for DEADLINE")
-        try:
-            test_deadline_baseline(
+        if args.case.startswith("drip-"):
+            test_deadline_drip(
                 args.nginx_binary.resolve(),
                 args.module.resolve(),
                 args.root.resolve(),
                 args.port,
-                args.case,
+                args.case[5:],
             )
-        except DeadlineInconclusive as error:
-            print(f"INCONCLUSIVE: {error}", flush=True)
+        elif args.case.startswith("mixed"):
+            test_deadline_mixed(
+                args.nginx_binary.resolve(),
+                args.module.resolve(),
+                args.root.resolve(),
+                args.port,
+                args.case.removeprefix("mixed-")
+                if args.case != "mixed"
+                else "positive",
+            )
+        else:
+            try:
+                test_deadline_baseline(
+                    args.nginx_binary.resolve(),
+                    args.module.resolve(),
+                    args.root.resolve(),
+                    args.port,
+                    args.case,
+                )
+            except DeadlineInconclusive as error:
+                print(f"INCONCLUSIVE: {error}", flush=True)
     elif args.family == "coalesced":
         if args.case not in ("whole", "splits", "errors", "drain"):
             parser.error(f"case {args.case} is not valid for COALESCE")
