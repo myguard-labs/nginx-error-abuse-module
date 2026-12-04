@@ -53,10 +53,10 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def bind_build(binary, module, source):
+def bind_build(binary, module, source, source_sha=None):
     if not binary.is_file() or not module.is_file():
         raise AssertionError("HUP binary or module missing")
-    if sha(source) != SOURCE_SHA:
+    if sha(source) != (source_sha or SOURCE_SHA):
         raise AssertionError("HUP candidate module source differs from admission")
     core = binary.parent.parent
     for relative, expected in CORE_SHA.items():
@@ -267,8 +267,10 @@ def assert_phase_finalize(log, identity):
 class HupPeer:
     """Two independent Redis sessions, each with exact SCRIPT and GET vectors."""
 
-    def __init__(self, scripts_pair):
+    def __init__(self, scripts_pair, *, drain_old=False, followups=()):
         self.scripts = scripts_pair
+        self.drain_old = drain_old
+        self.followups = followups
         self.replies = {}
         self.history = []
         self.sessions = 0
@@ -302,7 +304,7 @@ class HupPeer:
             if isinstance(error, AssertionError) or self.error is None:
                 self.error = error
 
-    def serve(self, number, stream, writer):
+    def serve(self, number, stream, writer, connection):
         for slot, script in enumerate(self.scripts):
             command = read_command(stream)
             with self.condition:
@@ -318,28 +320,50 @@ class HupPeer:
             return self.replies.get(number)
 
         reply = self.wait(registered_reply, "HUP reply not prepared", 10)
-        command = read_command(stream)
-        with self.condition:
-            self.history.append((number, command))
-        expected = [
-            b"EVALSHA",
-            digest(self.scripts[0]),
-            b"1",
-            block_key(reply.identity),
-        ]
-        if command != expected:
-            raise AssertionError(f"HUP session {number} GET vector")
-        reply.received.set()
-        writer.write(reply.wire[: reply.split])
-        writer.flush()
-        # HUP setup, replacement readiness, and its GET each have local waits.
-        if not reply.release.wait(25):
-            raise AssertionError("HUP prefix release was never authorized")
-        if self.stopping.is_set():
-            return
-        writer.write(reply.wire[reply.split :])
-        writer.flush()
-        reply.finished.set()
+        for current in (reply, *(self.followups if number == 2 else ())):
+            command = read_command(stream)
+            if command is None and self.stopping.is_set():
+                return
+            with self.condition:
+                self.history.append((number, command))
+            expected = [
+                b"EVALSHA",
+                digest(self.scripts[0]),
+                b"1",
+                block_key(current.identity),
+            ]
+            if command != expected:
+                raise AssertionError(
+                    f"HUP session {number} GET vector: {command!r} != {expected!r}"
+                )
+            current.received.set()
+            writer.write(current.wire[: current.split])
+            writer.flush()
+            if number == 1 and self.drain_old:
+                # The suffix stays withheld. EOF is observed on the Redis peer
+                # socket, independently of nginx PID disappearance.
+                while not self.stopping.is_set():
+                    if current.release.is_set():
+                        raise AssertionError("HUP old suffix released during drain")
+                    if select.select([connection], [], [], 0.02)[0]:
+                        # The buffered command reader may have prefetched an
+                        # extra frame before the raw socket becomes readable.
+                        if stream.peek(1) != b"":
+                            raise AssertionError(
+                                "HUP old Redis session wrote command while suffix held"
+                            )
+                        with self.condition:
+                            self.eof_sessions.add(number)
+                        return
+                return
+            # HUP setup, replacement readiness, and GET each have local waits.
+            if not current.release.wait(25):
+                raise AssertionError("HUP prefix release was never authorized")
+            if self.stopping.is_set():
+                return
+            writer.write(current.wire[current.split :])
+            writer.flush()
+            current.finished.set()
         while not self.stopping.is_set():
             command = read_command(stream)
             if command is None:
@@ -366,7 +390,7 @@ class HupPeer:
 
             def handle(self):
                 try:
-                    parent.serve(self.number, self.rfile, self.wfile)
+                    parent.serve(self.number, self.rfile, self.wfile, self.request)
                 except Exception as error:  # noqa: BLE001 - foreground observes peer failure
                     parent.record_handler_error(error)
                 finally:
@@ -731,10 +755,33 @@ def main():
     roots = [args.root.resolve() / name for name in cases]
     for root in roots:
         (root / "hup-evidence.json").unlink(missing_ok=True)
+    if args.case == "all":
+        import test_runtime_hup_shutdown as shutdown
+
+        for name in shutdown.CASES:
+            (
+                args.root.resolve() / "shutdown" / name / "hup-shutdown-evidence.json"
+            ).unlink(missing_ok=True)
     binding = bind_build(binary, module, source)
     for index, (name, root) in enumerate(zip(cases, roots, strict=True)):
         root.mkdir(parents=True)
         run_case(binary, module, root, args.port + index, name, binding)
+    if args.case == "all":
+        subprocess.run(
+            [
+                sys.executable,
+                str(pathlib.Path(shutdown.__file__)),
+                "--nginx-binary",
+                str(binary),
+                "--module",
+                str(module),
+                "--root",
+                str(args.root.resolve() / "shutdown"),
+                "--port",
+                str(args.port + len(CASES)),
+            ],
+            check=True,
+        )
 
 
 if __name__ == "__main__":
