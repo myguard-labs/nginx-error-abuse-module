@@ -5395,24 +5395,41 @@ ngx_http_error_abuse_init_process(ngx_cycle_t *cycle)
     if (mcf->redis.configured) {
         static const u_char  hex[] = "0123456789abcdef";
         u_char               digest[20];
+        u_char               check_sha[40], record_sha[40];
         ngx_uint_t           k;
 
         /* Precompute the EVALSHA digests of the constant scripts. */
-        SHA1((const unsigned char *) ngx_http_error_abuse_redis_check_script,
-             sizeof(ngx_http_error_abuse_redis_check_script) - 1, digest);
+        if (SHA1((const unsigned char *)
+                 ngx_http_error_abuse_redis_check_script,
+                 sizeof(ngx_http_error_abuse_redis_check_script) - 1, digest)
+            == NULL)
+        {
+            ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                          "error_abuse: failed to digest Redis check script");
+            return NGX_ERROR;
+        }
         for (k = 0; k < 20; k++) {
-            ngx_http_error_abuse_check_script_sha[k * 2] =
-                hex[digest[k] >> 4];
-            ngx_http_error_abuse_check_script_sha[k * 2 + 1] =
-                hex[digest[k] & 0x0f];
+            check_sha[k * 2] = hex[digest[k] >> 4];
+            check_sha[k * 2 + 1] = hex[digest[k] & 0x0f];
         }
 
-        SHA1((const unsigned char *) ngx_http_error_abuse_redis_record_script,
-             sizeof(ngx_http_error_abuse_redis_record_script) - 1, digest);
-        for (k = 0; k < 20; k++) {
-            ngx_http_error_abuse_script_sha[k * 2] = hex[digest[k] >> 4];
-            ngx_http_error_abuse_script_sha[k * 2 + 1] = hex[digest[k] & 0x0f];
+        if (SHA1((const unsigned char *)
+                 ngx_http_error_abuse_redis_record_script,
+                 sizeof(ngx_http_error_abuse_redis_record_script) - 1, digest)
+            == NULL)
+        {
+            ngx_log_error(NGX_LOG_ERR, cycle->log, 0,
+                          "error_abuse: failed to digest Redis record script");
+            return NGX_ERROR;
         }
+        for (k = 0; k < 20; k++) {
+            record_sha[k * 2] = hex[digest[k] >> 4];
+            record_sha[k * 2 + 1] = hex[digest[k] & 0x0f];
+        }
+        ngx_memcpy(ngx_http_error_abuse_check_script_sha, check_sha,
+                   sizeof(check_sha));
+        ngx_memcpy(ngx_http_error_abuse_script_sha, record_sha,
+                   sizeof(record_sha));
 
         ngx_memzero(&ngx_http_error_abuse_redis_worker,
                     sizeof(ngx_http_error_abuse_redis_worker));
