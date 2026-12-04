@@ -5395,10 +5395,116 @@ class TruncateEofControls(unittest.TestCase):
     def test_reuse_shutdown_rejects_late_old_callback(self):
         old = row("callback", gen=1, slot=1, kind=0)
         new = row("callback", gen=2, slot=1, kind=1, payload=b"a" * 40)
-        captured = old + new
+        completion = "EA_DEADLINE complete id=1 queued=1 due=100 now=2 null=0\n"
+        captured = old + new + completion
         protocol.truncate_reuse_shutdown(captured, captured)
-        with self.assertRaisesRegex(AssertionError, "callback changed after reconnect"):
-            protocol.truncate_reuse_shutdown(captured + old, captured)
+        for late in (old, completion):
+            with self.subTest(late=late), self.assertRaises(AssertionError):
+                protocol.truncate_reuse_shutdown(captured + late, captured)
+
+    def test_warm_fd_baseline_retries_transient_closed_socket(self):
+        class BaselineReached(Exception):
+            pass
+
+        stable = {"4": "socket:[redis]", "6": "socket:[listener]"}
+        transient = {**stable, "3": "socket:[closed-http]"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            worker = pathlib.Path("/proc/1357")
+            children = pathlib.Path("/proc/2468/task/2468/children")
+            peer = mock.Mock(port=12345, history=[[], []])
+            nginx = mock.Mock()
+            nginx.process.pid = 2468
+            original_read = pathlib.Path.read_text
+
+            def read_text(path, *args, **kwargs):
+                if path == children:
+                    return "1357\n"
+                return original_read(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(protocol, "scripts", return_value=(b"a", b"b")),
+                mock.patch.object(protocol, "TruncatePeer", return_value=peer),
+                mock.patch.object(protocol, "Nginx", return_value=nginx),
+                mock.patch.object(protocol, "fetch"),
+                mock.patch.object(
+                    protocol,
+                    "worker_fds",
+                    side_effect=[transient, stable, stable, stable],
+                ) as snapshots,
+                mock.patch.object(
+                    protocol, "deadline_redis_socket", side_effect=BaselineReached
+                ) as reached,
+                mock.patch.object(
+                    pathlib.Path, "read_text", autospec=True, side_effect=read_text
+                ),
+                self.assertRaises(BaselineReached),
+            ):
+                protocol.test_truncate_eof(
+                    root / "nginx", root / "module.so", root, 18080, "script-1", 1
+                )
+            self.assertEqual(snapshots.call_count, 4)
+            reached.assert_called_once_with(worker, peer.port)
+
+    def test_reuse_new_commands_require_callback_results_and_fifo_settlement(self):
+        old = row("callback", gen=1, slot=1, kind=0)
+        queue = lambda identity: f"EA_DEADLINE queue id={identity} queued=10 due=100\n"
+        complete = lambda identity: (
+            f"EA_DEADLINE complete id={identity} queued=10 due=100 now=20 null=0\n"
+        )
+        script_one = row("callback", gen=2, slot=1, kind=1, payload=b"a" * 40)
+        script_two = row("callback", gen=2, slot=2, kind=1, payload=b"b" * 40)
+        get = (
+            "EA_GET park id=5\nEA_COALESCE get id=5 kind=4 failures=0\n"
+            "EA_GET callback id=5\nEA_GET release id=5\nEA_GET resume id=5\n"
+        )
+        record = "EA_COALESCE record id=1 kind=2 failures=0\n" + record_row(
+            "callback",
+            gen=2,
+            id=1,
+            queued=1,
+            called=1,
+            nulls=0,
+            type=2,
+            elements=4,
+            armed=0,
+        )
+        suffix = (
+            queue(1)
+            + complete(1)
+            + script_one
+            + queue(2)
+            + complete(2)
+            + script_two
+            + queue(3)
+            + complete(3)
+            + get
+            + queue(4)
+            + complete(4)
+            + record
+        )
+        protocol.truncate_reuse_commands(old + suffix, old)
+        altered = (
+            suffix.replace(script_two, script_two.replace("kind=1", "kind=0")),
+            suffix.replace("get id=5 kind=4 failures=0", "get id=5 kind=0 failures=1"),
+            suffix.replace(
+                "record id=1 kind=2 failures=0", "record id=1 kind=1 failures=0"
+            ),
+            suffix.replace("type=2 elements=4", "type=1 elements=4"),
+            suffix + script_one,
+            suffix.replace(complete(4), ""),
+            suffix.replace(queue(4), ""),
+            suffix.replace(complete(4), complete(4) + complete(4)),
+            suffix.replace(complete(3), complete(3).replace("null=0", "null=1")),
+            suffix.replace(complete(4), complete(4).replace("due=100", "due=101")),
+            suffix.replace(
+                queue(3) + complete(3) + get + queue(4) + complete(4),
+                queue(3) + queue(4) + complete(4) + complete(3) + get,
+            ),
+        )
+        for index, variant in enumerate(altered):
+            with self.subTest(index=index), self.assertRaises(AssertionError):
+                protocol.truncate_reuse_commands(old + variant, old)
 
     def test_reset_matrix_kind_dispatch_rejects_empty_selection(self):
         for kind, expected in (("get-bulk", 0), ("get-nil", 3)):

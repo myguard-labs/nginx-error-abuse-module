@@ -7771,8 +7771,57 @@ def truncate_reuse_shutdown(log, saved_log):
     if (
         coalesced_callbacks(log) != coalesced_callbacks(saved_log)
         or old_callbacks != saved_old_callbacks
+        or deadline_rows(log, "complete") != deadline_rows(saved_log, "complete")
     ):
         raise AssertionError("TRUNCATE callback changed after reconnect")
+
+
+def truncate_reuse_commands(log, old_log):
+    if not log.startswith(old_log):
+        raise AssertionError("TRUNCATE new command log lost old generation")
+    suffix = log[len(old_log) :]
+    assert_completion(suffix)
+    get_id = events(suffix)[0][1]
+    callbacks = coalesced_callbacks(suffix)
+    if callbacks != [
+        ("script", "1", 1, 0),
+        ("script", "2", 1, 0),
+        ("get", get_id, 4, 0),
+        ("record", "1", 2, 0),
+    ]:
+        raise AssertionError("TRUNCATE new command callback identity/type")
+    records = [
+        row
+        for row in record_states(suffix)
+        if row["where"] == "callback" and row["gen"] == 2
+    ]
+    if len(records) != 1 or tuple(
+        records[0][key] for key in ("id", "nulls", "type", "elements", "armed")
+    ) != (1, 0, 2, 4, 0):
+        raise AssertionError("TRUNCATE new record reply identity/type")
+    queues = deadline_rows(suffix, "queue")
+    completions = deadline_rows(suffix, "complete")
+    identities = [1, 2, 3, 4]
+    queue_marks = list(re.finditer(r"EA_DEADLINE queue id=(\d+) [^\n]*", suffix))
+    complete_marks = list(re.finditer(r"EA_DEADLINE complete id=(\d+) [^\n]*", suffix))
+    if (
+        [row["id"] for row in queues] != identities
+        or [row["id"] for row in completions] != identities
+        or len(queue_marks) != 4
+        or len(complete_marks) != 4
+        or any(
+            queue.start() >= complete.start()
+            or queued["queued"] != done["queued"]
+            or queued["due"] != done["due"]
+            or done["null"] != 0
+            or not queued["queued"] <= done["now"] < done["due"]
+            for queue, complete, queued, done in zip(
+                queue_marks, complete_marks, queues, completions, strict=True
+            )
+        )
+    ):
+        raise AssertionError("TRUNCATE new command queue/completion FIFO")
+    return {"callbacks": callbacks, "queues": queues, "completions": completions}
 
 
 def test_truncate_eof(
@@ -7838,7 +7887,7 @@ http {{
             lambda: len(peer.history) >= 2, "TRUNCATE SCRIPT vectors missing", peer, 0.5
         )
         before_fds = wait_until(
-            lambda: worker_fds(worker, port),
+            lambda: record_fd_baseline(worker, port),
             "TRUNCATE warm fd baseline missing",
             peer,
             0.5,
@@ -8006,6 +8055,7 @@ http {{
                 0.5,
             )
             new_log = log()
+            reuse_ledger = truncate_reuse_commands(new_log, old_log)
             if (
                 peer.sessions != 2
                 or len(peer.history) != len(evidence["queues"]) + 4
@@ -8043,7 +8093,6 @@ http {{
             connected_fds = worker_fds(worker, port)
             new_inode = deadline_redis_socket(worker, peer.port)
             deadline_reconnected_fds(before_fds, old_inode, connected_fds, new_inode)
-            assert_completion(new_log[len(old_log) :])
             for identity, status in (
                 ("truncate-reuse-get", "200"),
                 ("truncate-reuse-record", "404"),
@@ -8062,6 +8111,7 @@ http {{
                         "new_inode": new_inode,
                         "reconnect_timer": timer,
                         "new_posts": new_posts,
+                        "new_ledger": reuse_ledger,
                     },
                     indent=2,
                 )
