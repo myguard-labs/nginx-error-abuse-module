@@ -236,5 +236,6 @@ python3 "$ROOT/ci/tools/test_redis_durations.py" --negative-controls
 python3 "$ROOT/ci/tools/test_redis_deadline.py" --negative-controls
 python3 "$ROOT/ci/tools/test_redis_host.py" --core "$NGX_SRC" --negative-controls
 python3 "$ROOT/ci/tools/test_request_digest.py" --negative-controls
+python3 "$ROOT/ci/tools/test_redis_digest.py" --negative-controls
 
 # The socket/OpenSSL/hiredis integration probe runs separately in CI.

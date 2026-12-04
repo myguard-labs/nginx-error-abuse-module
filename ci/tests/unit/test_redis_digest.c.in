@@ -1,0 +1,163 @@
+/* Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Synthetic nginx and SHA1 boundaries for production Redis initialization. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef unsigned char u_char;
+typedef long ngx_int_t;
+typedef unsigned long ngx_uint_t;
+typedef struct { int configured; } redis_conf_t;
+typedef struct { int unused; } ngx_http_error_abuse_zone_t;
+typedef struct { redis_conf_t redis; } ngx_http_error_abuse_main_conf_t;
+typedef struct { const char *log; } ngx_cycle_t;
+typedef struct { void (*handler)(void); void *data; const char *log;
+                 int cancelable; } ngx_event_t;
+typedef struct { redis_conf_t *conf; const char *log; uint64_t nonce;
+                 ngx_event_t reconnect; } redis_worker_t;
+
+#define NGX_OK 0
+#define NGX_ERROR -1
+#define NGX_LOG_ERR 4
+#define NGX_PROCESS_SINGLE 0
+#define NGX_PROCESS_WORKER 1
+#define ngx_http_error_abuse_module 0
+#define ngx_http_cycle_get_module_main_conf(cycle, module) (main_conf)
+#define ngx_memzero(p, n) memset((p), 0, (n))
+#define ngx_memcpy(dst, src, n) memcpy((dst), (src), (n))
+#define ngx_log_error(level, log, err, message) log_error(message)
+
+static ngx_http_error_abuse_main_conf_t config;
+static ngx_http_error_abuse_main_conf_t *main_conf = &config;
+static redis_worker_t ngx_http_error_abuse_redis_worker;
+static u_char ngx_http_error_abuse_check_script_sha[40];
+static u_char ngx_http_error_abuse_script_sha[40];
+static const char ngx_http_error_abuse_redis_check_script[] = "check";
+static const char ngx_http_error_abuse_redis_record_script[] = "record";
+static int ngx_process = NGX_PROCESS_WORKER;
+static unsigned long ngx_current_msec = 17;
+static unsigned long ngx_pid = 42;
+static int sha_calls, fail_at, connect_calls, reconnect_calls, connect_result;
+static const char *last_log;
+
+static void require(int ok, const char *message) {
+    if (!ok) { fprintf(stderr, "FAIL: %s\n", message); exit(1); }
+}
+
+static void log_error(const char *message) { last_log = message; }
+static unsigned long ngx_random(void) { return 7; }
+static void ngx_http_error_abuse_redis_reconnect(void) { }
+static void ngx_http_error_abuse_redis_arm_reconnect(void) { reconnect_calls++; }
+
+static u_char *SHA1(const u_char *data, size_t len, u_char *out) {
+    size_t i;
+    sha_calls++;
+    require(len == (sha_calls == 1 ? 5u : 6u), "SHA1 script length");
+    require(data == (const u_char *) (sha_calls == 1
+                    ? ngx_http_error_abuse_redis_check_script
+                    : ngx_http_error_abuse_redis_record_script),
+            "SHA1 script selection");
+    if (sha_calls == fail_at) {
+        if (sha_calls == 1) { memset(out, 0xa5, 20); }
+        return NULL;
+    }
+    for (i = 0; i < 20; i++) { out[i] = (u_char) (i + sha_calls); }
+    return out;
+}
+
+static ngx_int_t ngx_http_error_abuse_redis_connect(void) {
+    connect_calls++;
+    return connect_result;
+}
+
+/* REDIS_INITIALIZATION */
+
+static void reset_fixture(void) {
+    memset(&config, 0, sizeof(config));
+    memset(&ngx_http_error_abuse_redis_worker, 0,
+           sizeof(ngx_http_error_abuse_redis_worker));
+    memset(ngx_http_error_abuse_check_script_sha, 0,
+           sizeof(ngx_http_error_abuse_check_script_sha));
+    memset(ngx_http_error_abuse_script_sha, 0,
+           sizeof(ngx_http_error_abuse_script_sha));
+    main_conf = &config;
+    ngx_process = NGX_PROCESS_WORKER;
+    sha_calls = fail_at = connect_calls = reconnect_calls = connect_result = 0;
+    last_log = NULL;
+}
+
+static int empty_identifiers(void) {
+    size_t i;
+    for (i = 0; i < 40; i++) {
+        if (ngx_http_error_abuse_check_script_sha[i]
+            || ngx_http_error_abuse_script_sha[i]) { return 0; }
+    }
+    return 1;
+}
+
+int main(void) {
+    ngx_cycle_t cycle = {"test"};
+    static const char digits[] = "0123456789abcdef";
+    size_t i;
+
+    reset_fixture(); config.redis.configured = 1;
+    require(ngx_http_error_abuse_init_process(&cycle) == NGX_OK,
+            "successful SHA1 initialization");
+    require(sha_calls == 2 && connect_calls == 1 && reconnect_calls == 0
+            && ngx_http_error_abuse_redis_worker.conf == &config.redis,
+            "successful digests initialize one Redis connection");
+    for (i = 0; i < 20; i++) {
+        require(ngx_http_error_abuse_check_script_sha[2*i]
+                == digits[(i + 1) >> 4]
+                && ngx_http_error_abuse_check_script_sha[2*i+1]
+                   == digits[(i + 1) & 15]
+                && ngx_http_error_abuse_script_sha[2*i]
+                   == digits[(i + 2) >> 4]
+                && ngx_http_error_abuse_script_sha[2*i+1]
+                   == digits[(i + 2) & 15],
+                "successful SHA1 publishes both exact EVALSHA identifiers");
+    }
+    require(last_log == NULL, "successful SHA1 does not log an error");
+
+    reset_fixture(); config.redis.configured = 1; connect_result = NGX_ERROR;
+    require(ngx_http_error_abuse_init_process(&cycle) == NGX_OK
+            && connect_calls == 1 && reconnect_calls == 1,
+            "successful digests preserve connection failure reconnect");
+
+    reset_fixture(); config.redis.configured = 1; fail_at = 1;
+    require(ngx_http_error_abuse_init_process(&cycle) == NGX_ERROR
+            && sha_calls == 1 && connect_calls == 0 && reconnect_calls == 0,
+            "failed check SHA1 must stop before connection");
+    require(empty_identifiers(),
+            "failed first SHA1 must not publish either identifier");
+    require(last_log != NULL && strstr(last_log, "check script") != NULL
+            && strstr(last_log, "a5") == NULL,
+            "failed first SHA1 logs script name without digest bytes");
+
+    reset_fixture(); config.redis.configured = 1; fail_at = 2;
+    require(ngx_http_error_abuse_init_process(&cycle) == NGX_ERROR
+            && sha_calls == 2 && connect_calls == 0 && reconnect_calls == 0,
+            "failed record SHA1 must stop before connection");
+    require(empty_identifiers(),
+            "failed second SHA1 must not publish either identifier");
+    require(last_log != NULL && strstr(last_log, "record script") != NULL
+            && strstr(last_log, "0102") == NULL,
+            "failed second SHA1 logs script name without digest bytes");
+
+    reset_fixture();
+    require(ngx_http_error_abuse_init_process(&cycle) == NGX_OK
+            && sha_calls == 0 && connect_calls == 0 && empty_identifiers(),
+            "Redis-disabled path does not digest or connect");
+    reset_fixture(); config.redis.configured = 1; ngx_process = 2;
+    require(ngx_http_error_abuse_init_process(&cycle) == NGX_OK
+            && sha_calls == 0 && connect_calls == 0 && empty_identifiers(),
+            "nonserving helper does not digest or connect");
+    reset_fixture(); main_conf = NULL;
+    require(ngx_http_error_abuse_init_process(&cycle) == NGX_OK
+            && sha_calls == 0 && connect_calls == 0 && empty_identifiers(),
+            "absent module configuration does not digest or connect");
+    puts("OK: Redis digest success, failures, publication and disabled controls");
+    return 0;
+}
