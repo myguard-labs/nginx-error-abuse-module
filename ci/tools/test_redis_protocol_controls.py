@@ -81,6 +81,10 @@ from test_runtime_protocol import (
     record_split_frames,
     record_states,
     script_states,
+    truncate_frames,
+    truncate_prefix,
+    truncate_settlement,
+    truncate_shutdown,
     wait_until,
 )
 from test_runtime_protocol import (
@@ -5383,6 +5387,207 @@ class CoalescedControls(unittest.TestCase):
         batch = CoalescedBatch([CoalescedFrame("record", "x", b"+OK\r\n")])
         with self.assertRaisesRegex(ValueError, "truncated record"):
             CoalescedPeer(*scripts_, [batch]).serve(io.BytesIO(b"*10\r\n$5\r\ncut"))
+
+
+class TruncateEofControls(unittest.TestCase):
+    def test_script_two_baseline_requires_slot_one_callback_and_reader(self):
+        check, _ = scripts(
+            pathlib.Path(__file__).resolve().parents[2]
+            / "src/ngx_http_error_abuse_module.c"
+        )
+        digest_bytes = digest(check)
+        frame = b"$40\r\n" + digest_bytes + b"\r\n"
+        callback = row(
+            "callback",
+            slot=1,
+            called=1,
+            outstanding=1,
+            timer=1,
+            kind=1,
+            payload=digest_bytes,
+        )
+        post = row(
+            "post",
+            slot=1,
+            called=1,
+            outstanding=1,
+            timer=1,
+            kind=1,
+            payload=digest_bytes,
+        )
+        reader = reader_row(
+            "read", length=len(frame), pos=len(frame), bytes=frame[-32:].hex()
+        )
+        valid = callback + post + reader
+        self.assertEqual(
+            protocol.truncate_script_two_baseline(valid, check), states(reader)[0]
+        )
+        for label, altered in (
+            ("callback absent", post + reader),
+            (
+                "wrong callback source",
+                callback.replace("slot=1", "slot=2") + post + reader,
+            ),
+            (
+                "callback not successful",
+                callback.replace("kind=1", "kind=0") + post + reader,
+            ),
+            ("post absent", callback + reader),
+            ("reader absent", callback + post),
+            ("reader incomplete", callback + post + reader.replace("pos=47", "pos=46")),
+        ):
+            with self.subTest(label=label):
+                self.assertIsNone(
+                    protocol.truncate_script_two_baseline(altered, check), label
+                )
+
+    def test_matrix_has_empty_and_every_internal_position(self):
+        frames = truncate_frames()
+        self.assertEqual(len(frames), 13)
+        self.assertEqual(len({name for name, _ in frames}), len(frames))
+        self.assertEqual(sum(len(wire) for _, wire in frames), 500)
+        for name, wire in frames:
+            with self.subTest(name=name):
+                self.assertGreater(len(wire), 1)
+
+    def test_consumed_prefix_rejects_all_reader_drift(self):
+        base = {"length": 94, "pos": 94, "bytes": ""}
+        for kind, wire in truncate_frames():
+            for split in range(1, len(wire)):
+                with self.subTest(kind=kind, split=split):
+                    pos, task = coalesced_position(wire, split)
+                    get = int(kind.startswith("get-"))
+                    valid = reader_row(
+                        "read",
+                        length=94 + split,
+                        pos=94 + pos,
+                        task=task,
+                        pending=1,
+                        tokens=get,
+                        parked=get,
+                        timer=1,
+                        bytes=wire[:split][-32:].hex(),
+                    )
+                    self.assertIsNotNone(
+                        truncate_prefix(valid, base, wire, split, kind)
+                    )
+                    for field, altered in (
+                        ("length", valid.replace(f"len={94 + split}", "len=1")),
+                        ("position", valid.replace(f"pos={94 + pos}", "pos=1")),
+                        ("task", valid.replace(f"task={task}", f"task={task + 1}")),
+                        ("pending", valid.replace("pending=1", "pending=0")),
+                        ("tokens", valid.replace(f"tokens={get}", f"tokens={1 - get}")),
+                        ("parked", valid.replace(f"parked={get}", f"parked={1 - get}")),
+                        ("timer", valid.replace("timer=1", "timer=0")),
+                        ("bytes", valid.replace("bytes=", "bytes=ff")),
+                    ):
+                        with self.subTest(field=field):
+                            self.assertIsNone(
+                                truncate_prefix(altered, base, wire, split, kind)
+                            )
+                    self.assertIsNone(truncate_prefix(valid, base, wire, 0, kind))
+
+    def test_old_generation_callback_fd_reference_and_timer_controls(self):
+        callback = row("callback", slot=1, kind=0, called=1, outstanding=1) + row(
+            "callback", slot=2, kind=0, called=2, outstanding=0
+        )
+        completions = (
+            "EA_DEADLINE complete id=1 queued=1 due=1001 now=5 null=1\n"
+            "EA_DEADLINE complete id=2 queued=1 due=1001 now=5 null=1\n"
+        )
+        queues = (
+            "EA_DEADLINE queue id=1 queued=1 due=1001\n"
+            "EA_DEADLINE queue id=2 queued=1 due=1001\n"
+        )
+        cleanup = row(
+            "cleanup",
+            ready=0,
+            connected=0,
+            timer=0,
+            outstanding=2,
+            reconnect=0,
+            cleanup=1,
+        )
+        drained = row(
+            "drained",
+            ready=0,
+            connected=0,
+            timer=0,
+            outstanding=0,
+            reconnect=1,
+            cleanup=1,
+        )
+        log = (
+            queues
+            + callback
+            + completions
+            + cleanup
+            + "event timer add: 0: 1000:2000\n"
+            + "EA_SCRIPT settled tokens=0 parked=0\n"
+            + drained
+        )
+        before = {"0": "/dev/null", "5": "socket:[old]"}
+        after = {"0": "/dev/null"}
+        self.assertEqual(
+            truncate_settlement(log, "script-1", "socket:[old]", before, after, 1)[
+                "callbacks"
+            ],
+            [("script", "1", 0, 0), ("script", "2", 0, 0)],
+        )
+        variants = (
+            (log + row("callback", slot=2, kind=0), before, after, "FIFO"),
+            (log.replace("null=1", "null=0", 1), before, after, "completion"),
+            (log.replace("queue id=2", "queue id=1"), before, after, "queue identity"),
+            (
+                log.replace("due=1001 now=5", "due=1002 now=5", 1),
+                before,
+                after,
+                "completion due",
+            ),
+            (log.replace("now=5", "now=1001", 1), before, after, "late completion"),
+            (
+                log + "EA_DEADLINE expiry owner=1 due=1001 now=1001\n",
+                before,
+                after,
+                "timeout",
+            ),
+            (log.replace("connected=0", "connected=1", 1), before, after, "cleanup"),
+            (
+                log.replace(cleanup, cleanup.replace("timer=0", "timer=1")),
+                before,
+                after,
+                "cleanup timer",
+            ),
+            (log.replace("tokens=0", "tokens=1"), before, after, "reference"),
+            (log.replace("parked=0", "parked=1"), before, after, "reference"),
+            (log.replace("reconnect=1", "reconnect=0"), before, after, "reconnect"),
+            (
+                log.replace("event timer add: 0: 1000:2000\n", ""),
+                before,
+                after,
+                "timer add",
+            ),
+            (log + "event timer del: 0: 2000\n", before, after, "timer fired"),
+            (log, before, {**after, "5": "socket:[old]"}, "fd"),
+            (log, before, {**after, "6": "socket:[new]"}, "fd"),
+        )
+        for altered, old, new, label in variants:
+            with self.subTest(label=label), self.assertRaises(AssertionError):
+                truncate_settlement(altered, "script-1", "socket:[old]", old, new, 1)
+
+        saved = truncate_settlement(log, "script-1", "socket:[old]", before, after, 1)
+        shutdown = log + "event timer del: 0: 2000\n"
+        truncate_shutdown(shutdown, saved)
+        for altered in (
+            log,
+            shutdown + row("callback", slot=2, kind=0),
+            shutdown + completions,
+            shutdown + row("previous", gen=1),
+            shutdown.replace("event timer del: 0: 2000", "event timer del: 0: 2001"),
+            shutdown + "event timer del: 0: 2000\n",
+        ):
+            with self.subTest(shutdown=altered), self.assertRaises(AssertionError):
+                truncate_shutdown(altered, saved)
 
 
 if __name__ == "__main__":
