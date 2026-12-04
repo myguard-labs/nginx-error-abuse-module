@@ -21,15 +21,12 @@ main(int argc, char **argv)
     size_t         address_len = 0;
     int            rc, rejected = 0;
 
-    if (argc != 5) {
+    if (argc != 4) {
         return 2;
     }
     redisInitOpenSSL();
-    if (ngx_http_error_abuse_tls_context(NULL) != NULL) {
-        return 2;
-    }
-    ctx = ngx_http_error_abuse_tls_context(argv[1]);
-    if (ctx == NULL) {
+    ctx = ngx_http_error_abuse_tls_context();
+    if (ctx == NULL || SSL_CTX_get_verify_mode(ctx) != SSL_VERIFY_PEER) {
         return 2;
     }
     memset(oversized_dns, 'a', sizeof(oversized_dns));
@@ -43,9 +40,9 @@ main(int argc, char **argv)
     {
         return 2;
     }
-    if (atoi(argv[3])) {
+    if (atoi(argv[2])) {
         /* Supply parsed bytes, including nginx's decimal zero-padded IPv4. */
-        if (sscanf(argv[2], "%u.%u.%u.%u", &a, &b, &c, &d) == 4
+        if (sscanf(argv[1], "%u.%u.%u.%u", &a, &b, &c, &d) == 4
             && a <= 255 && b <= 255 && c <= 255 && d <= 255)
         {
             address[0] = (unsigned char) a;
@@ -53,14 +50,14 @@ main(int argc, char **argv)
             address[2] = (unsigned char) c;
             address[3] = (unsigned char) d;
             address_len = 4;
-        } else if (inet_pton(AF_INET6, argv[2], address) == 1) {
+        } else if (inet_pton(AF_INET6, argv[1], address) == 1) {
             address_len = 16;
         } else {
             return 2;
         }
     }
-    ssl = ngx_http_error_abuse_tls_session(ctx, argv[2], address, address_len);
-    redis = redisConnect("127.0.0.1", atoi(argv[4]));
+    ssl = ngx_http_error_abuse_tls_session(ctx, argv[1], address, address_len);
+    redis = redisConnect("127.0.0.1", atoi(argv[3]));
     if (ssl == NULL || redis == NULL || redis->err) {
         return 2;
     }

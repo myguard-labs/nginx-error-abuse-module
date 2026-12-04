@@ -3,15 +3,16 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Exercise certificate identity and capture Redis bytes from a real TLS peer.
 
-Run in a disposable container. With --nginx-binary/--module, installs an ephemeral
-CA in /etc/ssl/certs for the module and removes it afterward. Otherwise compile
-and exercise the production TLS helper through hiredis' blocking public API.
+Run in a disposable container. With --nginx-binary/--module, pass a temporary
+hashed CA directory to nginx. Otherwise compile and exercise the production TLS
+helper through hiredis' blocking public API.
 """
 
 import argparse
 import os
 import pathlib
 import shlex
+import shutil
 import signal
 import socket
 import ssl
@@ -88,7 +89,13 @@ def certificates(root: pathlib.Path) -> None:
             "-out",
             str(root / f"{name}.pem"),
         )
-    command("openssl", "rehash", str(root))
+
+
+def ca_directory(root: pathlib.Path) -> None:
+    trusted = root / "trusted"
+    trusted.mkdir()
+    shutil.copyfile(root / "ca.pem", trusted / "ca.pem")
+    command("openssl", "rehash", str(trusted))
 
 
 class Peer:
@@ -155,19 +162,26 @@ def probe(
     root: pathlib.Path,
     scenario: tuple[str, str, bool, bool],
     trusted: bool = True,
+    trust_file: pathlib.Path | None = None,
 ) -> None:
     name, identity, is_ip, success = scenario
     peer = Peer(
         root, name, peer_address(identity, nginx=bool(args.nginx_binary), is_ip=is_ip)
     )
     peer.thread.start()
+    env = os.environ.copy()
+    env["SSL_CERT_FILE"] = str(trust_file or root / "missing.pem")
+    env["SSL_CERT_DIR"] = str(root / "trusted" if trusted else root / "empty")
     if args.nginx_binary:
-        case = root / f"case-{name}-{identity.replace(':', '_')}-{trusted}"
+        source = trust_file.stem if trust_file else "default"
+        case = root / f"case-{name}-{identity.replace(':', '_')}-{trusted}-{source}"
         case.mkdir()
         (case / "logs").mkdir()
         host = f"[{identity}]" if ":" in identity else identity
         config = case / "nginx.conf"
-        config.write_text(f"""load_module {args.module};
+        config.write_text(f"""env SSL_CERT_FILE;
+env SSL_CERT_DIR;
+load_module {args.module};
 error_log {case}/error.log debug;
 pid {case}/nginx.pid;
 worker_processes 1;
@@ -191,6 +205,7 @@ http {{
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            env=env,
         ) as process:
             try:
                 peer.finish()
@@ -201,15 +216,16 @@ http {{
                     process.send_signal(signal.SIGQUIT)
                 process.communicate(timeout=10)
     else:
-        capath = root if trusted else root / "empty"
+        # OpenSSL may accept a missing path at context setup; the handshake
+        # and captured bytes decide whether the selected source was usable.
         result = subprocess.run(
             [
                 str(root / "client"),
-                str(capath),
                 identity,
                 str(int(is_ip)),
                 str(peer.port),
             ],
+            env=env,
             capture_output=True,
             check=False,
         )
@@ -252,23 +268,16 @@ def check_client_status(
 
 @contextmanager
 def nginx_fixtures(root: pathlib.Path):
-    installed = pathlib.Path("/etc/ssl/certs") / f"redis-tls-{root.name}.pem"
     hosts = pathlib.Path("/etc/hosts")
     original_hosts = hosts.read_bytes()
     try:
-        installed.write_bytes((root / "ca.pem").read_bytes())
-        command("openssl", "rehash", "/etc/ssl/certs")
         hosts.write_bytes(
             original_hosts
             + b"\n127.0.0.1 redis1.example.test redis1.example.test. localhost.\n"
         )
-        yield installed
+        yield
     finally:
-        try:
-            installed.unlink(missing_ok=True)
-            command("openssl", "rehash", "/etc/ssl/certs")
-        finally:
-            hosts.write_bytes(original_hosts)
+        hosts.write_bytes(original_hosts)
 
 
 def reject_numeric_shorthand(args: argparse.Namespace, root: pathlib.Path) -> None:
@@ -310,6 +319,7 @@ def main() -> None:
         root = pathlib.Path(directory)
         (root / "empty").mkdir()
         certificates(root)
+        ca_directory(root)
         if args.nginx_binary and not args.only:
             reject_numeric_shorthand(args, root)
             configs(args.nginx_binary, args.module, root, None)
@@ -336,7 +346,16 @@ def main() -> None:
                 ).decode(),
                 end="",
             )
-        with nginx_fixtures(root) if args.nginx_binary else nullcontext() as installed:
+        for path in (
+            root / "private-ca.pem",
+            root / "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            root / "Windows CA/redis-ca.pem",
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / "ca.pem", path)
+        invalid = root / "invalid-ca.pem"
+        invalid.write_text("not a CA bundle\n")
+        with nginx_fixtures(root) if args.nginx_binary else nullcontext():
             for name, identity, is_ip, success in (
                 ("dns", "localhost", False, True),
                 ("dns", "localhost.", False, True),
@@ -353,10 +372,41 @@ def main() -> None:
                     continue
                 probe(args, root, (name, identity, is_ip, success))
             if not args.only:
-                if args.nginx_binary:
-                    assert installed is not None
-                    installed.unlink()
-                    command("openssl", "rehash", "/etc/ssl/certs")
+                for label, path in (
+                    ("private CA file", root / "private-ca.pem"),
+                    (
+                        "RHEL-style CA bundle",
+                        root / "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                    ),
+                    ("Windows explicit CA file", root / "Windows CA/redis-ca.pem"),
+                ):
+                    probe(
+                        args,
+                        root,
+                        ("dns", "localhost", False, True),
+                        trusted=False,
+                        trust_file=path,
+                    )
+                    print(f"OK: {label}", flush=True)
+                probe(
+                    args,
+                    root,
+                    ("dns", "localhost", False, True),
+                    trust_file=root / "missing.pem",
+                )
+                print("OK: missing CA file with trusted directory", flush=True)
+                for label, path in (
+                    ("missing CA file", root / "missing.pem"),
+                    ("malformed CA file", invalid),
+                ):
+                    probe(
+                        args,
+                        root,
+                        ("dns", "localhost", False, False),
+                        trusted=False,
+                        trust_file=path,
+                    )
+                    print(f"OK: {label} rejected", flush=True)
                 probe(args, root, ("dns", "localhost", False, False), trusted=False)
 
 
