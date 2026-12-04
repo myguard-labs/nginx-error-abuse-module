@@ -7374,6 +7374,13 @@ class FuzzMergeSanitizerTests(unittest.TestCase):
         self.production_run = original_run
 
         def execute(*args, **kwargs):
+            env = dict(os.environ if kwargs.get("env") is None else kwargs["env"])
+            env["ASAN_OPTIONS"] = ":".join(
+                option
+                for option in (env.get("ASAN_OPTIONS", ""), "symbolize=0")
+                if option
+            )
+            kwargs["env"] = env
             return sanitizer_merge_execute(
                 original_run, self.completed, *args, **kwargs
             )

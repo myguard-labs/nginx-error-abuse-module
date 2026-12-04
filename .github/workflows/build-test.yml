@@ -1,4 +1,4 @@
-# sync-sha: 2704591fe21a65f954bf754ee5e62d2c4c8383e0c5819d0f8c4438bc93beccd9
+# sync-sha: c05d993d2458ab5519e092c8fb4617fcf21941a533e469fe3a29e5f47dbe47d8
 name: Build and Test
 
 env:
@@ -342,7 +342,7 @@ jobs:
             --module "$GITHUB_WORKSPACE/nginx-bin/ngx_http_error_abuse_module.so" \
             --redis-server /usr/bin/redis-server
 
-      - name: Build and run coalesced protocol controls
+      - name: Build and run coalesced and deadline protocol controls
         run: |
           TEST_GET_TRACE=1 bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" debug
           build="$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}-debug-get-trace/objs"
@@ -352,6 +352,13 @@ jobs:
               --module "$build/ngx_http_error_abuse_module.so" \
               --root "$RUNNER_TEMP/coalesced-$case" \
               --port "$TEST_BASE_PORT" --family coalesced --case "$case"
+          done
+          for case in drip-script drip-get drip-record mixed mixed-boundary mixed-error; do
+            python3 ci/tools/test_runtime_protocol.py \
+              --nginx-binary "$build/nginx" \
+              --module "$build/ngx_http_error_abuse_module.so" \
+              --root "$RUNNER_TEMP/deadline-$case" \
+              --port "$TEST_BASE_PORT" --family deadline --case "$case"
           done
 
       - name: Run secret configuration and reload controls
