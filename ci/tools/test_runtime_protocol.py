@@ -6555,6 +6555,7 @@ def deadline_drip_settlement(log, identity, due):
         or not expiries[0].end() < completion.start()
         or rows[0]["due"] != due
         or rows[0]["now"] < due
+        or rows[0]["now"] < int(expiry[2])
         or rows[0]["now"] > due + 200
     ):
         raise AssertionError("DEADLINE consumed prefix did not settle at due")
@@ -6622,6 +6623,10 @@ def deadline_mixed_handoff(log, older_id, younger_id):
     completed = [row for row in completions if row["id"] in (older_id, younger_id)]
     if (
         [row["id"] for row in completed] != [older_id, younger_id]
+        or any(
+            (row["queued"], row["due"]) != (queue["queued"], queue["due"])
+            for row, queue in zip(completed, (older[0], younger[0]), strict=True)
+        )
         or any(row["null"] for row in completed)
         or completed[0]["now"] >= older[0]["due"]
         or not older[0]["due"] < completed[1]["now"] < younger[0]["due"]
@@ -6719,6 +6724,48 @@ def deadline_redis_socket(worker, peer_port):
     if len(sockets) != 1:
         raise AssertionError("DEADLINE mixed Redis socket identity drift")
     return sockets[0]
+
+
+def deadline_reconnected_fds(pre_timeout, old_inode, connected, new_inode):
+    baseline = {fd: value for fd, value in pre_timeout.items() if value != old_inode}
+    if (
+        new_inode == old_inode
+        or new_inode not in connected.values()
+        or old_inode in connected.values()
+        or {fd: value for fd, value in connected.items() if value != new_inode}
+        != baseline
+    ):
+        raise AssertionError("DEADLINE later generation fd drift")
+    return baseline
+
+
+def deadline_mixed_ready(log, younger_id):
+    """Return a snapshot only after the younger callback and read settle."""
+    completions = [
+        row for row in deadline_rows(log, "complete") if row["id"] == younger_id
+    ]
+    callbacks = [
+        match for match, row in coalesced_callback_rows(log) if row[0] == "record"
+    ]
+    if len(completions) != 1 or len(callbacks) != 1:
+        return None
+    readers = states(log[callbacks[0].end() :])
+    if not any(
+        row["where"] == "read"
+        and not any(row[key] for key in ("pending", "tokens", "parked"))
+        for row in readers
+    ) or not deadline_idle(log, completions[0]):
+        return None
+    return log
+
+
+def deadline_shutdown_settled(log, completions, callbacks, last):
+    if (
+        deadline_rows(log, "complete") != completions
+        or coalesced_callbacks(log) != callbacks
+        or not deadline_idle(log, last)
+    ):
+        raise AssertionError("DEADLINE shutdown settlement drift")
 
 
 def test_deadline_mixed(binary, module, root, port, case):
@@ -6851,17 +6898,14 @@ http {{
             raise AssertionError("DEADLINE mixed younger release missed due")
         peer.younger_release.set()
         peer.wait(peer.younger_sent, "DEADLINE mixed younger write")
-        wait_until(
-            lambda: any(
-                row["id"] == younger["id"] for row in deadline_rows(log(), "complete")
-            ),
-            "DEADLINE mixed younger completion missing",
-            peer,
-            0.5,
-        )
         coalesced_http(client, CoalescedFrame("get", "deadline-mixed-get", b"$-1\r\n"))
         client = None
-        final = log()
+        final = wait_until(
+            lambda: deadline_mixed_ready(log(), younger["id"]),
+            "DEADLINE mixed younger callback/reader/idle missing",
+            peer,
+            1.0,
+        )
         ledger = deadline_mixed_handoff(final, older["id"], younger["id"])
         expected = [
             ("script", "1", 1, 0),
@@ -6935,19 +6979,17 @@ http {{
         def check_shutdown():
             if settled_ledger is not None:
                 ended = log()
+                deadline_shutdown_settled(
+                    ended, settled_ledger, expected, ledger["completions"][-1]
+                )
                 cleanup = [
                     row
                     for row in script_states(ended)
                     if row["where"] == "cleanup" and row["gen"] == 1
                 ]
-                if (
-                    deadline_rows(ended, "complete") != settled_ledger
-                    or coalesced_callbacks(ended) != expected
-                    or len(cleanup) != 1
-                    or any(
-                        cleanup[0][key]
-                        for key in ("connected", "timer", "outstanding", "reconnect")
-                    )
+                if len(cleanup) != 1 or any(
+                    cleanup[0][key]
+                    for key in ("connected", "timer", "outstanding", "reconnect")
                 ):
                     raise AssertionError("DEADLINE mixed shutdown resource drift")
 
@@ -6968,6 +7010,9 @@ def test_deadline_drip(binary, module, root, port, kind):
     log_path = root / "logs/error.log"
     client = None
     worker = None
+    settled_ledger = None
+    callback_ledger = None
+    reuse_completion = None
 
     def log():
         return log_path.read_text(encoding="ascii", errors="replace")
@@ -7007,6 +7052,12 @@ http {{
         if len(children) != 1:
             raise AssertionError("DEADLINE requires one owned normal worker")
         worker = pathlib.Path(f"/proc/{children[0]}")
+        pre_timeout_fds = wait_until(
+            lambda: worker_fds(worker, port),
+            "DEADLINE pre-timeout fd baseline missing",
+            peer,
+            0.5,
+        )
         if kind == "get":
             client = socket.create_connection(("127.0.0.1", port))
             client.sendall(
@@ -7141,12 +7192,6 @@ http {{
             or inode in (worker_fds(worker, port) or {}).values()
         ):
             raise AssertionError("DEADLINE old generation resource drift")
-        disconnected_fds = wait_until(
-            lambda: worker_fds(worker, port),
-            "DEADLINE disconnected fd baseline missing",
-            peer,
-            0.5,
-        )
         peer.wait(peer.reconnected, "DEADLINE later Redis generation", 2.5)
         reused = wait_until(
             lambda: any(
@@ -7177,7 +7222,27 @@ http {{
             peer,
             0.5,
         )
-        final_log = log()
+
+        def reuse_ready():
+            snapshot = log()
+            queues = deadline_rows(snapshot, "queue")
+            if not queues:
+                return None
+            completed = [
+                row
+                for row in deadline_rows(snapshot, "complete")
+                if row["id"] == queues[-1]["id"]
+            ]
+            return (
+                snapshot
+                if len(completed) == 1 and deadline_idle(snapshot, completed[0])
+                else None
+            )
+
+        final_log = wait_until(
+            reuse_ready, "DEADLINE reused record owner did not clear", peer, 1.0
+        )
+        reuse_completion = deadline_rows(final_log, "complete")[-1]
         assert_completion(final_log[len(old_log) :])
         deadline_check_log(final_log, True)
         reconnect_timer = deadline_drip_reconnect_timer(final_log)
@@ -7247,13 +7312,9 @@ http {{
             0.5,
         )
         new_inode = deadline_redis_socket(worker, peer.port)
-        if (
-            new_inode == inode
-            or new_inode not in connected_fds.values()
-            or {fd: value for fd, value in connected_fds.items() if value != new_inode}
-            != disconnected_fds
-        ):
-            raise AssertionError("DEADLINE later generation fd drift")
+        pre_timeout_non_redis_fds = deadline_reconnected_fds(
+            pre_timeout_fds, inode, connected_fds, new_inode
+        )
         (root / "deadline-drip-evidence.json").write_text(
             json.dumps(
                 {
@@ -7267,16 +7328,28 @@ http {{
                     ],
                     "old_inode": inode,
                     "new_inode": new_inode,
+                    "pre_timeout_non_redis_fds": pre_timeout_non_redis_fds,
                     "reconnect_timer": reconnect_timer,
                 },
                 indent=2,
             )
             + "\n"
         )
+        settled_ledger = deadline_rows(final_log, "complete")
+        callback_ledger = coalesced_callbacks(final_log)
     finally:
         if client is not None:
             client.close()
-        coalesced_teardown(nginx, peer, nginx.output_path, log_path)
+
+        def check_shutdown():
+            if settled_ledger is not None:
+                deadline_shutdown_settled(
+                    log(), settled_ledger, callback_ledger, reuse_completion
+                )
+
+        coalesced_teardown(
+            nginx, peer, nginx.output_path, log_path, check_log=check_shutdown
+        )
     print(f"OK: DEADLINE-DRIP {kind}", flush=True)
 
 
@@ -7312,8 +7385,16 @@ def main() -> None:
         required=True,
     )
     args = parser.parse_args()
-    if args.case == "boundary" and args.family != "deadline":
-        parser.error("boundary is only valid for DEADLINE")
+    if args.family != "deadline" and args.case in (
+        "boundary",
+        "drip-script",
+        "drip-get",
+        "drip-record",
+        "mixed",
+        "mixed-boundary",
+        "mixed-error",
+    ):
+        parser.error(f"case {args.case} is only valid for DEADLINE")
     if args.family == "deadline":
         if args.case not in (
             "whole",

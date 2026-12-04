@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Causal malformed/negative controls for SCRIPT and RECORD fixtures."""
 
+import contextlib
 import copy
 import dataclasses
 import io
@@ -57,12 +58,15 @@ from test_runtime_protocol import (
     deadline_drip_reconnect_timer,
     deadline_drip_settlement,
     deadline_mixed_handoff,
+    deadline_mixed_ready,
     deadline_observed_completion,
     deadline_owner,
+    deadline_reconnected_fds,
     deadline_redis_socket,
     deadline_release_on_time,
     deadline_release_prefix,
     deadline_rows,
+    deadline_shutdown_settled,
     deadline_stop_after_prefix,
     deadline_suffix_dispatch,
     deadline_teardown,
@@ -85,6 +89,27 @@ from test_runtime_protocol import (
 
 
 class DeadlineDripControls(unittest.TestCase):
+    def test_pre_timeout_non_redis_fd_baseline_survives_fast_reconnect(self):
+        old = "socket:[101]"
+        new = "socket:[202]"
+        warm = {"0": "/evidence/error.log", "1": old}
+        reconnected = {"0": "/evidence/error.log", "1": new}
+        self.assertEqual(
+            deadline_reconnected_fds(warm, old, reconnected, new),
+            {"0": "/evidence/error.log"},
+        )
+        for invalid, inode in (
+            (reconnected, old),
+            ({"0": "/evidence/error.log", "1": old}, new),
+            ({"0": "/evidence/error.log", "1": new, "2": "socket:[303]"}, new),
+            ({"0": "/evidence/error.log"}, new),
+        ):
+            with (
+                self.subTest(fds=invalid, inode=inode),
+                self.assertRaisesRegex(AssertionError, "later generation fd drift"),
+            ):
+                deadline_reconnected_fds(warm, old, invalid, inode)
+
     def test_drip_socket_snapshot_survives_closed_fd(self):
         class SnapshotReached(Exception):
             pass
@@ -116,7 +141,9 @@ class DeadlineDripControls(unittest.TestCase):
 
             def fd_entries(path):
                 if path == worker / "fd":
-                    return iter((transient, redis))
+                    return iter(
+                        (transient, redis) if transient.is_symlink() else (redis,)
+                    )
                 return original_iterdir(path)
 
             def closing_readlink(path):
@@ -134,6 +161,7 @@ class DeadlineDripControls(unittest.TestCase):
                 return original_read_text(path, *args, **kwargs)
 
             peer = mock.Mock(port=12345)
+            peer.wait.side_effect = lambda *_args: transient.symlink_to("socket:[99]")
             nginx = mock.Mock()
             nginx.process.pid = 2468
             target = {"id": 3, "queued": 1000, "due": 2000}
@@ -180,6 +208,7 @@ class DeadlineDripControls(unittest.TestCase):
             valid.replace("owner=3", "owner=4"),
             valid.replace("null=1", "null=0"),
             valid.replace("now=1015", "now=1201"),
+            expiry.replace("now=1015", "now=1016") + complete,
             valid.replace("due=1000", "due=1001"),
         ):
             with (
@@ -196,8 +225,11 @@ class DeadlineDripControls(unittest.TestCase):
         for now in (1000, 1200):
             with self.subTest(now=now):
                 bounded = expiry.replace("now=1015", f"now={now}")
+                bounded_complete = complete.replace("now=1015", f"now={now}")
                 self.assertEqual(
-                    deadline_drip_settlement(bounded + complete, 3, 1000)["expiry"],
+                    deadline_drip_settlement(bounded + bounded_complete, 3, 1000)[
+                        "expiry"
+                    ],
                     now,
                 )
         self.assertEqual(
@@ -250,6 +282,44 @@ class DeadlineDripControls(unittest.TestCase):
 
 
 class DeadlineMixedControls(unittest.TestCase):
+    def test_mixed_final_requires_callback_settled_reader_and_idle(self):
+        complete = "EA_DEADLINE complete id=4 queued=350 due=1350 now=1170 null=0\n"
+        callback = "EA_COALESCE record id=1 kind=2 failures=0\n"
+        reader = "EA_GET state=read len=1 pos=1 task=0 pending=0 tokens=0 parked=0 timer=1 bytes=24\n"
+        idle = "EA_DEADLINE idle owner=0 now=1170\n"
+        valid = complete + callback + reader + idle
+        self.assertEqual(deadline_mixed_ready(valid, 4), valid)
+        for invalid in (
+            complete + reader + idle,
+            complete + callback + idle,
+            complete + reader + callback + idle,
+            complete + callback + reader,
+            complete + callback + reader + idle.replace("owner=0", "owner=4"),
+            valid + callback,
+        ):
+            with self.subTest(log=invalid):
+                self.assertIsNone(deadline_mixed_ready(invalid, 4))
+
+    def test_shutdown_rechecks_exact_settlement_and_drained_owner(self):
+        complete = "EA_DEADLINE complete id=4 queued=350 due=1350 now=1170 null=0\n"
+        callback = "EA_COALESCE record id=1 kind=2 failures=0\n"
+        idle = "EA_DEADLINE idle owner=0 now=1170\n"
+        valid = complete + callback + idle
+        row = deadline_rows(valid, "complete")[0]
+        deadline_shutdown_settled(valid, [row], [("record", "1", 2, 0)], row)
+        for invalid in (
+            complete + callback,
+            complete + callback + idle.replace("owner=0", "owner=4"),
+            complete + callback + idle.replace("now=1170", "now=1169"),
+            valid + complete,
+            valid + callback,
+        ):
+            with (
+                self.subTest(log=invalid),
+                self.assertRaisesRegex(AssertionError, "shutdown settlement drift"),
+            ):
+                deadline_shutdown_settled(invalid, [row], [("record", "1", 2, 0)], row)
+
     def test_redis_socket_ignores_closed_fd_but_requires_one_owned_inode(self):
         with tempfile.TemporaryDirectory() as temp:
             worker = pathlib.Path(temp)
@@ -320,6 +390,12 @@ class DeadlineMixedControls(unittest.TestCase):
             ),
             log.replace("now=1170 null=0", "now=1370 null=0"),
             log.replace("now=1170 null=0", "now=1170 null=1"),
+            log.replace(
+                "complete id=4 queued=350 due=1350", "complete id=4 queued=350 due=1400"
+            ),
+            log.replace(
+                "complete id=4 queued=350 due=1350", "complete id=4 queued=351 due=1350"
+            ),
             log + "EA_DEADLINE complete id=4 queued=350 due=1350 now=1170 null=0\n",
         ):
             with self.subTest(log=invalid), self.assertRaises(AssertionError):
@@ -4298,6 +4374,50 @@ class RecordBaseline(unittest.TestCase):
 
 
 class ProtocolSelectors(unittest.TestCase):
+    def test_deadline_only_cases_rejected_before_fixture(self):
+        for family in ("script", "record", "coalesced"):
+            for case in (
+                "boundary",
+                "drip-script",
+                "drip-get",
+                "drip-record",
+                "mixed",
+                "mixed-boundary",
+                "mixed-error",
+            ):
+                with (
+                    self.subTest(family=family, case=case),
+                    mock.patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "protocol",
+                            "--nginx-binary",
+                            "/binary",
+                            "--module",
+                            "/module",
+                            "--root",
+                            "/case",
+                            "--family",
+                            family,
+                            "--case",
+                            case,
+                        ],
+                    ),
+                    mock.patch.object(protocol, "test_script") as script,
+                    mock.patch.object(protocol, "test_record") as record,
+                    mock.patch.object(protocol, "test_coalesced") as coalesced,
+                    mock.patch.object(protocol, "test_record_splits") as splits,
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as error:
+                        protocol_main()
+                    self.assertEqual(error.exception.code, 2)
+                    script.assert_not_called()
+                    record.assert_not_called()
+                    coalesced.assert_not_called()
+                    splits.assert_not_called()
+
     def test_family_case_dispatch(self):
         for family, case, selected in (
             ("record", "splits", "test_record_splits"),
