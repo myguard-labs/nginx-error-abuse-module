@@ -250,6 +250,9 @@ typedef struct {
      * and dry_run, but only dry_run when this bit is clear -- see the
      * origin-wins comment in the header filter. */
     unsigned                      from_anchor:1;
+    /* A failed preparation can leave this pool-owned ctx in r->ctx and its
+     * cleanup anchor. Reuse must retain the error instead of bypassing. */
+    unsigned                      prepare_failed:1;
 } ngx_http_error_abuse_req_ctx_t;
 
 /* F-2: an error_page internal redirect (both ngx_http_internal_redirect() and
@@ -1906,7 +1909,7 @@ ngx_http_error_abuse_prepare_ctx(ngx_http_request_t *r,
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_error_abuse_module);
     if (ctx != NULL) {
-        return ctx;
+        return ctx->prepare_failed ? NULL : ctx;
     }
 
     /* F-2: r->ctx is zeroed by both internal-redirect paths (URI error_page
@@ -1920,7 +1923,7 @@ ngx_http_error_abuse_prepare_ctx(ngx_http_request_t *r,
     if (ctx != NULL) {
         ctx->from_anchor = 1;
         ngx_http_set_ctx(r, ctx, ngx_http_error_abuse_module);
-        return ctx;
+        return ctx->prepare_failed ? NULL : ctx;
     }
 
     /* No origin ctx exists: this is either the first location to see this
@@ -1948,6 +1951,7 @@ ngx_http_error_abuse_prepare_ctx(ngx_http_request_t *r,
      * zeroes r->ctx but never r->cleanup) can be recognized and restored by
      * the header filter instead of silently losing it. */
     if (ngx_http_error_abuse_register_anchor(r, ctx) != NGX_OK) {
+        ctx->prepare_failed = 1;
         return NULL;
     }
 
@@ -1960,14 +1964,25 @@ ngx_http_error_abuse_prepare_ctx(ngx_http_request_t *r,
      * representation are all bounded by the digest, not the raw key. */
     ctx->key.data = ngx_pnalloc(r->pool, NGX_HTTP_ERROR_ABUSE_DIGEST_LEN);
     if (ctx->key.data == NULL) {
+        ctx->prepare_failed = 1;
         return NULL;
     }
-    SHA256(key.data, key.len, ctx->key.data);
+    if (SHA256(key.data, key.len, ctx->key.data) == NULL) {
+        ngx_explicit_memzero(ctx->key.data, NGX_HTTP_ERROR_ABUSE_DIGEST_LEN);
+        ctx->key.data = NULL;
+        ctx->prepare_failed = 1;
+        return NULL;
+    }
     ctx->key.len = NGX_HTTP_ERROR_ABUSE_DIGEST_LEN;
 
     ctx->log_key.len = NGX_HTTP_ERROR_ABUSE_LOG_KEY_LEN;
     ctx->log_key.data = ngx_pnalloc(r->pool, ctx->log_key.len);
     if (ctx->log_key.data == NULL) {
+        ngx_explicit_memzero(ctx->key.data, NGX_HTTP_ERROR_ABUSE_DIGEST_LEN);
+        ctx->key.data = NULL;
+        ctx->key.len = 0;
+        ctx->log_key.len = 0;
+        ctx->prepare_failed = 1;
         return NULL;
     }
     ngx_hex_dump(ctx->log_key.data, ctx->key.data, ctx->key.len);
