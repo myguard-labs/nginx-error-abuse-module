@@ -1,4 +1,4 @@
-# sync-sha: 01ee09c2aa0d4587087eb9296e19eabd80d9456c64a10ebe17db93462fb311ee
+# sync-sha: d0fbcd1a759a38a2406611fd47f189ceca4cbaa9f477dbd326bb49e327b45067
 name: Build and Test
 
 env:
@@ -367,10 +367,13 @@ jobs:
           PYTHONPATH=ci/tools python3 -m unittest -v test_redis_hup_controls
           # nginx drops worker privileges; root must read /proc/<worker>/fd
           # while both generations are live to attribute their Redis sockets.
+          hup_root="$(mktemp -d "$RUNNER_TEMP/hup.XXXXXXXX")"
+          trap 'sudo rm -rf -- "$hup_root"' EXIT
+          chmod 755 "$hup_root"
           sudo python3 ci/tools/test_runtime_hup.py \
             --nginx-binary "$build/nginx" \
             --module "$build/ngx_http_error_abuse_module.so" \
-            --root "$RUNNER_TEMP/hup" \
+            --root "$hup_root" \
             --port "$TEST_BASE_PORT"
 
       - name: Run secret configuration and reload controls

@@ -21,7 +21,9 @@ from test_runtime_get import Reply, block_key, digest, events
 from test_runtime_hup import (
     HupPeer,
     assert_old_completion,
+    assert_old_held,
     assert_ready_session,
+    assert_settled_get,
     bind_build,
     cleanup_case,
     publish_success,
@@ -140,6 +142,12 @@ class ReplacementReadiness(unittest.TestCase):
 
 
 class OldGeneration(unittest.TestCase):
+    def test_held_reply_rejects_callback_before_release(self):
+        parked = old_log().splitlines()[0] + "\n"
+        assert_old_held(parked)
+        with self.assertRaisesRegex(AssertionError, "before suffix release"):
+            assert_old_held(parked + old_log().splitlines()[2] + "\n")
+
     def test_completed_commands_keep_live_read_timer(self):
         log = old_log() + script_log(10, 2)
         self.assertTrue(session_settled(log))
@@ -310,6 +318,15 @@ class ReplacementGeneration(unittest.TestCase):
 
 
 class DescriptorSnapshot(unittest.TestCase):
+    def test_final_replacement_snapshot_rejects_unsettled_get(self):
+        settled = {"get": {"pending": 0, "tokens": 0, "parked": 0}}
+        assert_settled_get(settled)
+        for key in settled["get"]:
+            with self.subTest(key=key):
+                unsettled = {"get": {**settled["get"], key: 1}}
+                with self.assertRaisesRegex(AssertionError, "final snapshot"):
+                    assert_settled_get(unsettled)
+
     def test_vanished_descriptor_is_skipped(self):
         directory = mock.Mock()
         gone = mock.Mock(name="gone")
@@ -350,6 +367,17 @@ class DescriptorSnapshot(unittest.TestCase):
 
 
 class PeerShutdown(unittest.TestCase):
+    def test_thread_start_failure_closes_bound_listener(self):
+        peer = HupPeer((b"check", b"record"))
+        with (
+            mock.patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("start failed")
+            ),
+            self.assertRaisesRegex(RuntimeError, "start failed"),
+        ):
+            peer.start()
+        self.assertEqual(peer.server.fileno(), -1)
+
     def test_drain_requires_both_session_eofs(self):
         peer = HupPeer((b"check", b"record"))
 
@@ -489,7 +517,10 @@ class PeerShutdown(unittest.TestCase):
                 client.sendall(
                     b"".join(command(b"SCRIPT", b"LOAD", script) for script in scripts)
                 )
-                peer.wait(lambda: len(peer.history) == 2, "HUP SCRIPT vectors missing")
+                peer.wait(
+                    peer.registration_waiting[1].is_set,
+                    "HUP reply registration wait missing",
+                )
                 # Foreground readiness remains valid after the peer's old 2s deadline.
                 time.sleep(2.5)
                 peer.replies[1] = reply

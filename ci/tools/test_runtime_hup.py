@@ -233,6 +233,16 @@ def assert_replacement_pre_get(new_log):
         raise AssertionError("HUP replacement GET lifecycle before request")
 
 
+def assert_old_held(old_log):
+    if [kind for kind, _ in events(old_log)] != ["park"]:
+        raise AssertionError("HUP old callback fired before suffix release")
+
+
+def assert_settled_get(owned):
+    if any(owned["get"][key] != 0 for key in ("pending", "tokens", "parked")):
+        raise AssertionError("HUP GET remains unsettled in final snapshot")
+
+
 def old_log_pid(log):
     match = re.search(r"\b(\d+)#\d+: EA_GET park id=", log)
     if match is None:
@@ -267,6 +277,7 @@ class HupPeer:
         self.session_numbers = {}
         self.condition = threading.Condition()
         self.stopping = threading.Event()
+        self.registration_waiting = {1: threading.Event(), 2: threading.Event()}
         self.error = None
 
     def check(self):
@@ -300,10 +311,13 @@ class HupPeer:
                 raise AssertionError(f"HUP session {number} SCRIPT vector {slot}")
             writer.write(b"$40\r\n" + digest(script) + b"\r\n")
             writer.flush()
+
         # Foreground SCRIPT readiness can take 4s after the peer sends replies.
-        reply = self.wait(
-            lambda: self.replies.get(number), "HUP reply not prepared", 10
-        )
+        def registered_reply():
+            self.registration_waiting[number].set()
+            return self.replies.get(number)
+
+        reply = self.wait(registered_reply, "HUP reply not prepared", 10)
         command = read_command(stream)
         with self.condition:
             self.history.append((number, command))
@@ -377,7 +391,11 @@ class HupPeer:
 
         self.server = Server(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever)
-        self.thread.start()
+        try:
+            self.thread.start()
+        except Exception:
+            self.server.server_close()
+            raise
 
     @property
     def port(self):
@@ -589,8 +607,7 @@ http {{
             assert_ready_session(simultaneous_new)
             if simultaneous_old["redis_sockets"] == simultaneous_new["redis_sockets"]:
                 raise AssertionError("HUP workers share a Redis session")
-            if [kind for kind, _ in events(old_log())] != ["park"]:
-                raise AssertionError("HUP old callback fired before suffix release")
+            assert_old_held(old_log())
         assert_replacement_pre_get(worker_log(log(), new))
         new_client = http_request(port, new_reply.identity)
         peer.wait(new_reply.received.is_set, "HUP replacement GET command")
@@ -609,6 +626,7 @@ http {{
         if across_hup:
             if select.select([old_client], [], [], 0)[0]:
                 raise AssertionError("HUP old HTTP completed while replacement ran")
+            assert_old_held(old_log())
             old_reply.release.set()
             peer.wait(old_reply.finished.is_set, "HUP old suffix after reload")
             old_response = response(old_client)
@@ -646,6 +664,8 @@ http {{
         final_new = snapshot(new, peer.port, port, log())
         assert_ready_session(final_old)
         assert_ready_session(final_new)
+        assert_settled_get(final_old)
+        assert_settled_get(final_new)
         if final_old["redis_sockets"] != before["redis_sockets"]:
             raise AssertionError("HUP old Redis socket changed across reload")
         if (
