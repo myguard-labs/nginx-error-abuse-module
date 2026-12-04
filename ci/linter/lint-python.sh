@@ -2,10 +2,8 @@
 # ci/linter/lint-python.sh -- ruff lint + format check over tracked *.py.
 #
 # ruff replaces flake8/pyflakes/isort/black here: one binary, no venv, and it
-# is what the superrepo's tools/ scripts are already checked with. The module
-# tree carries no Python today; this gate exists so the first helper script
-# committed under ci/tools/ is checked from its first commit instead of after
-# it has grown.
+# is what the superrepo's tools/ scripts are already checked with. When the
+# HUP driver changes, this gate also checks its exact module-source pin.
 #
 # `ruff format --check` reports formatting WITHOUT rewriting: a linter that
 # edits files behind a commit hook changes what you are about to commit.
@@ -23,6 +21,17 @@ mapfile -t FILES < <(lint_files '\.py$' "$@")
 echo "lint-python: ${#FILES[@]} file(s)"
 need ruff "apt-get install ruff  (or: pipx install ruff)"
 rc=0
+for file in "${FILES[@]}"; do
+    if [ "$file" = "ci/tools/test_runtime_hup.py" ]; then
+        need python3 "install Python 3"
+        say "HUP source admission pin"
+        PYTHONPATH=ci/tools python3 -m unittest -q \
+            test_redis_hup_controls.BuildBinding.test_source_pin_matches_module \
+            || rc=1
+        break
+    fi
+done
+
 say "ruff check"
 ruff check "${FILES[@]}" || rc=1
 say "ruff format --check"

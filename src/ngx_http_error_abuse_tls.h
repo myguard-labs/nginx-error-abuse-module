@@ -19,7 +19,7 @@
 #endif
 
 static SSL_CTX *
-ngx_http_error_abuse_tls_context(const char *capath)
+ngx_http_error_abuse_tls_context(void)
 {
     SSL_CTX  *ctx;
 
@@ -43,7 +43,9 @@ ngx_http_error_abuse_tls_context(const char *capath)
                             | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1);
 #endif
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    if (SSL_CTX_load_verify_locations(ctx, NULL, capath) != 1) {
+    /* OpenSSL's compiled-in defaults follow the distributor's CA layout. They
+     * also honor SSL_CERT_FILE/SSL_CERT_DIR for an explicitly supplied CA. */
+    if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
         SSL_CTX_free(ctx);
         return NULL;
     }

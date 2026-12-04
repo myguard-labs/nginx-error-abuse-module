@@ -5229,7 +5229,7 @@ ngx_http_error_abuse_redis_start_tls(redisAsyncContext *ac,
     }
     if (worker->ssl == NULL) {
         redisInitOpenSSL();
-        worker->ssl = ngx_http_error_abuse_tls_context("/etc/ssl/certs");
+        worker->ssl = ngx_http_error_abuse_tls_context();
         if (worker->ssl == NULL) {
             ngx_log_error(NGX_LOG_ERR, worker->log, 0,
                 "error_abuse: Redis TLS context init failed");

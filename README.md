@@ -296,13 +296,25 @@ excluding an optional final root dot. Set the TCP port only with `port=`
 separate `port=`. URLs, paths, queries, fragments, userinfo, unbracketed IPv6
 and IPv6 scope identifiers are rejected. Only the optional `tls://` and
 `rediss://` prefixes are accepted; both enable TLS. TLS verifies the peer's
-certificate chain against `/etc/ssl/certs` and checks the original `host=`
-identity before sending Redis commands (including AUTH). DNS names use hostname
-verification and SNI; numeric IPv4/IPv6 hosts require a matching IP SAN and do
-not send SNI. A final DNS root dot is retained for resolution and removed for
-TLS verification and SNI. IPv4 literals use four decimal octets; shorthand
-numeric forms such as `127.1` are rejected for TLS. A trusted certificate for a
-different endpoint is rejected.
+certificate chain against OpenSSL's platform default trust paths and checks the
+original `host=` identity before sending Redis commands (including AUTH). DNS
+names use hostname verification and SNI; numeric IPv4/IPv6 hosts require a
+matching IP SAN and do not send SNI. A final DNS root dot is retained for
+resolution and removed for TLS verification and SNI. IPv4 literals use four
+decimal octets; shorthand numeric forms such as `127.1` are rejected for TLS.
+A trusted certificate for a different endpoint is rejected.
+
+Distribution OpenSSL builds on Debian and RHEL normally use the system CA
+store. For a private CA, a bundled OpenSSL build, or Windows, set
+`SSL_CERT_FILE` to an absolute PEM CA bundle path in nginx's process environment
+and add `env SSL_CERT_FILE;` at the top level of `nginx.conf` so workers inherit
+it. This selects the file lookup; OpenSSL can still trust a certificate through
+an active hashed CA directory, selected by `SSL_CERT_DIR` or its compiled
+default. A missing CA file alone therefore does not guarantee rejection. To
+limit this OpenSSL lookup to an intended private CA, also set `SSL_CERT_DIR` to
+an empty dedicated directory (or one containing only the intended hashed CA),
+add `env SSL_CERT_DIR;`, and verify the effective trust paths for your OpenSSL
+build. TLS verification must succeed before any Redis command is sent.
 
 Setting `password=` without TLS logs a configuration warning: Redis AUTH sends
 credentials without encryption. Use `host=tls://name` or `host=rediss://name`

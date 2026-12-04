@@ -66,12 +66,21 @@ class ProbeControls(unittest.TestCase):
             probe.main()
         directory.assert_not_called()
 
-    def test_ca_cleanup_covers_setup_and_probe_errors(self):
-        for failure in ("write", "rehash", "probe", None):
+    def test_nginx_fixture_keeps_ca_out_of_system_store(self):
+        for failure in ("write", "probe", None):
             with self.subTest(failure=failure):
-                self.check_ca_cleanup(failure)
+                self.check_fixture_cleanup(failure)
 
-    def check_ca_cleanup(self, failure):
+    def test_ca_directory_is_hashed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "ca.pem").write_bytes(b"fixture")
+            with mock.patch.object(probe, "command") as command:
+                probe.ca_directory(root)
+            self.assertEqual((root / "trusted/ca.pem").read_bytes(), b"fixture")
+            command.assert_called_once_with("openssl", "rehash", str(root / "trusted"))
+
+    def check_fixture_cleanup(self, failure):
         path_type = pathlib.Path
         with tempfile.TemporaryDirectory() as tmp:
             root = path_type(tmp)
@@ -80,38 +89,35 @@ class ProbeControls(unittest.TestCase):
             hosts = root / "hosts"
             hosts.write_bytes(b"127.0.0.1 localhost\n")
             (root / "ca.pem").write_bytes(b"fixture")
-            installed = certs / f"redis-tls-{root.name}.pem"
-            calls = []
+            writes = []
+            host_writes = []
 
             def mapped_path(value):
                 return {"/etc/ssl/certs": certs, "/etc/hosts": hosts}.get(
                     str(value), path_type(value)
                 )
 
-            def rehash(*args):
-                self.assertEqual(args, ("openssl", "rehash", "/etc/ssl/certs"))
-                calls.append(installed.exists())
-                if len(calls) == 1 and failure == "rehash":
-                    raise OSError("fixture rehash failure")
-
             original_write = path_type.write_bytes
 
             def write(path, data):
+                if path.parent == certs:
+                    writes.append(path)
+                if path == hosts:
+                    host_writes.append(path)
                 result = original_write(path, data)
-                if path == installed and failure == "write":
+                if path == hosts and failure == "write" and len(host_writes) == 1:
                     raise OSError("fixture write failure")
                 return result
 
             def run_fixture():
-                with probe.nginx_fixtures(root) as ca:
-                    self.assertEqual(ca.read_bytes(), b"fixture")
+                with probe.nginx_fixtures(root):
                     self.assertIn(b"redis1.example.test", hosts.read_bytes())
                     if failure == "probe":
                         raise OSError("fixture probe failure")
 
             with (
                 mock.patch.object(probe.pathlib, "Path", side_effect=mapped_path),
-                mock.patch.object(probe, "command", side_effect=rehash),
+                mock.patch.object(probe, "command") as command,
                 mock.patch.object(path_type, "write_bytes", write),
             ):
                 if failure:
@@ -119,9 +125,10 @@ class ProbeControls(unittest.TestCase):
                         run_fixture()
                 else:
                     run_fixture()
-            self.assertFalse(installed.exists())
+            command.assert_not_called()
+            self.assertEqual(writes, [])
+            self.assertEqual(list(certs.iterdir()), [])
             self.assertEqual(hosts.read_bytes(), b"127.0.0.1 localhost\n")
-            self.assertEqual(calls, [False] if failure == "write" else [True, False])
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ from test_runtime_get import (
 )
 from test_runtime_protocol import script_states
 
-SOURCE_SHA = "da5ad729334d3ca2b05a84afa27172c572e4ea72bcfaec43f3ca8d3cdb9403dc"
+SOURCE_SHA = "ae4d4cc21ee7404b42dd661b018aef8dea1b890da69c4697db215ca94005afee"
 CORE_SHA = {
     "src/core/ngx_cycle.c": "9f4474071bc95db1e0b51e4db39c12bad09be0ac126760b3643f95abe95f9ad6",
     "src/os/unix/ngx_process_cycle.c": (
