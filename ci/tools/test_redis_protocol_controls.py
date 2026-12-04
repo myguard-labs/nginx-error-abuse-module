@@ -296,6 +296,8 @@ class DeadlineMixedControls(unittest.TestCase):
             complete + callback + reader,
             complete + callback + reader + idle.replace("owner=0", "owner=4"),
             valid + callback,
+            valid.replace("len=1", "len=2"),
+            valid.replace("task=0", "task=1"),
         ):
             with self.subTest(log=invalid):
                 self.assertIsNone(deadline_mixed_ready(invalid, 4))

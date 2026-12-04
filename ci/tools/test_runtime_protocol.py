@@ -6752,6 +6752,8 @@ def deadline_mixed_ready(log, younger_id):
     readers = states(log[callbacks[0].end() :])
     if not any(
         row["where"] == "read"
+        and row["length"] == row["pos"]
+        and row["task"] == 0
         and not any(row[key] for key in ("pending", "tokens", "parked"))
         for row in readers
     ) or not deadline_idle(log, completions[0]):
@@ -6923,7 +6925,9 @@ http {{
         last_get = states(final)[-1]
         live = script_states(final)[-1]
         if (
-            any(last_get[key] for key in ("pending", "tokens", "parked"))
+            last_get["length"] != last_get["pos"]
+            or last_get["task"] != 0
+            or any(last_get[key] for key in ("pending", "tokens", "parked"))
             or (
                 live["connected"],
                 live["timer"],
