@@ -4,11 +4,14 @@
 import ast
 import contextlib
 import errno
+import hashlib
 import inspect
 import io
 import json
+import os
 import pathlib
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -725,6 +728,32 @@ class CaseCleanup(unittest.TestCase):
 
 
 class BuildBinding(unittest.TestCase):
+    def test_source_pin_matches_module(self):
+        root = pathlib.Path(hup.__file__).resolve().parents[2]
+
+        if os.environ.get("LINT_MODE") != "staged":
+            self.assertEqual(
+                hup.SOURCE_SHA, hup.sha(root / "src/ngx_http_error_abuse_module.c")
+            )
+            return
+
+        def staged(path):
+            return subprocess.check_output(["git", "show", f":{path}"], cwd=root)
+
+        source = staged("src/ngx_http_error_abuse_module.c")
+        script = ast.parse(staged("ci/tools/test_runtime_hup.py"))
+        pins = [
+            node.value
+            for node in script.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "SOURCE_SHA"
+                for target in node.targets
+            )
+        ]
+        self.assertEqual(len(pins), 1)
+        self.assertEqual(ast.literal_eval(pins[0]), hashlib.sha256(source).hexdigest())
+
     def fixture(self, temp):
         tree = pathlib.Path(temp)
         (tree / "objs").mkdir()
@@ -802,6 +831,19 @@ class BuildBinding(unittest.TestCase):
                 mock.patch.object(hup, "CORE_SHA", core_sha),
                 mock.patch.object(hup.subprocess, "run") as run,
                 self.assertRaisesRegex(AssertionError, "manifest digest"),
+            ):
+                bind_build(binary, module, source)
+            run.assert_not_called()
+
+    def test_changed_source_is_rejected_before_execution(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, binary, module, source, _, _ = self.fixture(temp)
+            admitted = hup.sha(source)
+            source.write_bytes(b"changed source")
+            with (
+                mock.patch.object(hup, "SOURCE_SHA", admitted),
+                mock.patch.object(hup.subprocess, "run") as run,
+                self.assertRaisesRegex(AssertionError, "source differs from admission"),
             ):
                 bind_build(binary, module, source)
             run.assert_not_called()

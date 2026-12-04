@@ -5,7 +5,7 @@
 #   flawfinder  gate at >=4   (below 4 is risky-API grep noise; gating on it
 #                              trains everyone to --no-verify)
 #   semgrep     gate at >=WARNING with p/c + p/security-audit
-# plus cppcheck, which CI does not run and which is cheap enough locally.
+# Local-only additions: cppcheck (CI does not run it) and the HUP source pin.
 #
 # If a threshold moves in that workflow, move it here in the SAME commit --
 # otherwise local-green stops predicting remote-green, which is the only
@@ -31,6 +31,17 @@ mapfile -t FILES < <(lint_files '^src/.*\.[ch]$' "$@")
 
 echo "lint-c: ${#FILES[@]} file(s)"
 rc=0
+
+for file in "${FILES[@]}"; do
+    if [ "$file" = "src/ngx_http_error_abuse_module.c" ]; then
+        need python3 "install Python 3"
+        say "HUP source admission pin"
+        PYTHONPATH=ci/tools python3 -m unittest -q \
+            test_redis_hup_controls.BuildBinding.test_source_pin_matches_module \
+            || rc=1
+        break
+    fi
+done
 
 need flawfinder "apt-get install flawfinder"
 say "flawfinder (gate >=4)"
