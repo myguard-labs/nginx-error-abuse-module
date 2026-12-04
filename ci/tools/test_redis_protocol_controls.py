@@ -80,7 +80,9 @@ from test_runtime_protocol import (
     record_scenario,
     record_split_frames,
     record_states,
+    reset_cases,
     script_states,
+    truncate_complete,
     truncate_frames,
     truncate_prefix,
     truncate_settlement,
@@ -5390,6 +5392,61 @@ class CoalescedControls(unittest.TestCase):
 
 
 class TruncateEofControls(unittest.TestCase):
+    def test_reuse_shutdown_rejects_late_old_callback(self):
+        old = row("callback", gen=1, slot=1, kind=0)
+        new = row("callback", gen=2, slot=1, kind=1, payload=b"a" * 40)
+        captured = old + new
+        protocol.truncate_reuse_shutdown(captured, captured)
+        with self.assertRaisesRegex(AssertionError, "callback changed after reconnect"):
+            protocol.truncate_reuse_shutdown(captured + old, captured)
+
+    def test_reset_matrix_kind_dispatch_rejects_empty_selection(self):
+        for kind, expected in (("get-bulk", 0), ("get-nil", 3)):
+            stderr = io.StringIO()
+            with (
+                self.subTest(kind=kind),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "protocol",
+                        "--nginx-binary",
+                        "/binary",
+                        "--module",
+                        "/module",
+                        "--root",
+                        "/case",
+                        "--family",
+                        "truncate",
+                        "--case",
+                        "rst-matrix",
+                        "--kind",
+                        kind,
+                    ],
+                ),
+                mock.patch.object(protocol, "test_truncate_eof") as fixture,
+                contextlib.redirect_stderr(stderr),
+            ):
+                if expected:
+                    protocol_main()
+                    self.assertEqual(fixture.call_count, expected)
+                else:
+                    with self.assertRaises(SystemExit) as stopped:
+                        protocol_main()
+                    self.assertEqual(stopped.exception.code, 2)
+                    self.assertIn(
+                        "RESET matrix kind has no selected cases", stderr.getvalue()
+                    )
+                    fixture.assert_not_called()
+
+    def test_reset_cases_cover_each_complete_boundary_and_prefix(self):
+        frames = dict(truncate_frames())
+        self.assertEqual(len(reset_cases()), 12)
+        self.assertEqual(len(set(reset_cases())), 12)
+        for kind, split in reset_cases():
+            with self.subTest(kind=kind, split=split):
+                self.assertIn(split, (0, 1, len(frames[kind])))
+
     def test_script_two_baseline_requires_slot_one_callback_and_reader(self):
         check, _ = scripts(
             pathlib.Path(__file__).resolve().parents[2]
@@ -5487,6 +5544,26 @@ class TruncateEofControls(unittest.TestCase):
                             )
                     self.assertIsNone(truncate_prefix(valid, base, wire, 0, kind))
 
+    def test_reset_complete_requires_callback_and_reader(self):
+        wire = dict(truncate_frames())["script-1"]
+        callback = row("callback", slot=1, kind=1)
+        reader = reader_row(
+            "read", length=len(wire), pos=len(wire), bytes=wire[-32:].hex()
+        )
+        base = {"length": 0, "pos": 0, "bytes": ""}
+        self.assertEqual(
+            truncate_complete(callback + reader, base, wire, "script-1"),
+            states(reader)[0],
+        )
+        for altered in (
+            reader,
+            callback,
+            callback.replace("kind=1", "kind=0") + reader,
+            callback + reader.replace(f"pos={len(wire)}", "pos=1"),
+        ):
+            with self.subTest(altered=altered):
+                self.assertIsNone(truncate_complete(altered, base, wire, "script-1"))
+
     def test_old_generation_callback_fd_reference_and_timer_controls(self):
         callback = row("callback", slot=1, kind=0, called=1, outstanding=1) + row(
             "callback", slot=2, kind=0, called=2, outstanding=0
@@ -5522,6 +5599,7 @@ class TruncateEofControls(unittest.TestCase):
             + callback
             + completions
             + cleanup
+            + "EA_BREAK disconnect status=-1 error=3 text=Server closed the connection\n"
             + "event timer add: 0: 1000:2000\n"
             + "EA_SCRIPT settled tokens=0 parked=0\n"
             + drained
@@ -5535,6 +5613,20 @@ class TruncateEofControls(unittest.TestCase):
             [("script", "1", 0, 0), ("script", "2", 0, 0)],
         )
         variants = (
+            (log.replace("error=3", "error=1"), before, after, "RST is not EOF"),
+            (log.replace("error=3", "error=6"), before, after, "timeout is not EOF"),
+            (
+                log.replace("Server closed the connection", "Broken pipe"),
+                before,
+                after,
+                "EOF text",
+            ),
+            (
+                log.replace("EA_BREAK disconnect", "EA_BREAK absent"),
+                before,
+                after,
+                "cause missing",
+            ),
             (log + row("callback", slot=2, kind=0), before, after, "FIFO"),
             (log.replace("null=1", "null=0", 1), before, after, "completion"),
             (log.replace("queue id=2", "queue id=1"), before, after, "queue identity"),
@@ -5574,6 +5666,24 @@ class TruncateEofControls(unittest.TestCase):
         for altered, old, new, label in variants:
             with self.subTest(label=label), self.assertRaises(AssertionError):
                 truncate_settlement(altered, "script-1", "socket:[old]", old, new, 1)
+
+        reset = log.replace("error=3", "error=1").replace(
+            "Server closed the connection", "Connection reset by peer"
+        )
+        truncate_settlement(reset, "script-1", "socket:[old]", before, after, 1, "rst")
+        for altered in (
+            log,
+            reset.replace("error=1", "error=6"),
+            reset.replace("Connection reset by peer", "Broken pipe"),
+            reset + "EA_BREAK disconnect status=-1 error=1 text=duplicate\n",
+        ):
+            with (
+                self.subTest(reset=altered),
+                self.assertRaisesRegex(AssertionError, "disconnect cause"),
+            ):
+                truncate_settlement(
+                    altered, "script-1", "socket:[old]", before, after, 1, "rst"
+                )
 
         saved = truncate_settlement(log, "script-1", "socket:[old]", before, after, 1)
         shutdown = log + "event timer del: 0: 2000\n"

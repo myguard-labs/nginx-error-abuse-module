@@ -22,6 +22,7 @@ import re
 import select
 import signal
 import socket
+import struct
 import sys
 import threading
 import time
@@ -7380,12 +7381,22 @@ def truncate_frames():
     return frames
 
 
-class TruncatePeer(RecordPeer):
-    """One exact command generation, then an acknowledged peer write EOF."""
+def reset_cases():
+    frames = dict(truncate_frames())
+    return [
+        (kind, split)
+        for kind in ("script-1", "script-2", "get-nil", "record-two-unarmed")
+        for split in (0, 1, len(frames[kind]))
+    ]
 
-    def __init__(self, check, record, kind, wire, split):
+
+class TruncatePeer(RecordPeer):
+    """One exact generation, then an acknowledged EOF or SO_LINGER reset."""
+
+    def __init__(self, check, record, kind, wire, split, break_kind="eof"):
         super().__init__(check, record, 10, ack_timeout=3.0)
         self.kind, self.wire, self.split = kind, wire, split
+        self.break_kind = break_kind
         self.target = threading.Event()
         self.release = threading.Event()
         self.sent = threading.Event()
@@ -7433,15 +7444,88 @@ class TruncatePeer(RecordPeer):
         stream.flush()
         with self.condition:
             connection = next(iter(self.connections))
-        connection.shutdown(socket.SHUT_WR)
-        if stream.read(1):
-            raise AssertionError("TRUNCATE unexpected old-generation command")
+        if self.break_kind == "rst":
+            connection.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+            if connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, 8
+            ) != struct.pack("ii", 1, 0):
+                raise AssertionError("RESET SO_LINGER was not armed")
+            stream.close()
+            connection.close()
+        else:
+            connection.shutdown(socket.SHUT_WR)
+            if stream.read(1):
+                raise AssertionError("TRUNCATE unexpected old-generation command")
         self.notify(self.closed)
 
     def stop(self):
         self.release.set()
         self.close_write.set()
         super().stop()
+
+
+class TruncateReconnectPeer(TruncatePeer):
+    """Break the first connection, then require exact commands on the second."""
+
+    def __init__(self, check, record, kind, wire, split, break_kind):
+        super().__init__(check, record, kind, wire, split, break_kind)
+        self.primed_again = threading.Event()
+        self.get_again = threading.Event()
+        self.record_again = threading.Event()
+
+    def start(self):
+        super().start()
+
+        def allow_two(request, _address):
+            with self.condition:
+                self.sessions += 1
+                if self.sessions > 2:
+                    self.error = AssertionError("TRUNCATE unexpected third generation")
+                    self.condition.notify_all()
+                    return False
+                self.connections.add(request)
+                self.condition.notify_all()
+                return True
+
+        self.server.verify_request = allow_two
+
+    def serve(self, stream):
+        with self.condition:
+            generation = self.sessions
+        if generation == 1:
+            super().serve(stream)
+            return
+        for script in self.expected_scripts:
+            command = read_command(stream)
+            if command != [b"SCRIPT", b"LOAD", script]:
+                raise AssertionError("TRUNCATE new SCRIPT command vector")
+            self.history.append(command)
+            stream.write(b"$40\r\n" + digest(script) + b"\r\n")
+            stream.flush()
+        self.notify(self.primed_again)
+        command = read_command(stream)
+        if command != [
+            b"EVALSHA",
+            digest(self.expected_scripts[0]),
+            b"1",
+            block_key("truncate-reuse-get"),
+        ]:
+            raise AssertionError("TRUNCATE new GET command vector")
+        self.history.append(command)
+        stream.write(b"$-1\r\n")
+        stream.flush()
+        self.notify(self.get_again)
+        command = read_record_command(stream)
+        self.record_vector(command, RecordReply("truncate-reuse-record", b"", 0, 0, 4))
+        self.record_vectors.append(command)
+        self.history.append(command)
+        stream.write(integer_reply(0, 1, 0, 0))
+        stream.flush()
+        self.notify(self.record_again)
+        if stream.read(1):
+            raise AssertionError("TRUNCATE new generation sent extra command")
 
 
 def truncate_prefix(log, base, wire, split, kind):
@@ -7479,6 +7563,29 @@ def truncate_prefix(log, base, wire, split, kind):
         ):
             return row
     return None
+
+
+def truncate_complete(log, base, wire, kind):
+    """Require the target callback and a complete native reader frame."""
+    expected_kind = (
+        1 if kind.startswith("script-") else 4 if kind.startswith("get-") else 2
+    )
+    target = "script" if kind.startswith("script-") else kind.split("-", 1)[0]
+    callbacks = coalesced_callbacks(log)
+    if not callbacks or callbacks[-1][0] != target or callbacks[-1][2] != expected_kind:
+        return None
+    return next(
+        (
+            row
+            for row in states(log)
+            if row["where"] == "read"
+            and row["length"] == base["length"] + len(wire)
+            and row["pos"] == base["pos"] + len(wire)
+            and row["task"] == 0
+            and row["bytes"] == (bytes.fromhex(base["bytes"]) + wire)[-32:].hex()
+        ),
+        None,
+    )
 
 
 def truncate_script_two_baseline(log, check):
@@ -7533,21 +7640,26 @@ def truncate_script_two_baseline(log, check):
     return reader
 
 
-def truncate_settlement(log, kind, old_inode, before_fds, after_fds, split):
-    """Bind EOF settlement, cleanup and reconnect timer to the old generation."""
+def truncate_settlement(
+    log, kind, old_inode, before_fds, after_fds, split, break_kind="eof"
+):
+    """Bind broken-generation settlement, cleanup and reconnect timer."""
+    complete_frame = split == len(dict(truncate_frames())[kind])
     callbacks = coalesced_callbacks(log)
     if kind == "script-1":
-        expected = [("script", "1", 0, 0), ("script", "2", 0, 0)]
+        expected = [("script", "1", int(complete_frame), 0), ("script", "2", 0, 0)]
     elif kind == "script-2":
-        expected = [("script", "1", 1, 0), ("script", "2", 0, 0)]
+        expected = [("script", "1", 1, 0), ("script", "2", int(complete_frame), 0)]
     else:
         expected = [("script", "1", 1, 0), ("script", "2", 1, 0)]
         if kind.startswith("record-"):
-            expected.append(("record", "1", 0, 1))
+            expected.append(
+                ("record", "1", 2 if complete_frame else 0, 0 if complete_frame else 1)
+            )
         else:
             get = [row for row in callbacks if row[0] == "get"]
-            if len(get) != 1 or get[0][2:] != (0, 1):
-                raise AssertionError("TRUNCATE GET NULL callback identity")
+            if len(get) != 1 or get[0][2:] != ((4, 0) if complete_frame else (0, 1)):
+                raise AssertionError("TRUNCATE GET callback identity")
             expected.append(get[0])
     if callbacks != expected:
         raise AssertionError("TRUNCATE old-generation FIFO NULL settlement")
@@ -7566,7 +7678,18 @@ def truncate_settlement(log, kind, old_inode, before_fds, after_fds, split):
     ):
         raise AssertionError("TRUNCATE command completion identity/count")
     if deadline_expiries(log):
-        raise AssertionError("TRUNCATE EOF credited to command timeout")
+        raise AssertionError("TRUNCATE break credited to command timeout")
+    breaks = re.findall(
+        r"EA_BREAK disconnect status=(-?\d+) error=(\d+) text=([^\n]*)", log
+    )
+    expected_error = 1 if break_kind == "rst" else 3
+    expected_text = (
+        "Connection reset by peer"
+        if break_kind == "rst"
+        else "Server closed the connection"
+    )
+    if breaks != [("-1", str(expected_error), expected_text)]:
+        raise AssertionError("TRUNCATE RST/EOF disconnect cause drift")
     cleanup = [row for row in script_states(log) if row["where"] == "cleanup"]
     if (
         len(cleanup) != 1
@@ -7634,15 +7757,40 @@ def truncate_shutdown(log, saved):
         raise AssertionError("TRUNCATE reconnect timer deletion drift")
 
 
-def test_truncate_eof(binary, module, root, port, kind, split):
+def truncate_reuse_shutdown(log, saved_log):
+    old_callbacks = [
+        row
+        for row in script_states(log)
+        if row["where"] == "callback" and row["gen"] == 1
+    ]
+    saved_old_callbacks = [
+        row
+        for row in script_states(saved_log)
+        if row["where"] == "callback" and row["gen"] == 1
+    ]
+    if (
+        coalesced_callbacks(log) != coalesced_callbacks(saved_log)
+        or old_callbacks != saved_old_callbacks
+    ):
+        raise AssertionError("TRUNCATE callback changed after reconnect")
+
+
+def test_truncate_eof(
+    binary, module, root, port, kind, split, break_kind="eof", reuse=False
+):
     check, record = scripts(
         pathlib.Path(__file__).resolve().parents[2]
         / "src/ngx_http_error_abuse_module.c"
     )
     frame = dict(truncate_frames()).get(kind)
-    if frame is None or not 0 <= split < len(frame):
+    if (
+        frame is None
+        or not 0 <= split <= len(frame)
+        or (break_kind == "eof" and split == len(frame))
+    ):
         raise AssertionError("TRUNCATE invalid frame/split")
-    peer = TruncatePeer(check, record, kind, frame, split)
+    peer_type = TruncateReconnectPeer if reuse else TruncatePeer
+    peer = peer_type(check, record, kind, frame, split, break_kind)
     peer.start()
     nginx = Nginx(binary, module, root, port, "", False, peer.port)
     client = None
@@ -7721,17 +7869,31 @@ http {{
         peer.release.set()
         peer.wait(peer.sent, "TRUNCATE prefix write", 0.5)
         prefix = None
-        if split:
+        if split == len(frame):
+            prefix = wait_until(
+                lambda: truncate_complete(log()[offset:], base, frame, kind),
+                "RESET complete target callback and reader missing",
+                peer,
+                0.5,
+            )
+        elif split:
             prefix = wait_until(
                 lambda: truncate_prefix(log()[offset:], base, frame, split, kind),
                 "TRUNCATE native consumed prefix missing",
                 peer,
                 0.5,
             )
-        if coalesced_callbacks(log()[offset:]):
+        if split < len(frame) and coalesced_callbacks(log()[offset:]):
             raise AssertionError("TRUNCATE callback preceded EOF")
-        if client is not None and select.select([client], [], [], 0)[0]:
+        if (
+            client is not None
+            and split < len(frame)
+            and select.select([client], [], [], 0)[0]
+        ):
             raise AssertionError("TRUNCATE GET completed before EOF")
+        if client is not None and split == len(frame):
+            coalesced_http(client, CoalescedFrame("get", "truncate-get", frame))
+            client = None
         peer.close_write.set()
         peer.wait(peer.closed, "TRUNCATE old socket close", 0.7)
         if client is not None:
@@ -7752,7 +7914,7 @@ http {{
         )
         final = log()
         evidence = truncate_settlement(
-            final, kind, old_inode, before_fds, after_fds, split
+            final, kind, old_inode, before_fds, after_fds, split, break_kind
         )
         if settled != script_states(final)[-1]:
             raise AssertionError("TRUNCATE old state changed after drain")
@@ -7764,7 +7926,7 @@ http {{
             assert_one_completion(
                 (root / "access.log").read_text().splitlines(), "truncate-record", "404"
             )
-        if peer.sessions != 1:
+        if not reuse and peer.sessions != 1:
             raise AssertionError("TRUNCATE unexpected reconnect before capture")
         peer.check()
         (root / "truncate-evidence.json").write_text(
@@ -7772,6 +7934,7 @@ http {{
                 {
                     "kind": kind,
                     "split": split,
+                    "break_kind": break_kind,
                     "wire_hex": frame.hex(),
                     "prefix": prefix,
                     "before_fds": before_fds,
@@ -7786,6 +7949,124 @@ http {{
             )
             + "\n"
         )
+        if reuse:
+            old_log = final
+            old_callbacks = coalesced_callbacks(old_log)
+            old_completions = deadline_rows(old_log, "complete")
+            old_script_callbacks = [
+                row
+                for row in script_states(old_log)
+                if row["where"] == "callback" and row["gen"] == 1
+            ]
+            peer.wait(peer.primed_again, "TRUNCATE new SCRIPT vectors", 2.5)
+            wait_until(
+                lambda: (
+                    [
+                        row
+                        for row in script_states(log())
+                        if row["where"] == "post"
+                        and row["gen"] == 2
+                        and row["kind"] == 1
+                    ]
+                    if len(
+                        [
+                            row
+                            for row in script_states(log())
+                            if row["where"] == "post"
+                            and row["gen"] == 2
+                            and row["kind"] == 1
+                        ]
+                    )
+                    == 2
+                    else None
+                ),
+                "TRUNCATE new SCRIPT callbacks missing",
+                peer,
+                1.0,
+            )
+            if http_call(port, "/get.gif?client=truncate-reuse-get")[0] != 200:
+                raise AssertionError("TRUNCATE new GET failed")
+            peer.wait(peer.get_again, "TRUNCATE new GET vector")
+            if http_call(port, "/record.gif?client=truncate-reuse-record")[0] != 404:
+                raise AssertionError("TRUNCATE new record failed")
+            peer.wait(peer.record_again, "TRUNCATE new record vector")
+            wait_until(
+                lambda: next(
+                    (
+                        row
+                        for row in record_states(log())
+                        if row["gen"] == 2
+                        and row["where"] == "callback"
+                        and row["nulls"] == 0
+                    ),
+                    None,
+                ),
+                "TRUNCATE new record callback missing",
+                peer,
+                0.5,
+            )
+            new_log = log()
+            if (
+                peer.sessions != 2
+                or len(peer.history) != len(evidence["queues"]) + 4
+                or [
+                    row
+                    for row in script_states(new_log)
+                    if row["where"] == "callback" and row["gen"] == 1
+                ]
+                != old_script_callbacks
+                or coalesced_callbacks(new_log)[: len(old_callbacks)] != old_callbacks
+                or deadline_rows(new_log, "complete")[: len(old_completions)]
+                != old_completions
+            ):
+                raise AssertionError("TRUNCATE old callback changed new commands")
+            new_posts = [
+                row
+                for row in script_states(new_log)
+                if row["gen"] == 2 and row["where"] == "post"
+            ]
+            if (
+                [(row["slot"], row["kind"]) for row in new_posts] != [(1, 1), (2, 1)]
+                or new_posts[-1]["outstanding"] != 0
+                or (
+                    new_posts[-1]["ready"],
+                    new_posts[-1]["connected"],
+                    new_posts[-1]["timer"],
+                    new_posts[-1]["reconnect"],
+                )
+                != (1, 1, 1, 0)
+            ):
+                raise AssertionError("TRUNCATE new SCRIPT callback/timer drift")
+            if deadline_expiries(new_log):
+                raise AssertionError("TRUNCATE reconnect credited to command timeout")
+            timer = deadline_drip_reconnect_timer(new_log)
+            connected_fds = worker_fds(worker, port)
+            new_inode = deadline_redis_socket(worker, peer.port)
+            deadline_reconnected_fds(before_fds, old_inode, connected_fds, new_inode)
+            assert_completion(new_log[len(old_log) :])
+            for identity, status in (
+                ("truncate-reuse-get", "200"),
+                ("truncate-reuse-record", "404"),
+            ):
+                assert_one_completion(
+                    (root / "access.log").read_text().splitlines(), identity, status
+                )
+            (root / "reconnect-evidence.json").write_text(
+                json.dumps(
+                    {
+                        "sessions": peer.sessions,
+                        "vectors_hex": [
+                            [item.hex() for item in row] for row in peer.history
+                        ],
+                        "old_inode": old_inode,
+                        "new_inode": new_inode,
+                        "reconnect_timer": timer,
+                        "new_posts": new_posts,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
     finally:
         try:
             if client is not None:
@@ -7793,9 +8074,13 @@ http {{
             nginx.stop()
         finally:
             peer.stop()
-    truncate_shutdown(log(), evidence)
+    if reuse:
+        truncate_reuse_shutdown(log(), new_log)
+    else:
+        truncate_shutdown(log(), evidence)
     peer.check()
-    print(f"OK: TRUNCATE-EOF {kind} split={split}", flush=True)
+    suffix = "-REUSE" if reuse else ""
+    print(f"OK: TRUNCATE-{break_kind.upper()}{suffix} {kind} split={split}", flush=True)
 
 
 def main() -> None:
@@ -7832,16 +8117,32 @@ def main() -> None:
             "mixed-error",
             "eof",
             "matrix",
+            "rst",
+            "rst-matrix",
+            "reuse-eof",
+            "reuse-rst",
         ),
         required=True,
     )
     args = parser.parse_args()
     if args.family == "truncate":
-        if args.case not in ("eof", "matrix"):
+        if args.case not in (
+            "eof",
+            "matrix",
+            "rst",
+            "rst-matrix",
+            "reuse-eof",
+            "reuse-rst",
+        ):
             parser.error(f"case {args.case} is not valid for TRUNCATE")
-        if args.case == "eof":
+        if args.case in ("eof", "rst", "reuse-eof", "reuse-rst"):
             if args.kind is None or args.split is None:
-                parser.error("TRUNCATE eof requires --kind and --split")
+                parser.error("TRUNCATE single case requires --kind and --split")
+            if (
+                args.case in ("rst", "reuse-rst")
+                and (args.kind, args.split) not in reset_cases()
+            ):
+                parser.error("RESET requires a selected boundary or prefix")
             test_truncate_eof(
                 args.nginx_binary.resolve(),
                 args.module.resolve(),
@@ -7849,8 +8150,10 @@ def main() -> None:
                 args.port,
                 args.kind,
                 args.split,
+                "rst" if args.case in ("rst", "reuse-rst") else "eof",
+                args.case.startswith("reuse-"),
             )
-        else:
+        elif args.case == "matrix":
             if args.split is not None:
                 parser.error("TRUNCATE matrix selects every split")
             for name, wire in truncate_frames():
@@ -7865,9 +8168,27 @@ def main() -> None:
                         name,
                         split,
                     )
+        else:
+            if args.split is not None:
+                parser.error("RESET matrix selects its fixed split set")
+            cases = reset_cases()
+            if args.kind is not None and all(kind != args.kind for kind, _ in cases):
+                parser.error("RESET matrix kind has no selected cases")
+            for kind, split in cases:
+                if args.kind is not None and kind != args.kind:
+                    continue
+                test_truncate_eof(
+                    args.nginx_binary.resolve(),
+                    args.module.resolve(),
+                    args.root.resolve() / f"{kind}-{split}",
+                    args.port,
+                    kind,
+                    split,
+                    "rst",
+                )
         return
     if (
-        args.case in ("eof", "matrix")
+        args.case in ("eof", "matrix", "rst", "rst-matrix", "reuse-eof", "reuse-rst")
         or args.kind is not None
         or args.split is not None
     ):
