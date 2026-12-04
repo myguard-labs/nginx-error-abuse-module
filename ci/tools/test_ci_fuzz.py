@@ -2055,6 +2055,278 @@ def sanitizer_merge_execute(original_run, completed, *args, **kwargs):
     return result
 
 
+class _PidfdResume:
+    """Keep the delayed Q resume tied to its child until the timer has stopped."""
+
+    def __init__(self, process, delay):
+        self.fd = None
+        self.process = process
+        self.lock = threading.Lock()
+        self.signal_lock = threading.Lock()
+        self.reclaim_started = False
+        self.reaper_started = False
+        self.timer_reclaim_on_finish = False
+        self.reaper_done = threading.Event()
+        self.deferred_errors = []
+        self.callback_errors = []
+        self.callback_started = threading.Event()
+        self.callback_done = threading.Event()
+        self.timer_done = threading.Event()
+        self.timer_start_uncertain = True
+        self.timer_start_completed = False
+        self.timer_start_failed = False
+        try:
+            self.fd = os.pidfd_open(process.pid)
+            process._pipe_fixture_resume = self
+            self.timer = threading.Timer(delay, self._run_resume)
+            timer_run = getattr(self.timer, "run", None)
+            if timer_run is not None:
+                self.timer.run = lambda: self._run_timer(timer_run)
+            self.timer.daemon = False
+            self.timer.start()
+            self.timer_start_completed = True
+            self.timer_start_uncertain = False
+        except BaseException as startup_error:
+            if hasattr(self, "timer"):
+                self.timer_start_failed = True
+                try:
+                    # A launched thread may not yet make is_alive() true.
+                    # Cancel first so a late start cannot use a released pidfd.
+                    self.timer.cancel()
+                    cancelled = True
+                    self.timer_start_uncertain = False
+                except BaseException as cancel_error:  # noqa: BLE001 - retain uncertain owner
+                    startup_error.add_note(
+                        f"Q timer cancellation failed: {cancel_error!r}"
+                    )
+                    cancelled = False
+                try:
+                    started = self.timer.is_alive()
+                except BaseException as inspection_error:  # noqa: BLE001 - preserve uncertain owner
+                    startup_error.add_note(
+                        f"Q timer start state unavailable: {inspection_error!r}"
+                    )
+                    started = True
+                if started or not cancelled:
+                    try:
+                        self.defer_cleanup()
+                    except BaseException as reaper_error:
+                        if startup_error.__cause__ is not None:
+                            reaper_error = BaseExceptionGroup(
+                                "prior timer start cause and reaper failure",
+                                [startup_error.__cause__, reaper_error],
+                            )
+                        raise startup_error from reaper_error
+                    raise
+            fd, self.fd = self.fd, None
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except BaseException as close_error:
+                    raise startup_error from close_error
+            raise
+
+    def _run_resume(self):
+        self.callback_started.set()
+        try:
+            self._resume()
+        finally:
+            self.callback_done.set()
+
+    def _run_timer(self, timer_run):
+        try:
+            timer_run()
+        finally:
+            self.timer_done.set()
+            with self.lock:
+                reclaim = self.timer_reclaim_on_finish
+            if reclaim:
+                self._finish_reclaim()
+
+    def _resume(self):
+        with self.signal_lock:
+            if self.fd is None:
+                return
+            try:
+                signal.pidfd_send_signal(self.fd, signal.SIGCONT)
+            except ProcessLookupError:
+                # The pidfd target exited before the delayed resume.
+                pass
+            except BaseException as error:  # noqa: BLE001 - report on the owner thread
+                self.callback_errors.append(error)
+
+    def defer_cleanup(self):
+        """Transfer an unsettled timer's child to a reaper that keeps the adopter alive."""
+        try:
+            with self.lock:
+                if self.reaper_started:
+                    return
+                self.reaper_started = True
+            reaper = threading.Thread(target=self._reclaim_after_timer, daemon=False)
+            reaper.start()
+        except BaseException as error:
+            self.deferred_errors.append(error)
+            # A failed transfer still owns the child. Bound the fallback so
+            # the adopter can reach its own hard termination path.
+            fallback_error = None
+            try:
+                self._reclaim_after_timer(deadline=time.monotonic() + 5)
+            except BaseException as pending:  # noqa: BLE001 - retain interrupted fallback
+                self.deferred_errors.append(pending)
+                if not isinstance(pending, TimeoutError):
+                    fallback_error = pending
+            finally:
+                with self.lock:
+                    self.timer_reclaim_on_finish = not self.reclaim_started
+                    settled = self.timer_reclaim_on_finish and self.timer_done.is_set()
+                if settled:
+                    self._finish_reclaim()
+            if fallback_error is not None:
+                raise error from fallback_error
+            raise
+
+    def _reclaim_after_timer(self, *, deadline=None):
+        # A canceled timer can finish without ever calling _resume.
+        cancelled = False
+        while True:
+            if not cancelled:
+                try:
+                    self.timer.cancel()
+                    cancelled = True
+                except BaseException as error:  # noqa: BLE001 - retain uncertain owner
+                    self.deferred_errors.append(error)
+            remaining = 5 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Q resume fallback could not settle callback")
+            try:
+                self.timer.join(timeout=min(5, remaining))
+            except BaseException as error:  # noqa: BLE001 - keep ownership on uncertainty
+                self.deferred_errors.append(error)
+            try:
+                alive = self.timer.is_alive()
+            except BaseException as error:  # noqa: BLE001 - keep ownership on uncertainty
+                self.deferred_errors.append(error)
+                alive = True
+            timer_settled = self.timer_done.is_set() or (
+                self.timer_start_failed
+                and not self.timer_start_completed
+                and cancelled
+                and not alive
+                and getattr(self.timer, "ident", None) is None
+            )
+            if (
+                not alive
+                and timer_settled
+                and (cancelled or not self.timer_start_uncertain)
+            ):
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Q resume fallback could not settle callback")
+            try:
+                time.sleep(
+                    0.05
+                    if deadline is None
+                    else min(0.05, max(0, deadline - time.monotonic()))
+                )
+            except BaseException as error:  # noqa: BLE001 - retain cleanup ownership
+                self.deferred_errors.append(error)
+        self._finish_reclaim()
+
+    def _finish_reclaim(self):
+        with self.lock:
+            if self.reclaim_started:
+                return
+            self.reclaim_started = True
+        self.deferred_errors.extend(self.callback_errors)
+        self._reclaim()
+        self.reaper_done.set()
+
+    def _reclaim(self):
+        try:
+            if self.process.returncode is None:
+                # The callback has settled; verify the reserved child before
+                # stopping its owned fixture group and adopted leaf.
+                os.waitid(
+                    os.P_PID,
+                    self.process.pid,
+                    os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                )
+                if (
+                    os.getpgid(self.process.pid) == self.process.pid
+                    and os.getsid(self.process.pid) == self.process.pid
+                ):
+                    os.killpg(self.process.pid, signal.SIGKILL)
+        except (ChildProcessError, ProcessLookupError):
+            pass
+        except BaseException as error:  # noqa: BLE001 - retain deferred diagnostics
+            self.deferred_errors.append(error)
+        try:
+            if self.process.returncode is None:
+                self.process.kill()
+        except BaseException as error:  # noqa: BLE001 - retain deferred diagnostics
+            self.deferred_errors.append(error)
+        try:
+            self.process.wait(timeout=5)
+        except BaseException as error:  # noqa: BLE001 - retain deferred diagnostics
+            self.deferred_errors.append(error)
+        with self.signal_lock:
+            fd, self.fd = self.fd, None
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except BaseException as error:  # noqa: BLE001 - retain deferred diagnostics
+                    self.deferred_errors.append(error)
+
+    def quiesce(self):
+        if self.fd is None:
+            return
+        if self.reaper_started:
+            raise TimeoutError("Q resume child reclamation has not finished")
+        errors = []
+        try:
+            self.timer.cancel()
+        except BaseException as error:  # noqa: BLE001 - still join the callback
+            errors.append(error)
+        try:
+            self.timer.join(timeout=5)
+        except BaseException as error:  # noqa: BLE001 - inspect callback liveness
+            errors.append(error)
+            join_uncertain = True
+        else:
+            join_uncertain = False
+        try:
+            alive = self.timer.is_alive()
+        except BaseException as error:  # noqa: BLE001 - ownership remains uncertain
+            errors.append(error)
+            alive = True
+        timer_pending = not self.timer_done.is_set()
+        if alive or join_uncertain or timer_pending:
+            errors.append(
+                TimeoutError("Q resume callback did not stop before child cleanup")
+            )
+            raise BaseExceptionGroup("Q resume callback still owns child", errors)
+        with self.signal_lock, self.lock:
+            if self.reaper_started:
+                raise TimeoutError("Q resume child reclamation has not finished")
+            if self.fd is None:
+                errors.extend(self.callback_errors)
+                if len(errors) == 1:
+                    raise errors[0]
+                if errors:
+                    raise BaseExceptionGroup("Q resume cleanup failed", errors)
+                return
+            fd, self.fd = self.fd, None
+            try:
+                os.close(fd)
+            except BaseException as error:  # noqa: BLE001 - retain cleanup diagnostics
+                errors.append(error)
+        errors.extend(self.callback_errors)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup("Q resume cleanup failed", errors)
+
+
 class MergeTimeoutObserverTests(unittest.TestCase):
     def identity_fixture(self, root, pid=123, *, start="7", name="python3.13"):
         directory = root / str(pid)
@@ -2301,7 +2573,12 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 self.assertFalse(ready.exists())
 
     @staticmethod
-    def finish_pipe_fixture(process, *, startup_error=None, q_refusal=False):
+    def finish_pipe_fixture(
+        process, *, startup_error=None, q_refusal=False, resume=None
+    ):
+        if resume is None:
+            resume = process.__dict__.get("_pipe_fixture_resume")
+
         def signal_owned_group(sig):
             if process.returncode is not None:
                 return False
@@ -2319,6 +2596,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 return False
             return True
 
+        quiescing = False
         try:
             if startup_error is not None:
                 raise startup_error
@@ -2326,6 +2604,10 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 output, stderr = MergeTimeoutObserverTests.wait_pipe_fixture_q_ack(
                     process
                 )
+                if resume is not None:
+                    quiescing = True
+                    resume.quiesce()
+                    quiescing = False
                 try:
                     # The refusal clock begins only after the actual Q read.
                     process.communicate(timeout=5)
@@ -2335,12 +2617,49 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                     raise
             else:
                 process.communicate(b"Q", timeout=5)
+                if resume is not None:
+                    quiescing = True
+                    resume.quiesce()
+                    quiescing = False
         except BaseException as expired:
+            resume_error = None
+            if resume is not None and quiescing and resume.fd is not None:
+                try:
+                    resume.defer_cleanup()
+                except BaseException as transfer_error:
+                    if expired.__cause__ is not None:
+                        transfer_error = BaseExceptionGroup(
+                            "prior primary cause and reaper startup failure",
+                            [expired.__cause__, transfer_error],
+                        )
+                    raise expired from transfer_error
+                raise
+            if resume is not None and not quiescing:
+                try:
+                    resume.quiesce()
+                except BaseException as error:
+                    if resume.fd is not None:
+                        # A started callback still owns the handle. Reaping now
+                        # would release the child's PID before that callback ends.
+                        try:
+                            resume.defer_cleanup()
+                        except BaseException as transfer_error:  # noqa: BLE001 - retain active failure
+                            error = BaseExceptionGroup(
+                                "pending Q callback and reaper startup failure",
+                                [error, transfer_error],
+                            )
+                        if expired.__cause__ is not None:
+                            error = BaseExceptionGroup(
+                                "prior primary cause and pending Q callback",
+                                [expired.__cause__, error],
+                            )
+                        raise expired from error
+                    resume_error = error
             try:
                 try:
-                    if signal_owned_group(signal.SIGTERM):
-                        grace_error = None
-                        try:
+                    grace_error = None
+                    try:
+                        if signal_owned_group(signal.SIGTERM):
                             deadline = time.monotonic() + 5
                             while (
                                 os.waitid(
@@ -2353,31 +2672,86 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                                 if time.monotonic() >= deadline:
                                     break
                                 time.sleep(0.01)
-                        except BaseException as error:
-                            grace_error = error
+                    except BaseException as error:
+                        grace_error = error
+                        raise
+                    finally:
+                        # Arm escalation before TERM, including interruptions
+                        # before grace entry. Recheck ownership before signaling.
+                        try:
+                            signal_owned_group(signal.SIGKILL)
+                        except BaseException as escalation_error:
+                            if grace_error is not None:
+                                # Re-raising grace changes its context to
+                                # escalation; retain the earlier primary too.
+                                escalation_error.__context__ = grace_error.__context__
+                                raise grace_error from escalation_error
                             raise
-                        finally:
-                            # An interruption must not strand pipe-holding
-                            # children. Escalate before releasing the group ID.
-                            try:
-                                signal_owned_group(signal.SIGKILL)
-                            except BaseException as escalation_error:
-                                if grace_error is not None:
-                                    # Re-raising grace changes its context to
-                                    # escalation; retain the earlier primary too.
-                                    escalation_error.__context__ = (
-                                        grace_error.__context__
-                                    )
-                                    raise grace_error from escalation_error
-                                raise
                 finally:
                     # Popen.kill checks its child status before signaling. This
                     # also handles a child that moved out of the owned group.
-                    if process.returncode is None:
-                        process.kill()
-                    process.wait(timeout=5)
+                    pending_error = sys.exc_info()[1]
+                    kill_error = None
+                    try:
+                        if process.returncode is None:
+                            process.kill()
+                    except BaseException as error:
+                        kill_error = error
+                        raise
+                    finally:
+                        try:
+                            process.wait(timeout=5)
+                        except BaseException as wait_error:
+                            if kill_error is not None:
+                                wait_error.__context__ = pending_error
+                                cause = wait_error
+                                if kill_error.__cause__ is not None:
+                                    cause = BaseExceptionGroup(
+                                        "prior kill cause and bounded reap failure",
+                                        [kill_error.__cause__, wait_error],
+                                    )
+                                raise kill_error from cause
+                            if (
+                                pending_error is not None
+                                and pending_error is not expired
+                            ):
+                                wait_error.__context__ = pending_error.__context__
+                                cause = wait_error
+                                if pending_error.__cause__ is not None:
+                                    cause = BaseExceptionGroup(
+                                        "prior escalation cause and bounded reap failure",
+                                        [pending_error.__cause__, wait_error],
+                                    )
+                                raise pending_error from cause
+                            raise
             except Exception as cleanup_error:
+                causes = []
+                if expired.__cause__ is not None:
+                    causes.append(expired.__cause__)
+                if resume_error is not None:
+                    causes.append(resume_error)
+                causes.append(cleanup_error)
+                if len(causes) > 1:
+                    raise expired from BaseExceptionGroup(
+                        "prior primary cause and fixture cleanup failures", causes
+                    )
                 raise expired from cleanup_error
+            except BaseException as cleanup_error:
+                if resume_error is not None:
+                    causes = [expired, resume_error]
+                    if cleanup_error.__cause__ is not None:
+                        causes.append(cleanup_error.__cause__)
+                    raise cleanup_error from BaseExceptionGroup(
+                        "prior primary and resume failure", causes
+                    )
+                raise
+            if resume_error is not None:
+                if expired.__cause__ is not None:
+                    resume_error = BaseExceptionGroup(
+                        "prior primary cause and Q resume cleanup failure",
+                        [expired.__cause__, resume_error],
+                    )
+                raise expired from resume_error
             raise
         finally:
             # An explicit lifetime avoids Popen.__exit__'s unbounded wait if a
@@ -2510,7 +2884,13 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                             ),
                         )
                 elif mode in ("gone", "signal-error"):
-                    kill.assert_called_once_with(123, signal.SIGTERM)
+                    self.assertEqual(
+                        kill.call_args_list,
+                        [
+                            mock.call(123, signal.SIGTERM),
+                            mock.call(123, signal.SIGKILL),
+                        ],
+                    )
                 else:
                     kill.assert_not_called()
                 self.assertEqual(sleep.call_count, int(mode == "term-timeout"))
@@ -2529,6 +2909,97 @@ class MergeTimeoutObserverTests(unittest.TestCase):
             for site in ("waitid", "sleep", "deadline-clock", "loop-clock")
             for kind in (TimeoutError, KeyboardInterrupt, SystemExit)
         ] + [("none", None)]
+        self.check_pipe_fixture_cleanup_interruptions(interruptions)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux owned child cleanup")
+    def test_pipe_fixture_interrupted_direct_kill_still_waits_and_keeps_errors(self):
+        def check_case(kind, wait_fails):
+            with self.subTest(kind=kind, wait_fails=wait_fails):
+                primary = subprocess.TimeoutExpired("primary", 5)
+                kill_error = kind("direct kill interrupted")
+                wait_error = subprocess.TimeoutExpired("bounded wait", 5)
+                process = mock.Mock(pid=123, returncode=None)
+                process.communicate.side_effect = primary
+                process.kill.side_effect = kill_error
+                if wait_fails:
+                    process.wait.side_effect = wait_error
+                events = []
+
+                def interrupted_kill():
+                    events.append("kill")
+                    raise kill_error
+
+                process.kill.side_effect = interrupted_kill
+
+                def bounded_wait(*, timeout):
+                    self.assertEqual(timeout, 5)
+                    events.append("wait")
+                    if wait_fails:
+                        raise wait_error
+
+                process.wait.side_effect = bounded_wait
+                with (
+                    mock.patch.object(os, "waitid", return_value=None),
+                    mock.patch.object(os, "getpgid", return_value=123),
+                    mock.patch.object(os, "getsid", return_value=123),
+                    mock.patch.object(os, "killpg"),
+                    mock.patch.object(time, "monotonic", side_effect=[0, 5]),
+                    self.assertRaises(BaseException) as raised,
+                ):
+                    self.finish_pipe_fixture(process)
+                self.assertEqual(events, ["kill", "wait"])
+                self.assertIs(
+                    raised.exception, primary if kind is OSError else kill_error
+                )
+                rendered = "".join(traceback.format_exception(raised.exception))
+                self.assertIn("direct kill interrupted", rendered)
+                if wait_fails:
+                    self.assertIn("bounded wait", rendered)
+                process.wait.assert_called_once_with(timeout=5)
+
+        for kind in (OSError, KeyboardInterrupt, SystemExit):
+            for wait_fails in (False, True):
+                check_case(kind, wait_fails)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux owned child cleanup")
+    def test_pipe_fixture_final_wait_keeps_escalation_error(self):
+        primary = subprocess.TimeoutExpired("primary", 5)
+        grace = KeyboardInterrupt("grace interrupted")
+        escalation = PermissionError("group escalation denied")
+        wait_error = subprocess.TimeoutExpired("final wait", 5)
+        process = mock.Mock(pid=123, returncode=None)
+        process.communicate.side_effect = primary
+        process.wait.side_effect = wait_error
+
+        def signal_group(_pid, sig):
+            if sig == signal.SIGKILL:
+                raise escalation
+
+        with (
+            mock.patch.object(os, "waitid", side_effect=[None, grace, None]),
+            mock.patch.object(os, "getpgid", return_value=123),
+            mock.patch.object(os, "getsid", return_value=123),
+            mock.patch.object(os, "killpg", side_effect=signal_group),
+            mock.patch.object(time, "monotonic", return_value=0),
+            self.assertRaises(KeyboardInterrupt) as raised,
+        ):
+            self.finish_pipe_fixture(process)
+        self.assertIs(raised.exception, grace)
+        self.assertIsInstance(grace.__cause__, BaseExceptionGroup)
+        self.assertEqual(grace.__cause__.exceptions, (escalation, wait_error))
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=5)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux nonreaping fixture cleanup")
+    def test_pipe_fixture_cleanup_escalates_at_term_to_grace_boundary(self):
+        self.check_pipe_fixture_cleanup_interruptions(
+            [
+                ("term-entry", kind)
+                for kind in (TimeoutError, KeyboardInterrupt, SystemExit)
+            ]
+        )
+
+    def check_pipe_fixture_cleanup_interruptions(self, interruptions):
         for site, kind in interruptions:
             for primary_kind in (subprocess.TimeoutExpired, KeyboardInterrupt):
                 for escalation_kind in (None, PermissionError, KeyboardInterrupt):
@@ -2604,6 +3075,27 @@ class MergeTimeoutObserverTests(unittest.TestCase):
 
                         process.kill.side_effect = kill_leader
                         process.wait.side_effect = reap
+                        injected = []
+
+                        def interrupt_after_term(
+                            frame,
+                            event,
+                            _arg,
+                            events=events,
+                            interrupt=interrupt,
+                            injected=injected,
+                        ):
+                            if (
+                                event == "line"
+                                and frame.f_code is self.finish_pipe_fixture.__code__
+                                and events == [("group", signal.SIGTERM)]
+                            ):
+                                # First caller line after successful TERM: the
+                                # old implementation had not armed grace yet.
+                                injected.append(frame.f_lineno)
+                                raise interrupt
+                            return interrupt_after_term
+
                         expected = (
                             interrupt
                             if interrupt is not None
@@ -2623,7 +3115,15 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                             mock.patch.object(time, "sleep", side_effect=pause),
                             self.assertRaises(type(expected)) as raised,
                         ):
-                            self.finish_pipe_fixture(process)
+                            previous_trace = sys.gettrace()
+                            try:
+                                if site == "term-entry":
+                                    sys.settrace(interrupt_after_term)
+                                self.finish_pipe_fixture(process)
+                            finally:
+                                sys.settrace(previous_trace)
+                        if site == "term-entry":
+                            self.assertEqual(len(injected), 1)
                         self.assertEqual(
                             events,
                             [
@@ -2922,74 +3422,1481 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 for stream in (process.stdin, process.stdout, process.stderr):
                     stream.close.assert_called_once_with()
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_resume_joins_before_reap_and_keeps_callback_errors(self):
+        def check_mode(mode):
+            with self.subTest(mode=mode):
+                events = []
+                process = mock.Mock(pid=123, returncode=None)
+                primary = KeyboardInterrupt("ack interrupted")
+                started = threading.Event()
+                release = threading.Event()
+
+                class Timer:
+                    def __init__(self, _delay, callback):
+                        self.callback = callback
+                        self.thread = None
+
+                    def start(self):
+                        events.append("timer-start")
+                        if mode != "pending":
+                            self.thread = threading.Thread(target=self.run)
+                            self.thread.start()
+                            self.assert_started()
+
+                    def run(self):
+                        self.callback()
+
+                    def assert_started(self):
+                        assert started.wait(timeout=5)
+
+                    def cancel(self):
+                        events.append("cancel")
+
+                    def join(self, timeout):
+                        self_outer.assertEqual(timeout, 5)
+                        events.append("join")
+                        release.set()
+                        if self.thread is not None:
+                            self.thread.join(timeout)
+
+                    def is_alive(self):
+                        return self.thread is not None and self.thread.is_alive()
+
+                self_outer = self
+
+                def send(_fd, sig):
+                    self.assertEqual(sig, signal.SIGCONT)
+                    events.append("callback-start")
+                    started.set()
+                    self.assertTrue(release.wait(timeout=5))
+                    if mode == "callback-error":
+                        raise OSError("callback failed")
+                    events.append("callback-done")
+
+                process.kill.side_effect = lambda: events.append("direct-kill")
+                process.wait.side_effect = lambda *, timeout: (
+                    self.assertEqual(timeout, 5),
+                    events.append("reap"),
+                )
+                process.communicate.side_effect = lambda *, timeout: (
+                    self.assertEqual(timeout, 5),
+                    events.append("communicate"),
+                )
+                original_close = os.close
+                with (
+                    mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+                    mock.patch.object(
+                        os,
+                        "close",
+                        side_effect=lambda fd: (
+                            events.append("close") if fd == 77 else original_close(fd)
+                        ),
+                    ),
+                    mock.patch.object(
+                        signal, "pidfd_send_signal", side_effect=send, create=True
+                    ) as sent,
+                    mock.patch.object(os, "kill") as numeric_kill,
+                    mock.patch.object(threading, "Timer", Timer),
+                    mock.patch.object(
+                        self.__class__,
+                        "wait_pipe_fixture_q_ack",
+                        side_effect=None if mode == "normal-ack" else primary,
+                        return_value=(b"q-consumed\n", b""),
+                    ),
+                    mock.patch.object(os, "waitid", return_value=mock.Mock(si_pid=123)),
+                    mock.patch.object(
+                        os,
+                        "getpgid",
+                        return_value=124 if mode == "ownership-loss" else 123,
+                    ),
+                    mock.patch.object(os, "getsid", return_value=123),
+                    mock.patch.object(
+                        os,
+                        "killpg",
+                        side_effect=lambda _pid, _sig: events.append("group"),
+                    ) as group,
+                ):
+                    resume = _PidfdResume(process, 1.0)
+                    if mode == "pending":
+                        resume.timer_done.set()
+                    if mode == "normal-ack":
+                        self.finish_pipe_fixture(process, q_refusal=True, resume=resume)
+                    else:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            self.finish_pipe_fixture(
+                                process, q_refusal=True, resume=resume
+                            )
+                        self.assertIs(raised.exception, primary)
+                self.assertIsNone(resume.fd)
+                self.assertLess(events.index("join"), events.index("close"))
+                self.assertLess(
+                    events.index("close"),
+                    events.index("communicate")
+                    if mode == "normal-ack"
+                    else events.index("reap"),
+                )
+                if mode == "pending":
+                    sent.assert_not_called()
+                else:
+                    sent.assert_called_once_with(77, signal.SIGCONT)
+                    self.assertLess(
+                        events.index("callback-done")
+                        if mode != "callback-error"
+                        else events.index("callback-start"),
+                        events.index("close"),
+                    )
+                numeric_kill.assert_not_called()
+                if mode == "callback-error":
+                    self.assertIsInstance(primary.__cause__, OSError)
+                    self.assertIn("callback failed", str(primary.__cause__))
+                if mode == "ownership-loss":
+                    group.assert_not_called()
+                elif mode == "normal-ack":
+                    group.assert_not_called()
+                    process.wait.assert_not_called()
+                else:
+                    self.assertEqual(group.call_count, 2)
+
+        for mode in (
+            "normal-ack",
+            "pending",
+            "started",
+            "callback-error",
+            "ownership-loss",
+        ):
+            check_mode(mode)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_resume_sends_only_through_pidfd(self):
+        process = mock.Mock(pid=123)
+        timer = mock.Mock()
+        timer.is_alive.return_value = False
+        with (
+            mock.patch.object(
+                os, "pidfd_open", return_value=77, create=True
+            ) as open_handle,
+            mock.patch.object(os, "close") as close,
+            mock.patch.object(os, "kill") as numeric_kill,
+            mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+            mock.patch.object(threading, "Timer", return_value=timer),
+        ):
+            resume = _PidfdResume(process, 1.0)
+            resume._resume()
+            resume.timer_done.set()
+            resume.quiesce()
+        open_handle.assert_called_once_with(123)
+        send.assert_called_once_with(77, signal.SIGCONT)
+        numeric_kill.assert_not_called()
+        timer.cancel.assert_called_once_with()
+        timer.join.assert_called_once_with(timeout=5)
+        close.assert_called_once_with(77)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_resume_accepts_exited_pidfd_target(self):
+        process = mock.Mock(pid=123)
+        timer = mock.Mock()
+        timer.is_alive.return_value = False
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(os, "close") as close,
+            mock.patch.object(threading, "Timer", return_value=timer),
+            mock.patch.object(
+                signal,
+                "pidfd_send_signal",
+                side_effect=ProcessLookupError,
+                create=True,
+            ) as send,
+        ):
+            owner = _PidfdResume(process, 1.0)
+            owner._resume()
+            owner.timer_done.set()
+            owner.quiesce()
+        send.assert_called_once_with(77, signal.SIGCONT)
+        close.assert_called_once_with(77)
+        self.assertEqual(owner.callback_errors, [])
+
+    @unittest.skipUnless(
+        sys.platform == "linux" and hasattr(os, "pidfd_open"),
+        "Linux pidfd fixture callback",
+    )
+    def test_pipe_fixture_deferred_owner_keeps_adopter_alive(self):
+        process = mock.Mock(pid=123)
+        timer = mock.Mock()
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(threading, "Timer", return_value=timer),
+            mock.patch.object(threading, "Thread") as thread,
+        ):
+            resume = _PidfdResume(process, 1.0)
+            resume.defer_cleanup()
+        self.assertFalse(timer.daemon)
+        self.assertFalse(thread.call_args.kwargs["daemon"])
+        thread.return_value.start.assert_called_once_with()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_stalled_callback_does_not_block_reaper_handoff(self):
+        started = threading.Event()
+        release = threading.Event()
+        handoff_done = threading.Event()
+        timer = mock.Mock()
+        timer.is_alive.return_value = False
+
+        def stalled_send(_fd, _sig):
+            started.set()
+            self.assertTrue(release.wait(timeout=5))
+
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(threading, "Timer", return_value=timer),
+            mock.patch.object(
+                signal, "pidfd_send_signal", side_effect=stalled_send, create=True
+            ),
+        ):
+            owner = _PidfdResume(mock.Mock(pid=123), 1.0)
+            with mock.patch.object(owner, "_reclaim") as reclaim:
+                callback = threading.Thread(
+                    target=lambda: owner._run_timer(owner._resume)
+                )
+                callback.start()
+                self.assertTrue(started.wait(timeout=5))
+                handoff = threading.Thread(
+                    target=lambda: (owner.defer_cleanup(), handoff_done.set())
+                )
+                handoff.start()
+                try:
+                    self.assertTrue(handoff_done.wait(timeout=1))
+                finally:
+                    release.set()
+                    callback.join(timeout=5)
+                    handoff.join(timeout=5)
+                    self.assertTrue(owner.reaper_done.wait(timeout=5))
+                reclaim.assert_called_once_with()
+
+    def test_pipe_fixture_reaper_start_failure_reclaims_after_timer(self):
+        for failure_at in ("construct", "start"):
+            with self.subTest(failure_at=failure_at):
+                owner = object.__new__(_PidfdResume)
+                owner.lock = threading.Lock()
+                owner.reaper_started = False
+                owner.reclaim_started = False
+                owner.reaper_done = threading.Event()
+                owner.deferred_errors = []
+                owner.callback_errors = []
+                owner.callback_started = threading.Event()
+                owner.callback_done = threading.Event()
+                owner.timer_done = threading.Event()
+                owner.timer_start_uncertain = False
+                owner.timer_start_completed = True
+                owner.timer_start_failed = False
+                owner.timer = mock.Mock()
+                owner.timer.is_alive.side_effect = [True, False]
+                events = []
+
+                def join(*, timeout, events=events, owner=owner):
+                    events.append(("join", timeout))
+                    if len(events) == 2:
+                        owner.timer_done.set()
+
+                owner.timer.join.side_effect = join
+                failure = RuntimeError("reaper thread unavailable")
+                with (
+                    mock.patch.object(
+                        threading,
+                        "Thread",
+                        side_effect=failure if failure_at == "construct" else None,
+                    ) as thread,
+                    mock.patch.object(time, "sleep") as sleep,
+                    mock.patch.object(
+                        owner,
+                        "_reclaim",
+                        side_effect=lambda events=events: events.append("reclaim"),
+                    ) as reclaim,
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    if failure_at == "start":
+                        thread.return_value.start.side_effect = failure
+                    owner.defer_cleanup()
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(events[-1], "reclaim")
+                self.assertEqual(len(events), 3)
+                for operation, timeout in events[:2]:
+                    self.assertEqual(operation, "join")
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, 5)
+                sleep.assert_called_once_with(0.05)
+                reclaim.assert_called_once_with()
+                self.assertTrue(owner.reaper_done.is_set())
+                self.assertEqual(owner.deferred_errors, [failure])
+
+    def test_pipe_fixture_reaper_start_failure_bounds_stalled_callback(self):
+        owner = object.__new__(_PidfdResume)
+        owner.lock = threading.Lock()
+        owner.fd = 77
+        owner.process = mock.Mock()
+        owner.reaper_started = False
+        owner.reclaim_started = False
+        owner.reaper_done = threading.Event()
+        owner.deferred_errors = []
+        owner.callback_errors = []
+        owner.callback_started = threading.Event()
+        owner.callback_started.set()
+        owner.callback_done = threading.Event()
+        owner.timer_done = threading.Event()
+        owner.timer_start_uncertain = False
+        owner.timer_start_completed = True
+        owner.timer_start_failed = False
+        owner.timer = mock.Mock()
+        owner.timer.is_alive.return_value = False
+        failure = RuntimeError("reaper thread unavailable")
+        with (
+            mock.patch.object(threading, "Thread", side_effect=failure),
+            mock.patch.object(time, "monotonic", side_effect=[10, 10, 15]),
+            mock.patch.object(time, "sleep") as sleep,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            owner.defer_cleanup()
+        self.assertIs(raised.exception, failure)
+        self.assertTrue(owner.reaper_started)
+        self.assertFalse(owner.reaper_done.is_set())
+        self.assertEqual(owner.fd, 77)
+        self.assertEqual(owner.deferred_errors[0], failure)
+        self.assertIsInstance(owner.deferred_errors[1], TimeoutError)
+        self.assertEqual(len(owner.deferred_errors), 2)
+        owner.timer.join.assert_called_once_with(timeout=5)
+        owner.process.kill.assert_not_called()
+        owner.process.wait.assert_not_called()
+        sleep.assert_not_called()
+
+    def test_pipe_fixture_failed_reaper_reclaims_on_late_callback_completion(self):
+        for callback_finishes_first in (False, True):
+            with self.subTest(callback_finishes_first=callback_finishes_first):
+                owner = object.__new__(_PidfdResume)
+                owner.lock = threading.Lock()
+                owner.reaper_started = False
+                owner.reclaim_started = False
+                owner.timer_reclaim_on_finish = False
+                owner.reaper_done = threading.Event()
+                owner.deferred_errors = []
+                owner.callback_errors = []
+                owner.callback_started = threading.Event()
+                owner.callback_done = threading.Event()
+                owner.timer_done = threading.Event()
+                entered = threading.Event()
+                release = threading.Event()
+                failure = RuntimeError("reaper thread unavailable")
+                pending = TimeoutError("fallback expired")
+
+                def blocked_resume(entered=entered, release=release):
+                    entered.set()
+                    self.assertTrue(release.wait(timeout=5))
+
+                def fallback_timeout(
+                    *,
+                    deadline,
+                    callback_finishes_first=callback_finishes_first,
+                    release=release,
+                    owner=owner,
+                    pending=pending,
+                ):
+                    self.assertGreater(deadline, time.monotonic())
+                    if callback_finishes_first:
+                        release.set()
+                        self.assertTrue(owner.timer_done.wait(timeout=5))
+                    raise pending
+
+                with (
+                    mock.patch.object(owner, "_resume", side_effect=blocked_resume),
+                    mock.patch.object(
+                        owner, "_reclaim_after_timer", side_effect=fallback_timeout
+                    ),
+                    mock.patch.object(owner, "_reclaim") as reclaim,
+                ):
+                    callback = threading.Thread(
+                        target=lambda owner=owner: owner._run_timer(owner._run_resume)
+                    )
+                    callback.start()
+                    try:
+                        self.assertTrue(entered.wait(timeout=5))
+                        with (
+                            mock.patch.object(threading, "Thread", side_effect=failure),
+                            self.assertRaises(RuntimeError) as raised,
+                        ):
+                            owner.defer_cleanup()
+                        self.assertIs(raised.exception, failure)
+                        if not callback_finishes_first:
+                            self.assertFalse(owner.reaper_done.is_set())
+                        release.set()
+                        callback.join(timeout=5)
+                        self.assertFalse(callback.is_alive())
+                        self.assertTrue(owner.reaper_done.wait(timeout=5))
+                        self.assertEqual(owner.deferred_errors, [failure, pending])
+                        owner._finish_reclaim()
+                        reclaim.assert_called_once_with()
+                    finally:
+                        release.set()
+                        callback.join(timeout=5)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_failed_reaper_reclaims_canceled_real_timer(self):
+        failure = RuntimeError("reaper thread unavailable")
+        pending = TimeoutError("fallback expired")
+        with mock.patch.object(os, "pidfd_open", return_value=77, create=True):
+            owner = _PidfdResume(mock.Mock(pid=123), 60)
+        with mock.patch.object(owner, "_reclaim") as reclaim:
+            try:
+                with (
+                    mock.patch.object(threading, "Thread", side_effect=failure),
+                    mock.patch.object(
+                        owner, "_reclaim_after_timer", side_effect=pending
+                    ),
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    owner.defer_cleanup()
+                self.assertIs(raised.exception, failure)
+                self.assertFalse(owner.reaper_done.is_set())
+                owner.timer.cancel()
+                owner.timer.join(timeout=5)
+                self.assertTrue(owner.timer_done.is_set())
+                self.assertFalse(owner.callback_started.is_set())
+                self.assertTrue(owner.reaper_done.wait(timeout=5))
+                self.assertEqual(owner.deferred_errors, [failure, pending])
+                reclaim.assert_called_once_with()
+            finally:
+                owner.timer.cancel()
+                owner.timer.join(timeout=5)
+
+    def test_pipe_fixture_failed_reaper_interrupted_clock_keeps_handoff(self):
+        owner = object.__new__(_PidfdResume)
+        owner.lock = threading.Lock()
+        owner.reaper_started = False
+        owner.reclaim_started = False
+        owner.timer_reclaim_on_finish = False
+        owner.reaper_done = threading.Event()
+        owner.deferred_errors = []
+        owner.callback_errors = []
+        owner.timer_done = threading.Event()
+        failure = RuntimeError("reaper thread unavailable")
+        interrupted = KeyboardInterrupt("fallback clock interrupted")
+        with mock.patch.object(owner, "_reclaim") as reclaim:
+            with (
+                mock.patch.object(threading, "Thread", side_effect=failure),
+                mock.patch.object(time, "monotonic", side_effect=interrupted),
+                self.assertRaises(RuntimeError) as raised,
+            ):
+                owner.defer_cleanup()
+            self.assertIs(raised.exception, failure)
+            self.assertIs(failure.__cause__, interrupted)
+            self.assertEqual(owner.deferred_errors, [failure, interrupted])
+            self.assertTrue(owner.timer_reclaim_on_finish)
+            self.assertFalse(owner.reaper_done.is_set())
+            reclaim.assert_not_called()
+            owner._run_timer(lambda: None)
+            self.assertTrue(owner.reaper_done.is_set())
+            reclaim.assert_called_once_with()
+
+    def test_pipe_fixture_reaper_retry_delay_interruption_keeps_owner(self):
+        owner = object.__new__(_PidfdResume)
+        owner.lock = threading.Lock()
+        owner.reclaim_started = False
+        owner.reaper_done = threading.Event()
+        owner.deferred_errors = []
+        owner.callback_errors = []
+        owner.callback_started = threading.Event()
+        owner.callback_done = threading.Event()
+        owner.timer_done = threading.Event()
+        owner.timer_done.set()
+        owner.timer_start_uncertain = False
+        owner.timer_start_completed = True
+        owner.timer = mock.Mock()
+        owner.timer.is_alive.side_effect = [True, False]
+        interrupted = KeyboardInterrupt("retry interrupted")
+        with (
+            mock.patch.object(time, "sleep", side_effect=interrupted) as delay,
+            mock.patch.object(owner, "_reclaim") as reclaim,
+        ):
+            owner._reclaim_after_timer()
+        delay.assert_called_once_with(0.05)
+        reclaim.assert_called_once_with()
+        self.assertTrue(owner.reaper_done.is_set())
+        self.assertEqual(owner.deferred_errors, [interrupted])
+
+    def test_pipe_fixture_only_reclaim_owner_publishes_callback_errors(self):
+        owner = object.__new__(_PidfdResume)
+        owner.lock = threading.Lock()
+        owner.reclaim_started = False
+        owner.reaper_done = threading.Event()
+        owner.deferred_errors = []
+        callback_error = OSError("Q resume signal failed")
+        owner.callback_errors = [callback_error]
+        owner.callback_started = threading.Event()
+        owner.callback_done = threading.Event()
+        owner.timer_done = threading.Event()
+        owner.timer_done.set()
+        owner.timer_start_uncertain = False
+        owner.timer_start_completed = True
+        owner.timer = mock.Mock()
+        owner.timer.is_alive.return_value = False
+        with mock.patch.object(owner, "_reclaim") as reclaim:
+            owner._reclaim_after_timer()
+            reclaim.assert_called_once_with()
+            self.assertTrue(owner.reaper_done.is_set())
+            self.assertEqual(owner.deferred_errors, [callback_error])
+
+            owner.reaper_done.clear()
+            owner._reclaim_after_timer()
+            reclaim.assert_called_once_with()
+            self.assertFalse(owner.reaper_done.is_set())
+            self.assertEqual(owner.deferred_errors, [callback_error])
+
+    def test_pipe_fixture_uncertain_timer_start_waits_for_cancellation(self):
+        owner = object.__new__(_PidfdResume)
+        owner.lock = threading.Lock()
+        owner.reclaim_started = False
+        owner.reaper_done = threading.Event()
+        owner.deferred_errors = []
+        owner.callback_errors = []
+        owner.callback_started = threading.Event()
+        owner.callback_done = threading.Event()
+        owner.timer_done = threading.Event()
+        owner.timer_start_uncertain = True
+        owner.timer_start_completed = False
+        owner.timer_start_failed = True
+        owner.timer = mock.Mock()
+        owner.timer.ident = None
+        cancel_error = OSError("timer cancellation unavailable")
+        owner.timer.cancel.side_effect = [cancel_error, None]
+        owner.timer.is_alive.return_value = False
+        events = []
+        owner.timer.join.side_effect = lambda *, timeout: events.append(
+            ("join", timeout)
+        )
+        with (
+            mock.patch.object(time, "sleep") as sleep,
+            mock.patch.object(
+                owner, "_reclaim", side_effect=lambda: events.append("reclaim")
+            ) as reclaim,
+        ):
+            owner._reclaim_after_timer()
+        self.assertEqual(events, [("join", 5), ("join", 5), "reclaim"])
+        self.assertEqual(owner.timer.cancel.call_count, 2)
+        sleep.assert_called_once_with(0.05)
+        reclaim.assert_called_once_with()
+        self.assertTrue(owner.reaper_done.is_set())
+        self.assertEqual(owner.deferred_errors, [cancel_error])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_resume_join_failure_blocks_reap_and_handle_release(self):
+        process = mock.Mock(pid=123, returncode=None)
+        primary = KeyboardInterrupt("ack interrupted")
+        timer = mock.Mock()
+        timer.is_alive.return_value = True
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(os, "close") as close,
+            mock.patch.object(os, "waitid", side_effect=ChildProcessError),
+            mock.patch.object(threading, "Timer", return_value=timer),
+            mock.patch.object(
+                self.__class__, "wait_pipe_fixture_q_ack", side_effect=primary
+            ),
+            mock.patch.object(os, "killpg") as group,
+        ):
+            resume = _PidfdResume(process, 1.0)
+            try:
+                with self.assertRaises(KeyboardInterrupt) as raised:
+                    self.finish_pipe_fixture(process, q_refusal=True, resume=resume)
+                self.assertIs(raised.exception, primary)
+                self.assertIsInstance(primary.__cause__, BaseExceptionGroup)
+                self.assertTrue(
+                    any(
+                        isinstance(error, TimeoutError)
+                        for error in primary.__cause__.exceptions
+                    )
+                )
+                timer.cancel.assert_called()
+                timer.join.assert_any_call(timeout=5)
+                close.assert_not_called()
+                group.assert_not_called()
+                process.wait.assert_not_called()
+            finally:
+                timer.is_alive.return_value = False
+                resume.timer_done.set()
+                resume.reaper_done.wait(timeout=5)
+            self.assertTrue(resume.reaper_done.is_set())
+            close.assert_called_once_with(77)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_interrupted_join_does_not_close_false_dead_timer(self):
+        process = mock.Mock(pid=123)
+        timer = mock.Mock()
+        timer.join.side_effect = KeyboardInterrupt("join interrupted")
+        timer.is_alive.return_value = False
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(os, "close") as close,
+            mock.patch.object(threading, "Timer", return_value=timer),
+        ):
+            resume = _PidfdResume(process, 1.0)
+            with self.assertRaises(BaseExceptionGroup) as raised:
+                resume.quiesce()
+        self.assertEqual(resume.fd, 77)
+        close.assert_not_called()
+        self.assertTrue(
+            any(
+                isinstance(error, KeyboardInterrupt)
+                for error in raised.exception.exceptions
+            )
+        )
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_false_dead_timer_defers_reclamation_until_callback_returns(
+        self,
+    ):
+        entered = threading.Event()
+        release = threading.Event()
+        process = mock.Mock(pid=123, returncode=None)
+
+        class FalseDeadTimer:
+            daemon = False
+
+            def __init__(self, _delay, callback):
+                self.callback = callback
+                self.interrupted = False
+
+            def start(self):
+                self.thread = threading.Thread(target=self.run, daemon=False)
+                self.thread.start()
+
+            def run(self):
+                self.callback()
+
+            def cancel(self):
+                pass
+
+            def join(self, timeout):
+                if not self.interrupted:
+                    self.interrupted = True
+                    raise KeyboardInterrupt("join interrupted")
+                if release.is_set():
+                    self.thread.join(timeout)
+
+            def is_alive(self):
+                if self.interrupted and not release.is_set():
+                    return False
+                return self.thread.is_alive()
+
+        def blocked_signal(_fd, _signal):
+            entered.set()
+            self.assertTrue(release.wait(timeout=5))
+
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(os, "close") as close,
+            mock.patch.object(threading, "Timer", FalseDeadTimer),
+            mock.patch.object(
+                signal, "pidfd_send_signal", side_effect=blocked_signal, create=True
+            ),
+            mock.patch.object(os, "waitid", return_value=mock.Mock(si_pid=123)),
+            mock.patch.object(os, "getpgid", return_value=123),
+            mock.patch.object(os, "getsid", return_value=123),
+            mock.patch.object(os, "killpg") as group,
+        ):
+            owner = _PidfdResume(process, 1.0)
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                with self.assertRaises(BaseExceptionGroup):
+                    owner.quiesce()
+                self.assertEqual(owner.fd, 77)
+                with self.assertRaises(BaseExceptionGroup) as retry:
+                    owner.quiesce()
+                self.assertTrue(
+                    any(
+                        isinstance(error, TimeoutError)
+                        for error in retry.exception.exceptions
+                    )
+                )
+                owner.defer_cleanup()
+                self.assertFalse(owner.reaper_done.wait(timeout=0.05))
+                self.assertTrue(owner.callback_started.is_set())
+                self.assertFalse(owner.callback_done.is_set())
+                process.kill.assert_not_called()
+                process.wait.assert_not_called()
+                group.assert_not_called()
+                close.assert_not_called()
+            finally:
+                release.set()
+                self.assertTrue(owner.reaper_done.wait(timeout=5))
+            process.kill.assert_called_once_with()
+            process.wait.assert_called_once_with(timeout=5)
+            group.assert_called_once_with(123, signal.SIGKILL)
+            close.assert_called_once_with(77)
+            self.assertIsNone(owner.fd)
+            self.assertTrue(owner.callback_done.is_set())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_queued_callback_stays_owned_until_timer_run_finishes(self):
+        queued = threading.Event()
+        release = threading.Event()
+        process = mock.Mock(pid=123, returncode=None)
+        case = self
+
+        class QueuedTimer:
+            daemon = False
+
+            def __init__(self, _delay, callback):
+                self.callback = callback
+                self.interrupted = False
+
+            def run(self):
+                queued.set()
+                case.assertTrue(release.wait(timeout=5))
+                self.callback()
+
+            def start(self):
+                self.thread = threading.Thread(target=self.run, daemon=False)
+                self.thread.start()
+
+            def cancel(self):
+                pass
+
+            def join(self, timeout):
+                if not self.interrupted:
+                    self.interrupted = True
+                    raise KeyboardInterrupt("join interrupted")
+                if release.is_set():
+                    self.thread.join(timeout)
+
+            def is_alive(self):
+                if self.interrupted and not release.is_set():
+                    return False
+                return self.thread.is_alive()
+
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(threading, "Timer", QueuedTimer),
+            mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+            mock.patch.object(os, "close") as close,
+        ):
+            owner = _PidfdResume(process, 1.0)
+            with mock.patch.object(owner, "_reclaim") as reclaim:
+                try:
+                    self.assertTrue(queued.wait(timeout=5))
+                    with self.assertRaises(BaseExceptionGroup):
+                        owner.quiesce()
+                    owner.defer_cleanup()
+                    self.assertFalse(owner.reaper_done.wait(timeout=0.05))
+                    self.assertFalse(owner.callback_started.is_set())
+                    self.assertFalse(owner.timer_done.is_set())
+                    reclaim.assert_not_called()
+                    close.assert_not_called()
+                    process.kill.assert_not_called()
+                finally:
+                    release.set()
+                    self.assertTrue(owner.reaper_done.wait(timeout=5))
+                    owner.timer.thread.join(timeout=5)
+                self.assertTrue(owner.timer_done.is_set())
+                reclaim.assert_called_once_with()
+                send.assert_called_once_with(77, signal.SIGCONT)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_quiesce_tolerates_reaper_closing_handle(self):
+        process = mock.Mock(pid=123)
+        timer = mock.Mock()
+        timer.is_alive.return_value = False
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(os, "close") as close,
+            mock.patch.object(threading, "Timer", return_value=timer),
+        ):
+            owner = _PidfdResume(process, 1.0)
+            timer.is_alive.side_effect = lambda: setattr(owner, "fd", None) or False
+            owner.timer_done.set()
+            owner.quiesce()
+        close.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_outer_cleanup_respects_pending_callback_owner(self):
+        def check_mode(mode):
+            with self.subTest(mode=mode):
+                events = []
+                process = mock.Mock(pid=123, returncode=None)
+                bystander = mock.Mock(pid=456, returncode=None)
+                self._pipe_fixture_pending_owner = None
+                primary = KeyboardInterrupt("ack failed")
+                prior = OSError("prior ack cause")
+                primary.__cause__ = prior
+                bystander_error = OSError("bystander wait failed")
+
+                class Timer:
+                    def __init__(self, _delay, callback):
+                        self.callback = callback
+                        self.pending = mode != "recovered"
+
+                    def start(self):
+                        events.append("timer-start")
+
+                    def cancel(self):
+                        events.append("timer-cancel")
+                        if mode == "cancel-error":
+                            raise OSError("timer cancel failed")
+
+                    def join(self, timeout):
+                        self_outer.assertEqual(timeout, 5)
+                        events.append("timer-join")
+                        if mode == "join-error":
+                            raise OSError("timer join failed")
+
+                    def is_alive(self):
+                        return self.pending
+
+                self_outer = self
+
+                def finish(child, **kwargs):
+                    resume = _PidfdResume(child, 1.0)
+                    if mode == "recovered":
+                        resume.timer_done.set()
+                    return original_finish(child, resume=resume, **kwargs)
+
+                original_finish = self.finish_pipe_fixture
+                original_close = os.close
+                process.kill.side_effect = lambda: events.append("fixture-kill")
+                process.wait.side_effect = lambda *, timeout: (
+                    self.assertEqual(timeout, 5),
+                    events.append("fixture-wait"),
+                )
+                bystander.kill.side_effect = lambda: events.append("bystander-kill")
+
+                def bystander_wait(*, timeout):
+                    self.assertEqual(timeout, 5)
+                    events.append("bystander-wait")
+                    if mode == "bystander-error":
+                        raise bystander_error
+
+                bystander.wait.side_effect = bystander_wait
+                with (
+                    mock.patch.object(
+                        subprocess, "Popen", side_effect=[bystander, process]
+                    ),
+                    mock.patch.object(self, "wait_pipe_fixture_ready"),
+                    mock.patch.object(self, "finish_pipe_fixture", side_effect=finish),
+                    mock.patch.object(
+                        self.__class__, "wait_pipe_fixture_q_ack", side_effect=primary
+                    ),
+                    mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+                    mock.patch.object(
+                        os,
+                        "close",
+                        side_effect=lambda fd: (
+                            events.append("fd-close")
+                            if fd == 77
+                            else original_close(fd)
+                        ),
+                    ),
+                    mock.patch.object(threading, "Timer", Timer),
+                    mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+                    mock.patch.object(os, "waitid", return_value=mock.Mock(si_pid=123)),
+                    mock.patch.object(os, "getpgid", return_value=123),
+                    mock.patch.object(os, "getsid", return_value=123),
+                    mock.patch.object(os, "killpg") as group,
+                ):
+                    try:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            self.check_pipe_fixture_q_refusal()
+                        self.assertIs(raised.exception, primary)
+                        owner = process.__dict__["_pipe_fixture_resume"]
+                        if mode == "recovered":
+                            self.assertIsNone(owner.fd)
+                            self.assertIn("fixture-wait", events)
+                            self.assertLess(
+                                events.index("fd-close"), events.index("fixture-wait")
+                            )
+                        else:
+                            self.assertEqual(owner.fd, 77)
+                            self.assertNotIn("fixture-kill", events)
+                            self.assertNotIn("fixture-wait", events)
+                            self.assertNotIn("fd-close", events)
+                            group.assert_not_called()
+                            self.assertIs(self._pipe_fixture_pending_owner, owner)
+                            with (
+                                mock.patch.object(
+                                    owner.reaper_done, "wait", return_value=False
+                                ) as pending_wait,
+                                mock.patch.object(os, "waitpid") as generic_reap,
+                                self.assertRaises(
+                                    (TimeoutError, BaseExceptionGroup)
+                                ) as pending,
+                            ):
+                                self.drain_pipe_fixture_children()
+                            if isinstance(pending.exception, BaseExceptionGroup):
+                                self.assertTrue(pending.exception.exceptions[:-1])
+                                self.assertTrue(
+                                    all(
+                                        any(
+                                            error is recorded
+                                            for recorded in owner.deferred_errors
+                                        )
+                                        for error in pending.exception.exceptions[:-1]
+                                    )
+                                )
+                                timeout_error = pending.exception.exceptions[-1]
+                            else:
+                                timeout_error = pending.exception
+                            self.assertIsInstance(timeout_error, TimeoutError)
+                            self.assertIn(
+                                "child reclamation has not finished", str(timeout_error)
+                            )
+                            pending_wait.assert_called_once_with(timeout=5)
+                            generic_reap.assert_not_called()
+                            owner._resume()
+                            self.assertNotIn("fixture-wait", events)
+                            owner.timer.pending = False
+                            owner.timer_done.set()
+                            self.assertTrue(owner.reaper_done.wait(timeout=5))
+                            group.assert_called_once_with(123, signal.SIGKILL)
+                            self.assertLess(
+                                events.index("bystander-wait"),
+                                events.index("fixture-wait"),
+                            )
+                            self.assertLess(
+                                events.index("fixture-wait"), events.index("fd-close")
+                            )
+                            self.assertIsNone(owner.fd)
+                            send.assert_called_once_with(77, signal.SIGCONT)
+                        self.assertIn("bystander-kill", events)
+                        self.assertIn("bystander-wait", events)
+                        rendered = "".join(traceback.format_exception(primary))
+                        self.assertIn("prior ack cause", rendered)
+                        if mode == "bystander-error":
+                            self.assertIn("bystander wait failed", rendered)
+                        if mode in ("cancel-error", "join-error"):
+                            self.assertIn(
+                                f"timer {mode.split('-')[0]} failed", rendered
+                            )
+                        if mode != "recovered":
+                            self.assertIn("Q resume callback did not stop", rendered)
+
+                    finally:
+                        owner = process.__dict__.get("_pipe_fixture_resume")
+                        if owner is not None and owner.reaper_started:
+                            owner.timer.pending = False
+                            owner.timer_done.set()
+                            self.assertTrue(owner.reaper_done.wait(timeout=5))
+
+        for mode in (
+            "blocked",
+            "recovered",
+            "bystander-error",
+            "cancel-error",
+            "join-error",
+        ):
+            check_mode(mode)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_start_failure_with_possible_callback_transfers_child(self):
+        events = []
+        process = mock.Mock(pid=123, returncode=None)
+        startup = OSError("timer start failed")
+
+        class Timer:
+            def __init__(self, _delay, callback):
+                self.callback = callback
+                self.pending = True
+
+            def cancel(self):
+                pass
+
+            def start(self):
+                raise startup
+
+            def is_alive(self):
+                return self.pending
+
+            def join(self, timeout):
+                self_outer.assertEqual(timeout, 5)
+
+        self_outer = self
+
+        process.kill.side_effect = lambda: events.append("kill")
+        process.wait.side_effect = lambda *, timeout: (
+            self.assertEqual(timeout, 5),
+            events.append("wait"),
+        )
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(
+                os, "close", side_effect=lambda _fd: events.append("close")
+            ),
+            mock.patch.object(threading, "Timer", Timer),
+            mock.patch.object(signal, "pidfd_send_signal", create=True),
+            mock.patch.object(os, "waitid", side_effect=ChildProcessError),
+        ):
+            try:
+                with self.assertRaises(OSError) as raised:
+                    _PidfdResume(process, 1.0)
+                self.assertIs(raised.exception, startup)
+                owner = process.__dict__["_pipe_fixture_resume"]
+                self.assertEqual(owner.fd, 77)
+                self.assertEqual(events, [])
+                owner._resume()
+                self.assertEqual(events, [])
+            finally:
+                owner = process.__dict__.get("_pipe_fixture_resume")
+                if owner is not None:
+                    owner.timer.pending = False
+                    self.assertTrue(owner.reaper_done.wait(timeout=5))
+        self.assertEqual(events, ["kill", "wait", "close"])
+        self.assertIsNone(owner.fd)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_event_failure_does_not_acquire_pidfd(self):
+        process = mock.Mock(pid=123)
+        with (
+            mock.patch.object(threading, "Event", side_effect=KeyboardInterrupt),
+            mock.patch.object(os, "pidfd_open", create=True) as pidfd_open,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            _PidfdResume(process, 1.0)
+        pidfd_open.assert_not_called()
+        self.assertNotIn("_pipe_fixture_resume", process.__dict__)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_canceled_pending_timer_has_reaper_owner(self):
+        events = []
+        reclaimed = threading.Event()
+        closed = threading.Event()
+        process = mock.Mock(pid=123, returncode=None)
+        process.kill.side_effect = lambda: events.append("kill")
+
+        def wait(*, timeout):
+            self.assertEqual(timeout, 5)
+            events.append("wait")
+            reclaimed.set()
+
+        process.wait.side_effect = wait
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(
+                os,
+                "close",
+                side_effect=lambda _fd: (events.append("close"), closed.set()),
+            ),
+            mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+            mock.patch.object(os, "waitid", side_effect=ChildProcessError),
+        ):
+            owner = _PidfdResume(process, 60)
+            owner.defer_cleanup()
+            self.assertTrue(reclaimed.wait(timeout=5))
+            self.assertTrue(closed.wait(timeout=5))
+            owner.timer.join(timeout=5)
+            self.assertFalse(owner.timer.is_alive())
+        self.assertEqual(events, ["kill", "wait", "close"])
+        self.assertIsNone(owner.fd)
+        send.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_resume_cancel_join_and_start_errors(self):
+        for operation in ("cancel", "join", "start", "construct"):
+            with self.subTest(operation=operation):
+                process = mock.Mock(pid=123)
+                timer = mock.Mock()
+                failure = OSError(f"{operation} failed")
+                if operation != "construct":
+                    getattr(timer, operation).side_effect = failure
+                timer.is_alive.return_value = False
+                outcome = self.assertRaises(
+                    BaseExceptionGroup if operation == "join" else OSError
+                )
+                with (
+                    mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+                    mock.patch.object(os, "close") as close,
+                    mock.patch.object(
+                        threading,
+                        "Timer",
+                        side_effect=failure if operation == "construct" else None,
+                        return_value=timer,
+                    ),
+                    outcome as raised,
+                ):
+                    if operation in ("start", "construct"):
+                        _PidfdResume(process, 1.0)
+                    else:
+                        owner = _PidfdResume(process, 1.0)
+                        owner.timer_done.set()
+                        owner.quiesce()
+                if operation == "join":
+                    self.assertIn(failure, raised.exception.exceptions)
+                    self.assertEqual(owner.fd, 77)
+                    close.assert_not_called()
+                    timer.join.side_effect = None
+                    with mock.patch.object(os, "close") as final_close:
+                        owner.quiesce()
+                    final_close.assert_called_once_with(77)
+                    continue
+                self.assertIs(raised.exception, failure)
+                close.assert_called_once_with(77)
+                if operation not in ("start", "construct"):
+                    timer.join.assert_called_once_with(timeout=5)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_resume_constructor_keeps_close_diagnostic(self):
+        startup_error = OSError("timer construction failed")
+        close_error = OSError("pidfd close failed")
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(os, "close", side_effect=close_error) as close,
+            mock.patch.object(threading, "Timer", side_effect=startup_error),
+            self.assertRaises(OSError) as raised,
+        ):
+            _PidfdResume(mock.Mock(pid=123), 1.0)
+        self.assertIs(raised.exception, startup_error)
+        self.assertIs(startup_error.__cause__, close_error)
+        close.assert_called_once_with(77)
+
+    def test_pipe_fixture_interrupted_timer_start_cancels_late_callback(self):
+        interrupted = KeyboardInterrupt("timer start interrupted")
+
+        class LateTimer:
+            daemon = True
+
+            def __init__(self, _delay, callback):
+                self.callback = callback
+                self.cancelled = False
+
+            def start(self):
+                raise interrupted
+
+            def cancel(self):
+                self.cancelled = True
+
+            def is_alive(self):
+                return False
+
+            def fire(self):
+                if not self.cancelled:
+                    self.callback()
+
+        with (
+            mock.patch.object(os, "pidfd_open", return_value=77, create=True),
+            mock.patch.object(os, "close") as close,
+            mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+            mock.patch.object(threading, "Timer", LateTimer),
+            self.assertRaises(KeyboardInterrupt) as raised,
+        ):
+            process = mock.Mock(pid=123)
+            owner = None
+            try:
+                _PidfdResume(process, 1.0)
+            finally:
+                owner = process._pipe_fixture_resume
+                owner.timer.fire()
+                send.assert_not_called()
+        self.assertIs(raised.exception, interrupted)
+        self.assertTrue(owner.timer.cancelled)
+        close.assert_called_once_with(77)
+
+    def test_pipe_fixture_resume_joins_after_ack_before_refusal_clock(self):
+        process = mock.Mock(pid=123, returncode=None)
+        resume = mock.Mock(fd=None)
+        events = []
+        resume.quiesce.side_effect = lambda: events.append("joined")
+        process.communicate.side_effect = lambda *, timeout: (
+            self.assertEqual(timeout, 5),
+            events.append("refusal-clock"),
+        )
+
+        def acknowledge(_process):
+            events.append("ack")
+            return b"q-consumed\n", b""
+
+        with mock.patch.object(
+            self.__class__,
+            "wait_pipe_fixture_q_ack",
+            side_effect=acknowledge,
+        ):
+            self.finish_pipe_fixture(process, q_refusal=True, resume=resume)
+        self.assertEqual(events, ["ack", "joined", "refusal-clock"])
+        process.wait.assert_not_called()
+
+    def test_pipe_fixture_resume_error_retains_primary_cause(self):
+        process = mock.Mock(pid=123, returncode=0)
+        prior = ValueError("original acknowledgement cause")
+        primary = RuntimeError("acknowledgement failed")
+        resume_error = OSError("Q callback failed")
+        resume = mock.Mock(fd=None)
+        resume.quiesce.side_effect = resume_error
+
+        def fail_ack(_process):
+            raise primary from prior
+
+        with (
+            mock.patch.object(
+                self.__class__, "wait_pipe_fixture_q_ack", side_effect=fail_ack
+            ),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            self.finish_pipe_fixture(process, q_refusal=True, resume=resume)
+        self.assertIs(raised.exception, primary)
+        self.assertIsInstance(primary.__cause__, BaseExceptionGroup)
+        self.assertEqual(primary.__cause__.exceptions, (prior, resume_error))
+        process.wait.assert_called_once_with(timeout=5)
+
+    def test_pipe_fixture_q_clock_boundary_deterministic(self):
+        for offset in (0.0, 4.7, 4.95):
+            with self.subTest(offset=offset):
+                process = mock.Mock(returncode=0)
+                clock = [10.0]
+                process.stdin.flush.side_effect = lambda clock=clock, offset=offset: (
+                    clock.__setitem__(0, 10.0 + offset)
+                )
+                stdout = mock.Mock(fd=10, data="stdout", fileobj=process.stdout)
+                selector = mock.MagicMock()
+                selector.__enter__.return_value = selector
+                selector.get_map.return_value = True
+                selector.select.return_value = [(stdout, selectors.EVENT_READ)]
+                with (
+                    mock.patch.object(
+                        selectors, "DefaultSelector", return_value=selector
+                    ),
+                    mock.patch.object(
+                        time, "monotonic", side_effect=lambda clock=clock: clock[0]
+                    ),
+                    mock.patch.object(os, "read", return_value=b"q-consumed\n"),
+                    mock.patch.object(os, "killpg", create=True) as killpg,
+                ):
+                    self.finish_pipe_fixture(process, q_refusal=True)
+                process.stdin.write.assert_called_once_with(b"Q")
+                process.stdin.flush.assert_called_once_with()
+                self.assertAlmostEqual(
+                    selector.select.call_args.kwargs["timeout"], 5.0 - offset
+                )
+                self.assertEqual(process.communicate.call_count, 1)
+                self.assertEqual(
+                    process.communicate.call_args.kwargs["timeout"],
+                    5.0,
+                    "refusal clock must receive the full five seconds after Q acknowledgement",
+                )
+                killpg.assert_not_called()
+
+    def test_pipe_fixture_q_clock_rejects_delayed_or_missing_marker(self):
+        for mode in ("delayed", "missing"):
+            with self.subTest(mode=mode):
+                process = mock.Mock(returncode=0)
+                stdout = mock.Mock(fd=10, data="stdout", fileobj=process.stdout)
+                selector = mock.MagicMock()
+                selector.__enter__.return_value = selector
+                selector.get_map.side_effect = [True, False]
+                selector.select.return_value = [(stdout, selectors.EVENT_READ)]
+                with (
+                    mock.patch.object(
+                        selectors, "DefaultSelector", return_value=selector
+                    ),
+                    mock.patch.object(
+                        time,
+                        "monotonic",
+                        side_effect=[10.0, 15.0]
+                        if mode == "delayed"
+                        else [10.0, 14.95, 15.0],
+                    ),
+                    mock.patch.object(os, "read", return_value=b"q-consu") as read,
+                    mock.patch.object(os, "killpg", create=True) as killpg,
+                    self.assertRaisesRegex(AssertionError, "q-consumed"),
+                ):
+                    self.finish_pipe_fixture(process, q_refusal=True)
+                self.assertEqual(read.call_count, int(mode == "missing"))
+                process.communicate.assert_not_called()
+                process.wait.assert_called_once_with(timeout=5)
+                killpg.assert_not_called()
+
     @unittest.skipUnless(sys.platform == "linux", "Linux owned fixture lifecycle")
     def test_pipe_fixture_refusal_observes_full_interval_after_q_ack(self):
         self.run_pipe_fixture_adopter("check_pipe_fixture_q_clock")
 
-    def check_pipe_fixture_q_clock(self):
-        popen, killpg, finish = subprocess.Popen, os.killpg, self.finish_pipe_fixture
-        for offset in (0.0, 4.7, 4.95):
-            with (
-                self.subTest(offset=offset),
-                tempfile.TemporaryDirectory() as temporary,
-            ):
-                acknowledgement = Path(temporary) / "ack-time"
-                timers, terms = [], []
+    @unittest.skipUnless(
+        sys.platform == "linux"
+        and hasattr(os, "pidfd_open")
+        and hasattr(signal, "pidfd_send_signal"),
+        "Linux pidfd fixture callback",
+    )
+    def test_pipe_fixture_real_pidfd_resumes_stopped_q_before_deadline(self):
+        try:
+            probe_fd = os.pidfd_open(os.getpid())
+        except OSError as error:
+            if error.errno == errno.ENOSYS:
+                self.skipTest("kernel does not support pidfd_open")
+            raise
+        else:
+            os.close(probe_fd)
+        self.run_pipe_fixture_adopter(
+            "check_pipe_fixture_real_pidfd_resumes_stopped_q_before_deadline"
+        )
 
-                def paused_popen(
-                    argv, *, offset=offset, acknowledgement=acknowledgement, **kwargs
-                ):
-                    if kwargs.get("stdout") == subprocess.PIPE:
-                        argv = list(argv)
-                        read = "assert sys.stdin.buffer.read(1) == b'Q'\n"
-                        self.assertEqual(argv[2].count(read), 1)
-                        argv[2] = argv[2].replace(
-                            read,
-                            ("signal.raise_signal(signal.SIGSTOP)\n" if offset else "")
-                            + read
-                            + f"pathlib.Path({str(acknowledgement)!r}).write_text(str(time.monotonic()))\n",
-                        )
-                    return popen(argv, **kwargs)
-
-                def resume_then_finish(
-                    process, *, offset=offset, timers=timers, **kwargs
-                ):
-                    if offset:
-                        timer = threading.Timer(
-                            offset, os.kill, args=(process.pid, signal.SIGCONT)
-                        )
-                        timer.start()
-                        timers.append(timer)
-                    return finish(process, **kwargs)
-
-                def record_signal(pid, sig, *, terms=terms):
-                    if sig == signal.SIGTERM:
-                        terms.append(time.monotonic())
-                    return killpg(pid, sig)
-
+    def check_pipe_fixture_real_pidfd_resumes_stopped_q_before_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ready = Path(temporary) / "ready"
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import ctypes, os, pathlib, signal, sys, time\n"
+                        f"expected_parent = {os.getpid()}\n"
+                        "libc = ctypes.CDLL(None, use_errno=True)\n"
+                        "if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:\n"
+                        "    raise OSError(ctypes.get_errno(), 'parent-death signal unavailable')\n"
+                        "if os.getppid() != expected_parent:\n"
+                        "    sys.exit('adopter exited before child setup')\n"
+                        f"pathlib.Path({str(ready)!r}).touch()\n"
+                        "signal.raise_signal(signal.SIGSTOP)\n"
+                        "assert sys.stdin.buffer.read(1) == b'Q'\n"
+                        "print('q-consumed', flush=True)\n"
+                        "while True: time.sleep(1)\n"
+                    ),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            resume = None
+            try:
+                self.wait_pipe_fixture_ready(process, ready)
+                stop_deadline = time.monotonic() + 5
+                while True:
+                    stopped = os.waitid(
+                        os.P_PID,
+                        process.pid,
+                        os.WSTOPPED | os.WNOHANG | os.WNOWAIT,
+                    )
+                    if stopped is not None:
+                        self.assertEqual(stopped.si_code, os.CLD_STOPPED)
+                        break
+                    self.assertLess(
+                        time.monotonic(), stop_deadline, "fixture did not stop"
+                    )
+                    time.sleep(0.01)
+                started = time.monotonic()
+                resume = _PidfdResume(process, 3.0)
+                output, _ = self.wait_pipe_fixture_q_ack(process)
+                elapsed = time.monotonic() - started
+                self.assertIn(b"q-consumed\n", output)
+                self.assertGreaterEqual(elapsed, 2.8)
+                resume.quiesce()
+                self.assertIsNone(resume.fd)
+            finally:
+                owner = resume or process.__dict__.get("_pipe_fixture_resume")
+                reaper_owned = owner is not None and owner.reaper_started
+                if reaper_owned:
+                    self._pipe_fixture_pending_owner = owner
                 try:
-                    with (
-                        mock.patch.object(
-                            subprocess, "Popen", side_effect=paused_popen
-                        ),
-                        mock.patch.object(
-                            self, "finish_pipe_fixture", side_effect=resume_then_finish
-                        ),
-                        mock.patch.object(os, "killpg", side_effect=record_signal),
-                    ):
-                        self.check_pipe_fixture_q_refusal()
+                    try:
+                        if reaper_owned:
+                            self.assertTrue(owner.reaper_done.wait(timeout=5))
+                        elif owner is not None and owner.fd is not None:
+                            try:
+                                owner.quiesce()
+                            except BaseException:
+                                if owner.fd is not None:
+                                    reaper_owned = True
+                                    self._pipe_fixture_pending_owner = owner
+                                    owner.defer_cleanup()
+                                    self.assertTrue(owner.reaper_done.wait(timeout=5))
+                                raise
+                    finally:
+                        if not reaper_owned:
+                            if process.poll() is None:
+                                process.kill()
+                            process.wait(timeout=5)
                 finally:
-                    for timer in timers:
-                        timer.join(timeout=5)
-                        self.assertFalse(
-                            timer.is_alive(), "Q resume timer survived cleanup"
-                        )
-                self.assertEqual(len(terms), 1)
-                self.assertGreaterEqual(
-                    terms[0] - float(acknowledgement.read_text()),
-                    5.0,
-                    "passive refusal observation shortened after Q acknowledgement",
-                )
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        stream.close()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux pidfd fixture callback")
+    def test_pipe_fixture_real_pidfd_handoff_registers_pending_owner(self):
+        for already_deferred in (False, True):
+            with self.subTest(already_deferred=already_deferred):
+                process = mock.Mock(pid=123)
+                owner = mock.Mock(fd=77, reaper_started=already_deferred)
+                owner.reaper_done.wait.return_value = False
+                if not already_deferred:
+                    owner.quiesce.side_effect = TimeoutError("callback still running")
+                    owner.defer_cleanup.side_effect = lambda owner=owner: setattr(
+                        owner, "reaper_started", True
+                    )
+                self._pipe_fixture_pending_owner = None
+                with (
+                    mock.patch.object(subprocess, "Popen", return_value=process),
+                    mock.patch.object(self, "wait_pipe_fixture_ready"),
+                    mock.patch.object(
+                        os, "waitid", return_value=mock.Mock(si_code=os.CLD_STOPPED)
+                    ),
+                    mock.patch.object(time, "monotonic", side_effect=[10, 10, 13]),
+                    mock.patch.object(
+                        self,
+                        "wait_pipe_fixture_q_ack",
+                        return_value=(b"q-consumed\n", b""),
+                    ),
+                    mock.patch.object(
+                        sys.modules[__name__], "_PidfdResume", return_value=owner
+                    ),
+                    mock.patch.object(os, "waitpid") as waitpid,
+                    self.assertRaises(AssertionError),
+                ):
+                    self.check_pipe_fixture_real_pidfd_resumes_stopped_q_before_deadline()
+                self.assertIs(self._pipe_fixture_pending_owner, owner)
+                self.assertTrue(owner.reaper_started)
+                owner.reaper_done.wait.assert_called_once_with(timeout=5)
+                process.kill.assert_not_called()
+                process.wait.assert_not_called()
+                waitpid.assert_not_called()
+
+    @unittest.skipUnless(
+        sys.platform == "linux"
+        and hasattr(os, "pidfd_open")
+        and hasattr(signal, "pidfd_send_signal"),
+        "Linux pidfd fixture callback",
+    )
+    def test_pipe_fixture_real_pidfd_probe_skips_only_unsupported_kernel(self):
+        for err, skipped in ((errno.ENOSYS, True), (errno.EACCES, False)):
+            with self.subTest(err=err):
+                with (
+                    mock.patch.object(
+                        os, "pidfd_open", side_effect=OSError(err, "probe failed")
+                    ),
+                    mock.patch.object(subprocess, "Popen") as launch,
+                    self.assertRaises(unittest.SkipTest if skipped else OSError),
+                ):
+                    self.test_pipe_fixture_real_pidfd_resumes_stopped_q_before_deadline()
+                launch.assert_not_called()
+
+    def check_pipe_fixture_q_clock(self):
+        acknowledge = self.wait_pipe_fixture_q_ack
+        killpg = os.killpg
+        acknowledgements, terms = [], []
+
+        def record_ack(process):
+            result = acknowledge(process)
+            acknowledgements.append(time.monotonic())
+            return result
+
+        def record_signal(pid, sig):
+            if sig == signal.SIGTERM:
+                terms.append(time.monotonic())
+            return killpg(pid, sig)
+
+        with (
+            mock.patch.object(
+                self.__class__, "wait_pipe_fixture_q_ack", side_effect=record_ack
+            ),
+            mock.patch.object(os, "killpg", side_effect=record_signal),
+        ):
+            self.check_pipe_fixture_q_refusal()
+        self.assertEqual(len(acknowledgements), 1)
+        self.assertEqual(len(terms), 1)
+        self.assertGreaterEqual(
+            terms[0] - acknowledgements[0],
+            5.0,
+            "passive refusal observation shortened after Q acknowledgement",
+        )
 
     def wait_pipe_fixture_ready(self, process, ready):
         deadline = time.monotonic() + 5
@@ -3092,6 +4999,11 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                         "        case.drain_pipe_fixture_children()\n"
                         "    except BaseException as cleanup_error:\n"
                         "        if primary is not None:\n"
+                        "            if primary.__cause__ is not None:\n"
+                        "                cleanup_error = BaseExceptionGroup(\n"
+                        "                    'pipe cleanup failures',\n"
+                        "                    [primary.__cause__, cleanup_error],\n"
+                        "                )\n"
                         "            raise primary from cleanup_error\n"
                         "        raise\n"
                     ),
@@ -3140,22 +5052,66 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                         raise primary_error from final_error
                     raise final_error
 
-    @staticmethod
-    def drain_pipe_fixture_children():
+    def drain_pipe_fixture_children(self):
         # Called only by the exclusive adopter after all fixture checks and
         # named-child cleanup unwind. A generic wait here cannot consume a
         # child still needed by a later fixture assertion, or require its PID
         # record to have been published before startup failed.
-        deadline = time.monotonic() + 5
-        while True:
+        owner = getattr(self, "_pipe_fixture_pending_owner", None)
+        if owner is not None and (
+            owner.fd is not None or getattr(owner, "reaper_started", False)
+        ):
+            # waitpid(-1) could release the protected child before its timer
+            # settles. Keep the claim if the bounded wait expires.
             try:
-                child, _ = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                return
-            if time.monotonic() >= deadline:
-                raise TimeoutError("pipe fixture children remain unreaped")
-            if child == 0:
-                time.sleep(0.01)
+                reaper_done = owner.reaper_done.wait(timeout=5)
+            except BaseException as wait_error:
+                recorded_errors = tuple(owner.deferred_errors)
+                if recorded_errors:
+                    raise BaseExceptionGroup(
+                        "Q resume child cleanup wait interrupted",
+                        [*recorded_errors, wait_error],
+                    ) from wait_error
+                raise
+            if not reaper_done:
+                timeout_error = TimeoutError(
+                    "Q resume child reclamation has not finished"
+                )
+                recorded_errors = tuple(owner.deferred_errors)
+                if recorded_errors:
+                    raise BaseExceptionGroup(
+                        "Q resume child cleanup is still pending",
+                        [*recorded_errors, timeout_error],
+                    )
+                raise timeout_error
+            if owner.fd is not None:
+                raise RuntimeError("Q resume child reclamation left its handle open")
+        errors = []
+        if owner is not None:
+            errors.extend(owner.deferred_errors)
+            owner.deferred_errors.clear()
+            self._pipe_fixture_pending_owner = None
+        try:
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    child, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                except BaseException as error:  # noqa: BLE001 - retain owner diagnostics
+                    errors.append(error)
+                    break
+                if time.monotonic() >= deadline:
+                    errors.append(TimeoutError("pipe fixture children remain unreaped"))
+                    break
+                if child == 0:
+                    time.sleep(0.01)
+        except BaseException as error:  # noqa: BLE001 - retain owner diagnostics
+            errors.append(error)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup("pipe fixture child cleanup failed", errors)
 
     def test_pipe_fixture_remaining_child_drain_is_bounded(self):
         for mode in ("empty", "unpublished", "delayed", "timeout", "busy", "error"):
@@ -3202,6 +5158,64 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 killpg.assert_not_called()
                 if mode == "error":
                     self.assertIs(raised.exception, failure)
+
+    def test_pipe_fixture_drain_keeps_owner_error_on_retry_interruption(self):
+        prior = OSError("deferred cleanup failed")
+        interrupted = KeyboardInterrupt("retry interrupted")
+        owner = mock.Mock(fd=None, reaper_started=True, deferred_errors=[prior])
+        owner.reaper_done.wait.return_value = True
+        self._pipe_fixture_pending_owner = owner
+        with (
+            mock.patch.object(os, "waitpid", return_value=(0, 0)),
+            mock.patch.object(time, "sleep", side_effect=interrupted),
+            self.assertRaises(BaseExceptionGroup) as raised,
+        ):
+            self.drain_pipe_fixture_children()
+        self.assertEqual(raised.exception.exceptions, (prior, interrupted))
+        owner.reaper_done.wait.assert_called_once_with(timeout=5)
+
+    def test_pipe_fixture_drain_keeps_owner_error_on_reaper_wait_interruption(self):
+        for recorded in (False, True):
+            with self.subTest(recorded=recorded):
+                prior = OSError("deferred cleanup failed")
+                interrupted = KeyboardInterrupt("reaper wait interrupted")
+                owner = mock.Mock(
+                    fd=None,
+                    reaper_started=True,
+                    deferred_errors=[prior] if recorded else [],
+                )
+                owner.reaper_done.wait.side_effect = interrupted
+                self._pipe_fixture_pending_owner = owner
+                with (
+                    mock.patch.object(os, "waitpid") as waitpid,
+                    self.assertRaises(
+                        BaseExceptionGroup if recorded else KeyboardInterrupt
+                    ) as raised,
+                ):
+                    self.drain_pipe_fixture_children()
+                if recorded:
+                    self.assertEqual(raised.exception.exceptions, (prior, interrupted))
+                else:
+                    self.assertIs(raised.exception, interrupted)
+                self.assertIs(self._pipe_fixture_pending_owner, owner)
+                self.assertEqual(owner.deferred_errors, [prior] if recorded else [])
+                owner.reaper_done.wait.assert_called_once_with(timeout=5)
+                waitpid.assert_not_called()
+
+    def test_pipe_fixture_drain_keeps_owner_error_on_deadline_interruption(self):
+        prior = OSError("deferred cleanup failed")
+        interrupted = KeyboardInterrupt("clock interrupted")
+        owner = mock.Mock(fd=None, reaper_started=True, deferred_errors=[prior])
+        owner.reaper_done.wait.return_value = True
+        self._pipe_fixture_pending_owner = owner
+        with (
+            mock.patch.object(time, "monotonic", side_effect=interrupted),
+            mock.patch.object(os, "waitpid") as waitpid,
+            self.assertRaises(BaseExceptionGroup) as raised,
+        ):
+            self.drain_pipe_fixture_children()
+        self.assertEqual(raised.exception.exceptions, (prior, interrupted))
+        waitpid.assert_not_called()
 
     def test_pipe_fixture_adopter_drains_only_after_checks_unwind(self):
         for mode in (
@@ -3272,6 +5286,217 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                     )
                 elif mode == "drain-error":
                     self.assertIs(raised.exception, drain_error)
+
+    def test_pipe_fixture_generated_adopter_drains_owner_and_reports_errors(self):
+        process = mock.Mock(returncode=0)
+        process.communicate.return_value = (b"", b"")
+        with mock.patch.object(subprocess, "Popen", return_value=process) as popen:
+            self.run_pipe_fixture_adopter("fixture_check")
+        script = popen.call_args.args[0][2]
+        finalizer = script[script.index("try:\n    getattr(case, ") :]
+
+        for mode in (
+            "settled",
+            "closing",
+            "completed",
+            "timeout",
+            "coalesced",
+            "success",
+        ):
+            with self.subTest(mode=mode):
+                case = self.__class__()
+                prior = ValueError("original acknowledgement cause")
+                primary = RuntimeError("primary acknowledgement failure")
+                deferred = OSError("deferred fixture cleanup failure")
+                owner = None
+                if mode != "success":
+                    owner = mock.Mock(
+                        fd=77 if mode in ("settled", "timeout") else None,
+                        reaper_started=True,
+                    )
+                    owner.deferred_errors = (
+                        [] if mode in ("settled", "closing", "timeout") else [deferred]
+                    )
+                    if mode in ("settled", "closing"):
+
+                        def finish_owner(*, timeout, owner=owner, deferred=deferred):
+                            self.assertEqual(timeout, 5)
+                            owner.fd = None
+                            owner.deferred_errors.append(deferred)
+                            return True
+
+                        owner.reaper_done.wait.side_effect = finish_owner
+                    else:
+                        owner.reaper_done.wait.return_value = mode != "timeout"
+                case._pipe_fixture_pending_owner = owner
+
+                def check(mode=mode, primary=primary, prior=prior):
+                    if mode != "success":
+                        raise primary from prior
+
+                case.fixture_check = check
+                waits = (
+                    [ChildProcessError()]
+                    if mode in ("completed", "coalesced")
+                    else [(456, 0), ChildProcessError()]
+                )
+                if mode == "coalesced":
+                    waits = [(0, 0)]
+
+                def generic_wait(*args, owner=owner, waits=waits):
+                    self.assertEqual(args, (-1, os.WNOHANG))
+                    self.assertTrue(owner is None or owner.fd is None)
+                    item = waits.pop(0)
+                    if isinstance(item, BaseException):
+                        raise item
+                    return item
+
+                with (
+                    mock.patch.object(os, "waitpid", side_effect=generic_wait) as wait,
+                    mock.patch.object(
+                        time,
+                        "monotonic",
+                        side_effect=[10, 15, 20]
+                        if mode == "coalesced"
+                        else [10, 11, 12],
+                    ),
+                ):
+                    if mode == "success":
+                        exec(finalizer, {"case": case, "sys": sys})  # noqa: S102
+                    else:
+                        with self.assertRaises(RuntimeError) as raised:
+                            exec(finalizer, {"case": case, "sys": sys})  # noqa: S102
+                        self.assertIs(raised.exception, primary)
+                        self.assertIsInstance(primary.__cause__, BaseExceptionGroup)
+                        self.assertIs(primary.__cause__.exceptions[0], prior)
+                        cleanup = primary.__cause__.exceptions[1]
+                        if mode == "timeout":
+                            self.assertIsInstance(cleanup, TimeoutError)
+                            self.assertIs(case._pipe_fixture_pending_owner, owner)
+                            self.assertEqual(owner.fd, 77)
+                            wait.assert_not_called()
+                            owner.reaper_done.wait.assert_called_once_with(timeout=5)
+                            owner.reaper_done.wait.reset_mock()
+                            owner.reaper_done.wait.return_value = True
+                            owner.fd = None
+                            owner.deferred_errors.append(deferred)
+                            with (
+                                mock.patch.object(
+                                    os, "waitpid", side_effect=ChildProcessError
+                                ),
+                                self.assertRaises(OSError) as later,
+                            ):
+                                case.drain_pipe_fixture_children()
+                            self.assertIs(later.exception, deferred)
+                        elif mode == "coalesced":
+                            self.assertIsInstance(cleanup, BaseExceptionGroup)
+                            self.assertEqual(len(cleanup.exceptions), 2)
+                            self.assertIs(cleanup.exceptions[0], deferred)
+                            self.assertIsInstance(cleanup.exceptions[1], TimeoutError)
+                        else:
+                            self.assertIs(cleanup, deferred)
+                    if mode in ("settled", "closing"):
+                        self.assertEqual(wait.call_count, 2)
+                    if owner is not None:
+                        owner.reaper_done.wait.assert_called_once_with(timeout=5)
+                    if mode in ("settled", "closing", "completed", "coalesced"):
+                        self.assertIsNone(case._pipe_fixture_pending_owner)
+                        self.assertEqual(owner.deferred_errors, [])
+                        with mock.patch.object(
+                            os, "waitpid", side_effect=ChildProcessError
+                        ):
+                            case.drain_pipe_fixture_children()
+                    if mode == "success":
+                        self.assertEqual(wait.call_count, 2)
+
+    def test_pipe_fixture_generated_adopter_timeout_keeps_recorded_owner_error(self):
+        adopter = mock.Mock(returncode=0)
+        adopter.communicate.return_value = (b"", b"")
+        with mock.patch.object(subprocess, "Popen", return_value=adopter) as popen:
+            self.run_pipe_fixture_adopter("fixture_check")
+        script = popen.call_args.args[0][2]
+        finalizer = script[script.index("try:\n    getattr(case, ") :]
+
+        case = self.__class__()
+        prior = ValueError("original cause")
+        primary = RuntimeError("primary failure")
+        deferred = OSError("already recorded cleanup failure")
+        owner = mock.Mock(fd=77, reaper_started=True, deferred_errors=[deferred])
+        owner.reaper_done.wait.return_value = False
+        case._pipe_fixture_pending_owner = owner
+
+        def fail_check():
+            raise primary from prior
+
+        case.fixture_check = fail_check
+        with (
+            mock.patch.object(os, "waitpid") as generic_wait,
+            mock.patch.object(os, "killpg") as group_signal,
+            mock.patch.object(
+                signal, "pidfd_send_signal", create=True
+            ) as resume_signal,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            exec(finalizer, {"case": case, "sys": sys})  # noqa: S102
+
+        self.assertIs(raised.exception, primary)
+        self.assertIsInstance(primary.__cause__, BaseExceptionGroup)
+        self.assertIs(primary.__cause__.exceptions[0], prior)
+        cleanup = primary.__cause__.exceptions[1]
+        self.assertIsInstance(cleanup, BaseExceptionGroup)
+        self.assertEqual(len(cleanup.exceptions), 2)
+        self.assertIs(cleanup.exceptions[0], deferred)
+        self.assertIsInstance(cleanup.exceptions[1], TimeoutError)
+        self.assertIs(case._pipe_fixture_pending_owner, owner)
+        self.assertEqual(owner.deferred_errors, [deferred])
+        self.assertEqual(owner.fd, 77)
+        owner.reaper_done.wait.assert_called_once_with(timeout=5)
+        generic_wait.assert_not_called()
+        group_signal.assert_not_called()
+        resume_signal.assert_not_called()
+
+    def test_pipe_fixture_generated_adopter_sees_owner_finished_before_outer_cleanup(
+        self,
+    ):
+        adopter = mock.Mock(returncode=0)
+        adopter.communicate.return_value = (b"", b"")
+        with mock.patch.object(subprocess, "Popen", return_value=adopter) as popen:
+            self.run_pipe_fixture_adopter("fixture_check")
+        script = popen.call_args.args[0][2]
+        finalizer = script[script.index("try:\n    getattr(case, ") :]
+
+        case = self.__class__()
+        case.fixture_check = case.check_pipe_fixture_q_refusal
+        primary = RuntimeError("primary acknowledgement failure")
+        prior = ValueError("original acknowledgement cause")
+        deferred = OSError("deferred fixture cleanup failure")
+        owner = mock.Mock(fd=None, reaper_started=True, deferred_errors=[deferred])
+        owner.reaper_done.wait.return_value = True
+        bystander = mock.Mock(returncode=None)
+        process = mock.Mock(returncode=None)
+        process.__dict__["_pipe_fixture_resume"] = owner
+
+        def fail_finish(*_args, **_kwargs):
+            raise primary from prior
+
+        with (
+            mock.patch.object(subprocess, "Popen", side_effect=[bystander, process]),
+            mock.patch.object(case, "wait_pipe_fixture_ready"),
+            mock.patch.object(case, "finish_pipe_fixture", side_effect=fail_finish),
+            mock.patch.object(os, "waitpid", side_effect=ChildProcessError),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            exec(finalizer, {"case": case, "sys": sys})  # noqa: S102
+        self.assertIs(raised.exception, primary)
+        self.assertIsInstance(primary.__cause__, BaseExceptionGroup)
+        self.assertEqual(primary.__cause__.exceptions, (prior, deferred))
+        process.kill.assert_not_called()
+        process.wait.assert_not_called()
+        bystander.kill.assert_called_once_with()
+        bystander.wait.assert_called_once_with(timeout=5)
+        owner.reaper_done.wait.assert_called_once_with(timeout=5)
+        self.assertEqual(owner.deferred_errors, [])
+        self.assertIsNone(case._pipe_fixture_pending_owner)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux isolated adopter bounds")
     def test_pipe_fixture_adopter_bounds_and_retains_errors(self):
@@ -3415,6 +5640,7 @@ class MergeTimeoutObserverTests(unittest.TestCase):
                 self.assertEqual(sleep.call_count, int(mode == "delayed"))
 
     def check_pipe_fixture_q_refusal(self):
+        self._pipe_fixture_pending_owner = None
         bystander = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
             start_new_session=True,
@@ -3487,6 +5713,10 @@ class MergeTimeoutObserverTests(unittest.TestCase):
             cleanup_errors = []
             for child in (process, bystander):
                 if child is not None:
+                    owner = child.__dict__.get("_pipe_fixture_resume")
+                    if child is process and owner is not None and owner.reaper_started:
+                        self._pipe_fixture_pending_owner = owner
+                        continue
                     try:
                         child.kill()
                     except BaseException as error:  # noqa: BLE001 - defer cleanup errors
@@ -3831,6 +6061,89 @@ class MergeTimeoutObserverTests(unittest.TestCase):
             self.test_live_two_way_pipe_executable_and_exact_access_identities()
         cleanup.assert_called_once()
         kill.assert_not_called()
+
+    def test_pipe_fixture_normal_q_quiesces_attached_resume(self):
+        process = mock.Mock(pid=123, returncode=0)
+        resume = mock.Mock(fd=77)
+        process.__dict__["_pipe_fixture_resume"] = resume
+        self.finish_pipe_fixture(process)
+        process.communicate.assert_called_once_with(b"Q", timeout=5)
+        resume.quiesce.assert_called_once_with()
+        process.wait.assert_not_called()
+
+    @unittest.skipUnless(
+        sys.platform == "linux" and hasattr(os, "pidfd_open"),
+        "Linux pidfd fixture callback",
+    )
+    def test_pipe_fixture_normal_q_real_child_reaped_before_resume_quiesce(self):
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; assert sys.stdin.buffer.read(1) == b'Q'; print('q-consumed', flush=True)",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        owner = None
+        observed = []
+        try:
+            owner = _PidfdResume(process, 60)
+            communicate = process.communicate
+            quiesce = owner.quiesce
+
+            def observed_communicate(*args, **kwargs):
+                output, stderr = communicate(*args, **kwargs)
+                self.assertEqual(output, b"q-consumed\n")
+                self.assertEqual(stderr, b"")
+                observed.append("Q read and child reaped")
+                return output, stderr
+
+            def observed_quiesce():
+                self.assertEqual(process.returncode, 0)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(process.pid, os.WNOHANG)
+                observed.append("resume quiesce")
+                quiesce()
+
+            with (
+                mock.patch.object(process, "communicate", observed_communicate),
+                mock.patch.object(owner, "quiesce", observed_quiesce),
+                mock.patch.object(signal, "pidfd_send_signal", create=True) as send,
+            ):
+                self.finish_pipe_fixture(process, resume=owner)
+                send.assert_not_called()
+            self.assertEqual(observed, ["Q read and child reaped", "resume quiesce"])
+            self.assertTrue(owner.timer_done.is_set())
+            self.assertIsNone(owner.fd)
+        finally:
+            if owner is not None:
+                owner.timer.cancel()
+                owner.timer.join(timeout=5)
+                if owner.fd is not None:
+                    owner.defer_cleanup()
+                    owner.reaper_done.wait(timeout=5)
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+
+    def test_pipe_fixture_normal_q_failed_quiesce_transfers_once(self):
+        process = mock.Mock(pid=123, returncode=None)
+        resume = mock.Mock(fd=77)
+        failure = TimeoutError("callback still owns child")
+        resume.quiesce.side_effect = failure
+        with self.assertRaises(TimeoutError) as raised:
+            self.finish_pipe_fixture(process, resume=resume)
+        self.assertIs(raised.exception, failure)
+        resume.quiesce.assert_called_once_with()
+        resume.defer_cleanup.assert_called_once_with()
+        process.kill.assert_not_called()
+        process.wait.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "linux", "Linux executable/fd identity")
     def test_live_two_way_pipe_executable_and_exact_access_identities(self):
