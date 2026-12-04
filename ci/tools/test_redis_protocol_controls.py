@@ -80,7 +80,13 @@ from test_runtime_protocol import (
     record_scenario,
     record_split_frames,
     record_states,
+    reset_cases,
     script_states,
+    truncate_complete,
+    truncate_frames,
+    truncate_prefix,
+    truncate_settlement,
+    truncate_shutdown,
     wait_until,
 )
 from test_runtime_protocol import (
@@ -5383,6 +5389,421 @@ class CoalescedControls(unittest.TestCase):
         batch = CoalescedBatch([CoalescedFrame("record", "x", b"+OK\r\n")])
         with self.assertRaisesRegex(ValueError, "truncated record"):
             CoalescedPeer(*scripts_, [batch]).serve(io.BytesIO(b"*10\r\n$5\r\ncut"))
+
+
+class TruncateEofControls(unittest.TestCase):
+    def test_reuse_shutdown_rejects_late_old_callback(self):
+        old = row("callback", gen=1, slot=1, kind=0)
+        new = row("callback", gen=2, slot=1, kind=1, payload=b"a" * 40)
+        completion = "EA_DEADLINE complete id=1 queued=1 due=100 now=2 null=0\n"
+        captured = old + new + completion
+        protocol.truncate_reuse_shutdown(captured, captured)
+        for late in (old, completion):
+            with self.subTest(late=late), self.assertRaises(AssertionError):
+                protocol.truncate_reuse_shutdown(captured + late, captured)
+
+    def test_warm_fd_baseline_retries_transient_closed_socket(self):
+        class BaselineReached(Exception):
+            pass
+
+        stable = {"4": "socket:[redis]", "6": "socket:[listener]"}
+        transient = {**stable, "3": "socket:[closed-http]"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            worker = pathlib.Path("/proc/1357")
+            children = pathlib.Path("/proc/2468/task/2468/children")
+            peer = mock.Mock(port=12345, history=[[], []])
+            nginx = mock.Mock()
+            nginx.process.pid = 2468
+            original_read = pathlib.Path.read_text
+
+            def read_text(path, *args, **kwargs):
+                if path == children:
+                    return "1357\n"
+                return original_read(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(protocol, "scripts", return_value=(b"a", b"b")),
+                mock.patch.object(protocol, "TruncatePeer", return_value=peer),
+                mock.patch.object(protocol, "Nginx", return_value=nginx),
+                mock.patch.object(protocol, "fetch"),
+                mock.patch.object(
+                    protocol,
+                    "worker_fds",
+                    side_effect=[transient, stable, stable, stable],
+                ) as snapshots,
+                mock.patch.object(
+                    protocol, "deadline_redis_socket", side_effect=BaselineReached
+                ) as reached,
+                mock.patch.object(
+                    pathlib.Path, "read_text", autospec=True, side_effect=read_text
+                ),
+                self.assertRaises(BaselineReached),
+            ):
+                protocol.test_truncate_eof(
+                    root / "nginx", root / "module.so", root, 18080, "script-1", 1
+                )
+            self.assertEqual(snapshots.call_count, 4)
+            reached.assert_called_once_with(worker, peer.port)
+
+    def test_reuse_new_commands_require_callback_results_and_fifo_settlement(self):
+        old = row("callback", gen=1, slot=1, kind=0)
+        queue = lambda identity: f"EA_DEADLINE queue id={identity} queued=10 due=100\n"
+        complete = lambda identity: (
+            f"EA_DEADLINE complete id={identity} queued=10 due=100 now=20 null=0\n"
+        )
+        script_one = row("callback", gen=2, slot=1, kind=1, payload=b"a" * 40)
+        script_two = row("callback", gen=2, slot=2, kind=1, payload=b"b" * 40)
+        get = (
+            "EA_GET park id=5\nEA_COALESCE get id=5 kind=4 failures=0\n"
+            "EA_GET callback id=5\nEA_GET release id=5\nEA_GET resume id=5\n"
+        )
+        record = "EA_COALESCE record id=1 kind=2 failures=0\n" + record_row(
+            "callback",
+            gen=2,
+            id=1,
+            queued=1,
+            called=1,
+            nulls=0,
+            type=2,
+            elements=4,
+            armed=0,
+        )
+        suffix = (
+            queue(1)
+            + complete(1)
+            + script_one
+            + queue(2)
+            + complete(2)
+            + script_two
+            + queue(3)
+            + complete(3)
+            + get
+            + queue(4)
+            + complete(4)
+            + record
+        )
+        protocol.truncate_reuse_commands(old + suffix, old)
+        altered = (
+            suffix.replace(script_two, script_two.replace("kind=1", "kind=0")),
+            suffix.replace("get id=5 kind=4 failures=0", "get id=5 kind=0 failures=1"),
+            suffix.replace(
+                "record id=1 kind=2 failures=0", "record id=1 kind=1 failures=0"
+            ),
+            suffix.replace("type=2 elements=4", "type=1 elements=4"),
+            suffix + script_one,
+            suffix.replace(complete(4), ""),
+            suffix.replace(queue(4), ""),
+            suffix.replace(complete(4), complete(4) + complete(4)),
+            suffix.replace(complete(3), complete(3).replace("null=0", "null=1")),
+            suffix.replace(complete(4), complete(4).replace("due=100", "due=101")),
+            suffix.replace(
+                queue(3) + complete(3) + get + queue(4) + complete(4),
+                queue(3) + queue(4) + complete(4) + complete(3) + get,
+            ),
+        )
+        for index, variant in enumerate(altered):
+            with self.subTest(index=index), self.assertRaises(AssertionError):
+                protocol.truncate_reuse_commands(old + variant, old)
+
+    def test_reset_matrix_kind_dispatch_rejects_empty_selection(self):
+        for kind, expected in (("get-bulk", 0), ("get-nil", 3)):
+            stderr = io.StringIO()
+            with (
+                self.subTest(kind=kind),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "protocol",
+                        "--nginx-binary",
+                        "/binary",
+                        "--module",
+                        "/module",
+                        "--root",
+                        "/case",
+                        "--family",
+                        "truncate",
+                        "--case",
+                        "rst-matrix",
+                        "--kind",
+                        kind,
+                    ],
+                ),
+                mock.patch.object(protocol, "test_truncate_eof") as fixture,
+                contextlib.redirect_stderr(stderr),
+            ):
+                if expected:
+                    protocol_main()
+                    self.assertEqual(fixture.call_count, expected)
+                else:
+                    with self.assertRaises(SystemExit) as stopped:
+                        protocol_main()
+                    self.assertEqual(stopped.exception.code, 2)
+                    self.assertIn(
+                        "RESET matrix kind has no selected cases", stderr.getvalue()
+                    )
+                    fixture.assert_not_called()
+
+    def test_reset_cases_cover_each_complete_boundary_and_prefix(self):
+        frames = dict(truncate_frames())
+        self.assertEqual(len(reset_cases()), 12)
+        self.assertEqual(len(set(reset_cases())), 12)
+        for kind, split in reset_cases():
+            with self.subTest(kind=kind, split=split):
+                self.assertIn(split, (0, 1, len(frames[kind])))
+
+    def test_script_two_baseline_requires_slot_one_callback_and_reader(self):
+        check, _ = scripts(
+            pathlib.Path(__file__).resolve().parents[2]
+            / "src/ngx_http_error_abuse_module.c"
+        )
+        digest_bytes = digest(check)
+        frame = b"$40\r\n" + digest_bytes + b"\r\n"
+        callback = row(
+            "callback",
+            slot=1,
+            called=1,
+            outstanding=1,
+            timer=1,
+            kind=1,
+            payload=digest_bytes,
+        )
+        post = row(
+            "post",
+            slot=1,
+            called=1,
+            outstanding=1,
+            timer=1,
+            kind=1,
+            payload=digest_bytes,
+        )
+        reader = reader_row(
+            "read", length=len(frame), pos=len(frame), bytes=frame[-32:].hex()
+        )
+        valid = callback + post + reader
+        self.assertEqual(
+            protocol.truncate_script_two_baseline(valid, check), states(reader)[0]
+        )
+        for label, altered in (
+            ("callback absent", post + reader),
+            (
+                "wrong callback source",
+                callback.replace("slot=1", "slot=2") + post + reader,
+            ),
+            (
+                "callback not successful",
+                callback.replace("kind=1", "kind=0") + post + reader,
+            ),
+            ("post absent", callback + reader),
+            ("reader absent", callback + post),
+            ("reader incomplete", callback + post + reader.replace("pos=47", "pos=46")),
+        ):
+            with self.subTest(label=label):
+                self.assertIsNone(
+                    protocol.truncate_script_two_baseline(altered, check), label
+                )
+
+    def test_matrix_has_empty_and_every_internal_position(self):
+        frames = truncate_frames()
+        self.assertEqual(len(frames), 13)
+        self.assertEqual(len({name for name, _ in frames}), len(frames))
+        self.assertEqual(sum(len(wire) for _, wire in frames), 500)
+        for name, wire in frames:
+            with self.subTest(name=name):
+                self.assertGreater(len(wire), 1)
+
+    def test_consumed_prefix_rejects_all_reader_drift(self):
+        base = {"length": 94, "pos": 94, "bytes": ""}
+        for kind, wire in truncate_frames():
+            for split in range(1, len(wire)):
+                with self.subTest(kind=kind, split=split):
+                    pos, task = coalesced_position(wire, split)
+                    get = int(kind.startswith("get-"))
+                    valid = reader_row(
+                        "read",
+                        length=94 + split,
+                        pos=94 + pos,
+                        task=task,
+                        pending=1,
+                        tokens=get,
+                        parked=get,
+                        timer=1,
+                        bytes=wire[:split][-32:].hex(),
+                    )
+                    self.assertIsNotNone(
+                        truncate_prefix(valid, base, wire, split, kind)
+                    )
+                    for field, altered in (
+                        ("length", valid.replace(f"len={94 + split}", "len=1")),
+                        ("position", valid.replace(f"pos={94 + pos}", "pos=1")),
+                        ("task", valid.replace(f"task={task}", f"task={task + 1}")),
+                        ("pending", valid.replace("pending=1", "pending=0")),
+                        ("tokens", valid.replace(f"tokens={get}", f"tokens={1 - get}")),
+                        ("parked", valid.replace(f"parked={get}", f"parked={1 - get}")),
+                        ("timer", valid.replace("timer=1", "timer=0")),
+                        ("bytes", valid.replace("bytes=", "bytes=ff")),
+                    ):
+                        with self.subTest(field=field):
+                            self.assertIsNone(
+                                truncate_prefix(altered, base, wire, split, kind)
+                            )
+                    self.assertIsNone(truncate_prefix(valid, base, wire, 0, kind))
+
+    def test_reset_complete_requires_callback_and_reader(self):
+        wire = dict(truncate_frames())["script-1"]
+        callback = row("callback", slot=1, kind=1)
+        reader = reader_row(
+            "read", length=len(wire), pos=len(wire), bytes=wire[-32:].hex()
+        )
+        base = {"length": 0, "pos": 0, "bytes": ""}
+        self.assertEqual(
+            truncate_complete(callback + reader, base, wire, "script-1"),
+            states(reader)[0],
+        )
+        for altered in (
+            reader,
+            callback,
+            callback.replace("kind=1", "kind=0") + reader,
+            callback + reader.replace(f"pos={len(wire)}", "pos=1"),
+        ):
+            with self.subTest(altered=altered):
+                self.assertIsNone(truncate_complete(altered, base, wire, "script-1"))
+
+    def test_old_generation_callback_fd_reference_and_timer_controls(self):
+        callback = row("callback", slot=1, kind=0, called=1, outstanding=1) + row(
+            "callback", slot=2, kind=0, called=2, outstanding=0
+        )
+        completions = (
+            "EA_DEADLINE complete id=1 queued=1 due=1001 now=5 null=1\n"
+            "EA_DEADLINE complete id=2 queued=1 due=1001 now=5 null=1\n"
+        )
+        queues = (
+            "EA_DEADLINE queue id=1 queued=1 due=1001\n"
+            "EA_DEADLINE queue id=2 queued=1 due=1001\n"
+        )
+        cleanup = row(
+            "cleanup",
+            ready=0,
+            connected=0,
+            timer=0,
+            outstanding=2,
+            reconnect=0,
+            cleanup=1,
+        )
+        drained = row(
+            "drained",
+            ready=0,
+            connected=0,
+            timer=0,
+            outstanding=0,
+            reconnect=1,
+            cleanup=1,
+        )
+        log = (
+            queues
+            + callback
+            + completions
+            + cleanup
+            + "EA_BREAK disconnect status=-1 error=3 text=Server closed the connection\n"
+            + "event timer add: 0: 1000:2000\n"
+            + "EA_SCRIPT settled tokens=0 parked=0\n"
+            + drained
+        )
+        before = {"0": "/dev/null", "5": "socket:[old]"}
+        after = {"0": "/dev/null"}
+        self.assertEqual(
+            truncate_settlement(log, "script-1", "socket:[old]", before, after, 1)[
+                "callbacks"
+            ],
+            [("script", "1", 0, 0), ("script", "2", 0, 0)],
+        )
+        variants = (
+            (log.replace("error=3", "error=1"), before, after, "RST is not EOF"),
+            (log.replace("error=3", "error=6"), before, after, "timeout is not EOF"),
+            (
+                log.replace("Server closed the connection", "Broken pipe"),
+                before,
+                after,
+                "EOF text",
+            ),
+            (
+                log.replace("EA_BREAK disconnect", "EA_BREAK absent"),
+                before,
+                after,
+                "cause missing",
+            ),
+            (log + row("callback", slot=2, kind=0), before, after, "FIFO"),
+            (log.replace("null=1", "null=0", 1), before, after, "completion"),
+            (log.replace("queue id=2", "queue id=1"), before, after, "queue identity"),
+            (
+                log.replace("due=1001 now=5", "due=1002 now=5", 1),
+                before,
+                after,
+                "completion due",
+            ),
+            (log.replace("now=5", "now=1001", 1), before, after, "late completion"),
+            (
+                log + "EA_DEADLINE expiry owner=1 due=1001 now=1001\n",
+                before,
+                after,
+                "timeout",
+            ),
+            (log.replace("connected=0", "connected=1", 1), before, after, "cleanup"),
+            (
+                log.replace(cleanup, cleanup.replace("timer=0", "timer=1")),
+                before,
+                after,
+                "cleanup timer",
+            ),
+            (log.replace("tokens=0", "tokens=1"), before, after, "reference"),
+            (log.replace("parked=0", "parked=1"), before, after, "reference"),
+            (log.replace("reconnect=1", "reconnect=0"), before, after, "reconnect"),
+            (
+                log.replace("event timer add: 0: 1000:2000\n", ""),
+                before,
+                after,
+                "timer add",
+            ),
+            (log + "event timer del: 0: 2000\n", before, after, "timer fired"),
+            (log, before, {**after, "5": "socket:[old]"}, "fd"),
+            (log, before, {**after, "6": "socket:[new]"}, "fd"),
+        )
+        for altered, old, new, label in variants:
+            with self.subTest(label=label), self.assertRaises(AssertionError):
+                truncate_settlement(altered, "script-1", "socket:[old]", old, new, 1)
+
+        reset = log.replace("error=3", "error=1").replace(
+            "Server closed the connection", "Connection reset by peer"
+        )
+        truncate_settlement(reset, "script-1", "socket:[old]", before, after, 1, "rst")
+        for altered in (
+            log,
+            reset.replace("error=1", "error=6"),
+            reset.replace("Connection reset by peer", "Broken pipe"),
+            reset + "EA_BREAK disconnect status=-1 error=1 text=duplicate\n",
+        ):
+            with (
+                self.subTest(reset=altered),
+                self.assertRaisesRegex(AssertionError, "disconnect cause"),
+            ):
+                truncate_settlement(
+                    altered, "script-1", "socket:[old]", before, after, 1, "rst"
+                )
+
+        saved = truncate_settlement(log, "script-1", "socket:[old]", before, after, 1)
+        shutdown = log + "event timer del: 0: 2000\n"
+        truncate_shutdown(shutdown, saved)
+        for altered in (
+            log,
+            shutdown + row("callback", slot=2, kind=0),
+            shutdown + completions,
+            shutdown + row("previous", gen=1),
+            shutdown.replace("event timer del: 0: 2000", "event timer del: 0: 2001"),
+            shutdown + "event timer del: 0: 2000\n",
+        ):
+            with self.subTest(shutdown=altered), self.assertRaises(AssertionError):
+                truncate_shutdown(altered, saved)
 
 
 if __name__ == "__main__":

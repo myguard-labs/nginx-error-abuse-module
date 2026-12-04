@@ -5165,6 +5165,11 @@ ngx_http_error_abuse_redis_disconnect_callback(const redisAsyncContext *ac,
     ngx_http_error_abuse_redis_worker_t *worker;
 
     worker = ac->data;
+#if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
+    ngx_log_error(NGX_LOG_NOTICE, worker->log, 0,
+                  "EA_BREAK disconnect status=%d error=%d text=%s",
+                  status, ac->err, ac->errstr);
+#endif
     worker->context = NULL;
     worker->ready = 0;
     ngx_http_error_abuse_redis_arm_reconnect();
