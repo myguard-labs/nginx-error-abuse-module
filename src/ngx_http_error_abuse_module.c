@@ -12,6 +12,7 @@
 #include <openssl/hmac.h>
 #include <openssl/crypto.h>
 #if !(NGX_WIN32)
+#include <fcntl.h>
 #include <poll.h>
 #if (NGX_HTTP_ERROR_ABUSE_HAVE_FLOCK)
 #include <sys/file.h>
@@ -195,6 +196,10 @@ static void ngx_http_error_abuse_persist_complete(ngx_event_t *ev);
 typedef struct {
     ngx_array_t                         zones;
     ngx_http_error_abuse_redis_conf_t   redis;
+    ngx_slab_pool_t                    *persist_epoch_pool;
+#if !(NGX_WIN32)
+    ngx_atomic_uint_t                   persist_generation;
+#endif
 } ngx_http_error_abuse_main_conf_t;
 
 typedef struct {
@@ -332,6 +337,12 @@ static char *ngx_http_error_abuse_probe(ngx_conf_t *cf, ngx_command_t *cmd,
 static ngx_int_t ngx_http_error_abuse_probe_handler(ngx_http_request_t *r);
 #endif
 static ngx_int_t ngx_http_error_abuse_init_process(ngx_cycle_t *cycle);
+#if !(NGX_WIN32)
+static ngx_int_t ngx_http_error_abuse_init_module(ngx_cycle_t *cycle);
+static void ngx_http_error_abuse_retire_old_epoch(ngx_cycle_t *cycle);
+static void ngx_http_error_abuse_adopt_persist_epoch(
+    ngx_http_error_abuse_main_conf_t *mcf);
+#endif
 static void ngx_http_error_abuse_exit_process(ngx_cycle_t *cycle);
 static void *ngx_http_error_abuse_create_main_conf(ngx_conf_t *cf);
 static void *ngx_http_error_abuse_create_loc_conf(ngx_conf_t *cf);
@@ -345,6 +356,12 @@ static char *ngx_http_error_abuse_enable(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static ngx_int_t ngx_http_error_abuse_init_zone(ngx_shm_zone_t *shm_zone,
     void *data);
+#if !(NGX_WIN32)
+static ngx_int_t ngx_http_error_abuse_init_persist_epoch(
+    ngx_shm_zone_t *shm_zone, void *data);
+static ngx_int_t ngx_http_error_abuse_register_persist_epoch(
+    ngx_conf_t *cf, ngx_http_error_abuse_main_conf_t *mcf);
+#endif
 static void ngx_http_error_abuse_rbtree_insert(ngx_rbtree_node_t *temp,
     ngx_rbtree_node_t *node, ngx_rbtree_node_t *sentinel);
 static void ngx_http_error_abuse_persist_handler(ngx_event_t *ev);
@@ -402,6 +419,13 @@ static int ngx_http_error_abuse_redis_command_argv(redisAsyncContext *ac,
 
 static ngx_http_output_header_filter_pt ngx_http_error_abuse_next_header_filter;
 static ngx_http_error_abuse_redis_worker_t ngx_http_error_abuse_redis_worker;
+#if !(NGX_WIN32)
+/* Worker-local generation; the counter and publish lock live in a stable
+ * shared zone across size-changing reloads. */
+static char               ngx_http_error_abuse_persist_epoch_tag;
+static ngx_slab_pool_t  *ngx_http_error_abuse_persist_epoch_pool;
+static ngx_atomic_uint_t ngx_http_error_abuse_persist_generation;
+#endif
 
 #if (NGX_HTTP_ERROR_ABUSE_TEST_GET_TRACE)
 /* CI-only, single event-loop observer; no request pointers are retained.
@@ -750,7 +774,11 @@ ngx_module_t ngx_http_error_abuse_module = {
     ngx_http_error_abuse_commands,
     NGX_HTTP_MODULE,
     NULL,
+#if !(NGX_WIN32)
+    ngx_http_error_abuse_init_module,
+#else
     NULL,
+#endif
     ngx_http_error_abuse_init_process,
     NULL,
     NULL,
@@ -2028,6 +2056,128 @@ ngx_http_error_abuse_rbtree_insert(ngx_rbtree_node_t *temp,
     ngx_rbt_red(node);
 }
 
+#if !(NGX_WIN32)
+static ngx_int_t
+ngx_http_error_abuse_init_persist_epoch(ngx_shm_zone_t *shm_zone, void *data)
+{
+    ngx_slab_pool_t                  *pool;
+    ngx_atomic_t                     *epoch;
+    ngx_http_error_abuse_main_conf_t *mcf;
+
+    mcf = shm_zone->data;
+    if (data != NULL) {
+        mcf->persist_epoch_pool =
+            ((ngx_http_error_abuse_main_conf_t *) data)->persist_epoch_pool;
+        return NGX_OK;
+    }
+
+    pool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+    if (!shm_zone->shm.exists) {
+        epoch = ngx_slab_alloc(pool, sizeof(ngx_atomic_t));
+        if (epoch == NULL) {
+            return NGX_ERROR;
+        }
+        *epoch = 0;
+        pool->data = (void *) epoch;
+    }
+    mcf->persist_epoch_pool = pool;
+    return NGX_OK;
+}
+
+static ngx_int_t
+ngx_http_error_abuse_register_persist_epoch(ngx_conf_t *cf,
+    ngx_http_error_abuse_main_conf_t *mcf)
+{
+    ngx_shm_zone_t *epoch_zone;
+    /* Braces are rejected for user error_abuse zone names. */
+    ngx_str_t       epoch_name =
+        ngx_string("{__error_abuse_persist_epoch}");
+
+    epoch_zone = ngx_shared_memory_add(cf, &epoch_name,
+        2 * ngx_pagesize, &ngx_http_error_abuse_persist_epoch_tag);
+    if (epoch_zone == NULL || epoch_zone->data != NULL) {
+        return NGX_ERROR;
+    }
+    epoch_zone->init = ngx_http_error_abuse_init_persist_epoch;
+    epoch_zone->data = mcf;
+    return NGX_OK;
+}
+
+static void
+ngx_http_error_abuse_retire_old_epoch(ngx_cycle_t *cycle)
+{
+    ngx_uint_t                         i;
+    ngx_http_error_abuse_main_conf_t *mcf;
+    ngx_slab_pool_t                  *pool;
+
+    /* A module-loaded cycle without an http block has no epoch zone.  The
+     * old mapping is still live during init_module; retire its writers here. */
+    if (cycle->old_cycle == NULL || cycle->old_cycle->conf_ctx == NULL
+        || cycle->old_cycle->modules == NULL)
+    {
+        return;
+    }
+    for (i = 0; cycle->old_cycle->modules[i] != NULL; i++) {
+        if (cycle->old_cycle->modules[i] == &ngx_http_error_abuse_module) {
+            break;
+        }
+    }
+    if (cycle->old_cycle->modules[i] == NULL) {
+        return;
+    }
+    mcf = ngx_http_cycle_get_module_main_conf(cycle->old_cycle,
+                                              ngx_http_error_abuse_module);
+    if (mcf != NULL && mcf->persist_epoch_pool != NULL) {
+        pool = mcf->persist_epoch_pool;
+        (void) ngx_atomic_fetch_add((ngx_atomic_t *) pool->data, 1);
+    }
+}
+
+/* ngx_init_modules() runs after ngx_init_cycle() has passed its recoverable
+ * failure points, before the master forks workers.  Assign the cycle's
+ * generation here so a delayed worker start or respawn cannot advance it. */
+static ngx_int_t
+ngx_http_error_abuse_init_module(ngx_cycle_t *cycle)
+{
+    ngx_http_error_abuse_main_conf_t *mcf;
+    ngx_slab_pool_t                  *pool;
+
+    /* A single process has no draining worker from an older cycle.  Its
+     * init_process callback runs only once, so keep that process's epoch. */
+    if (ngx_process == NGX_PROCESS_SINGLE) {
+        return NGX_OK;
+    }
+
+    mcf = ngx_http_cycle_get_module_main_conf(cycle,
+                                              ngx_http_error_abuse_module);
+    if (mcf == NULL) {
+        ngx_http_error_abuse_retire_old_epoch(cycle);
+        return NGX_OK;
+    }
+    pool = mcf->persist_epoch_pool;
+    if (pool == NULL) {
+        return NGX_ERROR;
+    }
+
+    /* The master must not wait on a worker-owned mutex during reload: a
+     * dead worker is reaped only after the master leaves this callback.
+     * This advance precedes new worker startup.  Writers sharing this zone
+     * serialize their final check and rename with each other. */
+    mcf->persist_generation =
+        ngx_atomic_fetch_add((ngx_atomic_t *) pool->data, 1) + 1;
+
+    return NGX_OK;
+}
+
+static void
+ngx_http_error_abuse_adopt_persist_epoch(
+    ngx_http_error_abuse_main_conf_t *mcf)
+{
+    ngx_http_error_abuse_persist_epoch_pool = mcf->persist_epoch_pool;
+    ngx_http_error_abuse_persist_generation = mcf->persist_generation;
+}
+#endif
+
 static ngx_int_t
 ngx_http_error_abuse_init_zone(ngx_shm_zone_t *shm_zone, void *data)
 {
@@ -2385,6 +2535,19 @@ ngx_http_error_abuse_persist_path(ngx_conf_t *cf, ngx_str_t *path)
     {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "invalid error_abuse persistence filename");
+        return NGX_ERROR;
+    }
+
+    /* A prior cycle may still hold this inode.  Reserving the suffix for all
+     * persistence paths also covers reloads where the other zone is gone. */
+    if (leaf_len >= sizeof(".eab-publish") - 1
+        && ngx_strncasecmp(leaf + leaf_len - (sizeof(".eab-publish") - 1),
+                           (u_char *) ".eab-publish",
+                           sizeof(".eab-publish") - 1) == 0)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "error_abuse persistence filename overlaps a "
+                           "publication lease");
         return NGX_ERROR;
     }
 
@@ -3908,6 +4071,14 @@ ngx_http_error_abuse_init(ngx_conf_t *cf)
         }
 #endif
     }
+
+#if !(NGX_WIN32)
+    /* Keep one publication lock through persistence-off cycles.  A draining
+     * writer and a later replacement must never use different locks. */
+    if (ngx_http_error_abuse_register_persist_epoch(cf, mcf) != NGX_OK) {
+        return NGX_ERROR;
+    }
+#endif
 
     for (var = ngx_http_error_abuse_variables; var->name.len; var++) {
         ngx_http_variable_t *v = ngx_http_add_variable(
@@ -5456,6 +5627,7 @@ ngx_http_error_abuse_init_process(ngx_cycle_t *cycle)
     {
         return NGX_OK;
     }
+    ngx_http_error_abuse_adopt_persist_epoch(mcf);
 #endif
 
     zones = mcf->zones.elts;
@@ -5519,7 +5691,7 @@ ngx_http_error_abuse_save_final(ngx_http_error_abuse_zone_t *zone,
         }
         ngx_msleep(10);
     }
-    if (rc != NGX_OK) {
+    if (rc != NGX_OK && rc != NGX_DECLINED) {
         ngx_log_error(NGX_LOG_ERR, log, 0,
                       "error_abuse: final snapshot save failed for \"%V\"",
                       &zone->persist);
@@ -5616,6 +5788,15 @@ ngx_http_error_abuse_persist_handler(ngx_event_t *ev)
     ngx_http_error_abuse_zone_t  *zone;
 
     zone = ev->data;
+
+#if !(NGX_WIN32)
+    if (ngx_http_error_abuse_persist_epoch_pool != NULL
+        && *(ngx_atomic_t *) ngx_http_error_abuse_persist_epoch_pool->data
+           != ngx_http_error_abuse_persist_generation)
+    {
+        return;
+    }
+#endif
 
     owner_rc = ngx_http_error_abuse_platform_owner_try(zone, ev->log);
     if (owner_rc != NGX_OK) {
@@ -6105,9 +6286,9 @@ ngx_http_error_abuse_prepare_temp(ngx_str_t *persist, u_char *tmp,
     return lease;
 }
 
-/* PERF-1: write a prepared snapshot buffer to disk. Pure I/O — no shared
- * memory, no mutex — so it is safe to run on a thread-pool task off the event
- * loop. Does not free `buffer`. */
+/* PERF-1: write a prepared snapshot buffer off the event loop.  The shared
+ * lock covers only the final epoch check and rename, never the bulk write or
+ * fsync. Does not free `buffer`. */
 static ngx_int_t
 ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
     ngx_str_t *persist, ngx_log_t *log)
@@ -6131,6 +6312,16 @@ ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
         ngx_free(tmp);
         return status;
     }
+#if !(NGX_WIN32)
+    if (ngx_http_error_abuse_persist_epoch_pool == NULL
+        || *(ngx_atomic_t *) ngx_http_error_abuse_persist_epoch_pool->data
+           != ngx_http_error_abuse_persist_generation)
+    {
+        (void) ngx_close_file(lease);
+        ngx_free(tmp);
+        return NGX_DECLINED;
+    }
+#endif
     fd = ngx_http_error_abuse_platform_create_temp(tmp, log);
     if (fd == NGX_INVALID_FILE) {
         ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
@@ -6176,7 +6367,27 @@ ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
         return NGX_ERROR;
     }
 
+#if !(NGX_WIN32)
+    if (!ngx_shmtx_trylock(&ngx_http_error_abuse_persist_epoch_pool->mutex)) {
+        (void) ngx_delete_file(tmp);
+        (void) ngx_close_file(lease);
+        ngx_free(tmp);
+        return NGX_AGAIN;
+    }
+    if (*(ngx_atomic_t *) ngx_http_error_abuse_persist_epoch_pool->data
+        != ngx_http_error_abuse_persist_generation)
+    {
+        ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
+        (void) ngx_delete_file(tmp);
+        (void) ngx_close_file(lease);
+        ngx_free(tmp);
+        return NGX_DECLINED;
+    }
+#endif
     if (ngx_http_error_abuse_platform_replace(tmp, persist, log) != NGX_OK) {
+#if !(NGX_WIN32)
+        ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
+#endif
         ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
                       ngx_rename_file_n " \"%s\" to \"%V\" failed",
                       tmp, persist);
@@ -6185,6 +6396,9 @@ ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
         ngx_free(tmp);
         return NGX_ERROR;
     }
+#if !(NGX_WIN32)
+    ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
+#endif
 
     /* STAB-2: fsync the parent directory so the rename itself is durable. */
     ngx_http_error_abuse_platform_sync_parent(persist->data, log);
@@ -6198,15 +6412,97 @@ ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
 
 /* Preserve snapshot writing on Unix targets without description-scoped locks.
  * Their legacy unique temps cannot be reclaimed safely. */
-/* PERF-1: write a prepared snapshot buffer to disk. Pure I/O — no shared
- * memory, no mutex — so it is safe to run on a thread-pool task off the event
- * loop. Does not free `buffer`. */
+/* A no-http reload drops the shared epoch zone.  Its old writer and a later
+ * writer then have different shared mutexes.  A stable record lock closes that
+ * gap without making the master wait for a worker.  The sidecar is never
+ * removed: unlinking it would let two generations lock different inodes. */
+static ngx_fd_t
+ngx_http_error_abuse_publication_lease(ngx_str_t *persist, ngx_log_t *log,
+    ngx_int_t *status)
+{
+    u_char           *path;
+    ngx_fd_t          fd;
+    ngx_file_info_t   fi;
+    ngx_uint_t        fresh;
+    struct flock      lock;
+
+    *status = NGX_ERROR;
+    path = ngx_alloc(persist->len + sizeof(".eab-publish"), log);
+    if (path == NULL) {
+        return NGX_INVALID_FILE;
+    }
+    ngx_sprintf(path, "%V.eab-publish%Z", persist);
+    fd = ngx_open_file(path, NGX_FILE_RDWR,
+                       O_CREAT|O_EXCL|O_NOFOLLOW, 0600);
+    fresh = fd != NGX_INVALID_FILE;
+    if (!fresh && ngx_errno == NGX_EEXIST) {
+        fd = ngx_open_file(path, NGX_FILE_RDWR, O_NOFOLLOW, 0600);
+    }
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                      "cannot open error_abuse publication lease \"%s\"", path);
+        ngx_free(path);
+        return fd;
+    }
+    /* A restrictive inherited umask may remove owner write permission.  Set
+     * the mode only on our new inode; never repair an existing sidecar. */
+    if (fresh && fchmod(fd, 0600) == -1) {
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                      "cannot set error_abuse publication lease mode \"%s\"",
+                      path);
+        (void) ngx_close_file(fd);
+        ngx_free(path);
+        return NGX_INVALID_FILE;
+    }
+    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                      "cannot inspect error_abuse publication lease \"%s\"",
+                      path);
+        (void) ngx_close_file(fd);
+        ngx_free(path);
+        return NGX_INVALID_FILE;
+    }
+    if (!ngx_is_file(&fi) || fi.st_uid != geteuid()
+        || (fi.st_mode & 0777) != 0600
+        || fi.st_nlink != 1)
+    {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "error_abuse publication lease \"%s\" must be a "
+                      "single-link regular mode-0600 file owned by the worker",
+                      path);
+        (void) ngx_close_file(fd);
+        ngx_free(path);
+        return NGX_INVALID_FILE;
+    }
+    ngx_memzero(&lock, sizeof(lock));
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &lock) == -1) {
+        if (ngx_errno == NGX_EACCES || ngx_errno == NGX_EAGAIN) {
+            *status = NGX_AGAIN;
+        } else {
+            ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                          "cannot lock error_abuse publication lease \"%s\"",
+                          path);
+        }
+        (void) ngx_close_file(fd);
+        ngx_free(path);
+        return NGX_INVALID_FILE;
+    }
+    ngx_free(path);
+    *status = NGX_OK;
+    return fd;
+}
+
+/* PERF-1: write a prepared snapshot off the event loop.  The shared and
+ * per-snapshot locks cover only the final epoch check and rename. */
 static ngx_int_t
 ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
     ngx_str_t *persist, ngx_log_t *log)
 {
     u_char     *tmp;
-    ngx_fd_t    fd;
+    ngx_fd_t    fd, lease;
+    ngx_int_t   status;
     ngx_uint_t  i;
 
     tmp = ngx_alloc(persist->len + 64, log);
@@ -6267,7 +6563,34 @@ ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
         return NGX_ERROR;
     }
 
+    /* No flock lease exists on this Unix target. Serialize publication with
+     * the cycle's shared lock and the stable per-snapshot record lock. */
+    if (ngx_http_error_abuse_persist_epoch_pool == NULL
+        || !ngx_shmtx_trylock(&ngx_http_error_abuse_persist_epoch_pool->mutex))
+    {
+        (void) ngx_delete_file(tmp);
+        ngx_free(tmp);
+        return NGX_AGAIN;
+    }
+    lease = ngx_http_error_abuse_publication_lease(persist, log, &status);
+    if (lease == NGX_INVALID_FILE) {
+        ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
+        (void) ngx_delete_file(tmp);
+        ngx_free(tmp);
+        return status;
+    }
+    if (*(ngx_atomic_t *) ngx_http_error_abuse_persist_epoch_pool->data
+        != ngx_http_error_abuse_persist_generation)
+    {
+        (void) ngx_close_file(lease);
+        ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
+        (void) ngx_delete_file(tmp);
+        ngx_free(tmp);
+        return NGX_DECLINED;
+    }
     if (ngx_http_error_abuse_platform_replace(tmp, persist, log) != NGX_OK) {
+        (void) ngx_close_file(lease);
+        ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
         ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
                       ngx_rename_file_n " \"%s\" to \"%V\" failed",
                       tmp, persist);
@@ -6275,6 +6598,8 @@ ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
         ngx_free(tmp);
         return NGX_ERROR;
     }
+    (void) ngx_close_file(lease);
+    ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
 
     /* STAB-2: fsync the parent directory so the rename itself is durable. */
     ngx_http_error_abuse_platform_sync_parent(persist->data, log);

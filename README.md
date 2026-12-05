@@ -144,8 +144,15 @@ and do not put your own files in its `owner` or `snapshot` paths. On POSIX it
 must have mode 0700, with a regular, single-link mode-0600 marker owned by the
 worker user. Unix uses description-scoped `flock` leases; configure probes this
 capability. Targets without it retain legacy unique temporary writes, without
-automatic stale cleanup. Windows requests an owner-only ACL and rejects reparse
-points. Use a volume supporting persistent ACLs (such as NTFS); without that
+automatic stale cleanup. They also keep a permanent `<persist>.eab-publish`
+file for a nonblocking record lock across reload generations, including a
+cycle without an `http` block. Keep that regular mode-0600 file owned by the
+worker user and do not remove it while nginx runs. On POSIX, `persist=` filenames
+ending in `.eab-publish`, in any letter case, are reserved so a later reload
+cannot use an earlier cycle's lock file as a snapshot destination. Windows
+requests an owner-only ACL
+and rejects reparse points. Use a volume supporting persistent ACLs (such as
+NTFS); without that
 support the requested ACL has no effect. On upgrade, the worker also needs
 `FILE_ADD_SUBDIRECTORY` on the persistence parent to create the reserved directory;
 permission to create snapshot files alone is insufficient. Directory-creation

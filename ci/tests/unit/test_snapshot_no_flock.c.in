@@ -1,0 +1,126 @@
+/* Copyright (C) 2026 Thijs Eilander
+ * SPDX-License-Identifier: BSD-2-Clause */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef unsigned char u_char;
+typedef int ngx_fd_t;
+typedef int ngx_int_t;
+typedef int ngx_err_t;
+typedef unsigned int ngx_uint_t;
+typedef int ngx_log_t;
+typedef struct stat ngx_file_info_t;
+typedef volatile unsigned long ngx_atomic_t;
+typedef struct { size_t len; u_char *data; } ngx_str_t;
+typedef struct { void *data; int mutex; } ngx_slab_pool_t;
+
+#define NGX_WIN32 0
+#define NGX_HTTP_ERROR_ABUSE_HAVE_FLOCK 0
+#define NGX_OK 0
+#define NGX_ERROR -1
+#define NGX_AGAIN -2
+#define NGX_DECLINED -5
+#define NGX_INVALID_FILE -1
+#define NGX_FILE_ERROR -1
+#define NGX_FILE_RDWR O_RDWR
+#define NGX_FILE_WRONLY O_WRONLY
+#define NGX_FILE_OWNER_ACCESS 0600
+#define NGX_EACCES EACCES
+#define NGX_EAGAIN EAGAIN
+#define NGX_EEXIST EEXIST
+#define NGX_EINTR EINTR
+#define NGX_LOG_ERR 3
+#define NGX_LOG_WARN 4
+#define NGX_MAX_PATH 4096
+#define ngx_errno errno
+#define ngx_inline inline
+#define ngx_pid getpid()
+#define ngx_random() rand()
+#define ngx_alloc(n, log) malloc(n)
+#define ngx_free free
+#define ngx_memcpy memcpy
+#define ngx_memzero(p, n) memset(p, 0, n)
+#define ngx_open_file(path, mode, flags, access) \
+    open((char *) path, (mode) | (flags), access)
+#define ngx_open_file_n "open()"
+#define ngx_rename_file_n "rename()"
+#define ngx_write_fd_n "write()"
+#define ngx_close_file_n "close()"
+#define ngx_fd_info fstat
+#define ngx_is_file(fi) S_ISREG((fi)->st_mode)
+#define ngx_close_file close
+#define ngx_write_fd write
+#define ngx_delete_file(path) unlink((char *) path)
+#define ngx_rename_file(a, b) rename((char *) a, (char *) b)
+
+static void ngx_log_error(int level, ngx_log_t *log, int err,
+                          const char *format, ...)
+{
+    va_list ap;
+    (void) level;
+    (void) log;
+    (void) err;
+    va_start(ap, format);
+    vfprintf(stderr, format, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
+
+static ngx_atomic_t epoch = 1;
+static ngx_slab_pool_t pool = {(void *) &epoch, 0};
+static ngx_slab_pool_t *ngx_http_error_abuse_persist_epoch_pool = &pool;
+static unsigned long ngx_http_error_abuse_persist_generation = 1;
+
+static int ngx_shmtx_trylock(int *lock)
+{
+    if (*lock) { return 0; }
+    *lock = 1;
+    return 1;
+}
+static void ngx_shmtx_unlock(int *lock) { *lock = 0; }
+
+static u_char *ngx_sprintf(u_char *out, const char *format, ...)
+{
+    va_list ap;
+    ngx_str_t *path;
+    va_start(ap, format);
+    path = va_arg(ap, ngx_str_t *);
+    if (strstr(format, ".tmp.") != NULL) {
+        int pid = va_arg(ap, int);
+        uint64_t nonce = va_arg(ap, uint64_t);
+        snprintf((char *) out, path->len + 64, "%s.tmp.%d.%llx",
+                 path->data, pid, (unsigned long long) nonce);
+    } else {
+        snprintf((char *) out, path->len + 64, "%s.eab-publish", path->data);
+    }
+    va_end(ap);
+    return out + strlen((char *) out);
+}
+
+/* PRODUCTION_FUNCTIONS */
+
+int main(int argc, char **argv)
+{
+    ngx_str_t path;
+    ngx_int_t status;
+    if (argc != 3) { return 2; }
+    if (getenv("EA_UMASK") != NULL) {
+        umask((mode_t) strtol(getenv("EA_UMASK"), NULL, 8));
+    }
+    path.data = (u_char *) argv[1];
+    path.len = strlen(argv[1]);
+    status = ngx_http_error_abuse_write_file((u_char *) argv[2],
+                                             strlen(argv[2]), &path, NULL);
+    if (status == NGX_OK) { return 0; }
+    if (status == NGX_AGAIN) { return 3; }
+    if (status == NGX_DECLINED) { return 5; }
+    return 4;
+}

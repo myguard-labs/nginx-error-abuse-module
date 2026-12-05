@@ -25,6 +25,7 @@ typedef struct { size_t len; u_char *data; } ngx_str_t;
 #define NGX_OK 0
 #define NGX_ERROR (-1)
 #define NGX_AGAIN (-2)
+#define NGX_DECLINED (-5)
 #define NGX_INVALID_FILE (-1)
 #define NGX_FILE_ERROR (-1)
 #define NGX_FILE_RDWR O_RDWR
@@ -75,6 +76,20 @@ static void ngx_msleep(int delay)
     }
 }
 typedef struct { ngx_str_t persist; } ngx_http_error_abuse_zone_t;
+typedef volatile unsigned long ngx_atomic_t;
+typedef struct { void *data; int mutex; } ngx_slab_pool_t;
+static ngx_atomic_t test_epoch = 1;
+static ngx_slab_pool_t test_epoch_pool = { (void *) &test_epoch, 0 };
+static ngx_slab_pool_t *ngx_http_error_abuse_persist_epoch_pool =
+    &test_epoch_pool;
+static unsigned long ngx_http_error_abuse_persist_generation = 1;
+static int ngx_shmtx_trylock(int *lock)
+{
+    if (*lock) { return 0; }
+    *lock = 1;
+    return 1;
+}
+static void ngx_shmtx_unlock(int *lock) { *lock = 0; }
 
 static u_char *
 ngx_sprintf(u_char *out, const char *format, ngx_str_t *path)
@@ -163,6 +178,9 @@ paused_create(u_char *path, ngx_log_t *log)
         fflush(stdout);
         (void) getchar();
     }
+    if (fd != -1 && getenv("EA_STALE_AFTER_CREATE") != NULL) {
+        test_epoch = 2;
+    }
     return fd;
 }
 
@@ -183,6 +201,7 @@ int main(int argc, char **argv)
 {
     ngx_str_t path;
     if (argc != 2) { return 2; }
+    if (getenv("EA_STALE") != NULL) { test_epoch = 2; }
     path.data = (u_char *) argv[1];
     path.len = strlen(argv[1]);
     if (getenv("EA_FINAL") != NULL) {
