@@ -1,4 +1,4 @@
-# sync-sha: d0fbcd1a759a38a2406611fd47f189ceca4cbaa9f477dbd326bb49e327b45067
+# sync-sha: ad0ced4229d0edf8b32968e88944efac259e22699b76c484e1533364b7ca2481
 name: Build and Test
 
 env:
@@ -87,6 +87,7 @@ jobs:
           CC=clang python3 ci/tools/test_redis_initial.py --negative-controls
           CC=clang python3 ci/tools/test_snapshot_open.py --negative-controls
           CC=clang python3 ci/tools/test_snapshot_temp.py --negative-controls
+          CC=clang python3 ci/tools/test_persist_epoch.py
           python3 -m unittest ci.tools.test_fuzz_namespace
           bash ci/tools/test-ci-build-source.sh
           # The runtime driver's path is assembled from two variables rather
@@ -375,6 +376,14 @@ jobs:
             --module "$build/ngx_http_error_abuse_module.so" \
             --root "$hup_root" \
             --port "$TEST_BASE_PORT"
+          for size in 2m 1m invalid toggle; do
+            python3 ci/tools/test_persist_reload.py \
+              --nginx-binary "$build/nginx" \
+              --module "$build/ngx_http_error_abuse_module.so" \
+              --root "$RUNNER_TEMP/persist-reload-$size" \
+              --port "$TEST_BASE_PORT" \
+              --size "$size"
+          done
 
       - name: Run secret configuration and reload controls
         run: |

@@ -56,11 +56,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="snapshot-temp-") as directory:
         build = pathlib.Path(directory)
 
-        def compile_body(body, label, final_body=final):
+        def compile_body(body, label, final_body=final, writer_body=writer):
             generated = build / (label + ".c")
             generated.write_text(
                 template.replace("/* PRODUCTION_HELPERS */", body)
-                .replace("/* PRODUCTION_WRITER */", writer)
+                .replace("/* PRODUCTION_WRITER */", writer_body)
                 .replace("/* PRODUCTION_FINAL */", final_body)
             )
             binary = build / label
@@ -164,6 +164,8 @@ def main():
                         env = {"EA_FINAL": "success"}
                     elif case == "shutdown-error":
                         env = {"EA_FINAL": "error", "EA_SAVE_ERROR": "1"}
+                    elif case == "shutdown-stale":
+                        env = {"EA_FINAL": "success", "EA_STALE": "1"}
                     elif case == "shutdown-invalid":
                         namespace.mkdir(mode=0o700)
                         (namespace / "owner").write_bytes(b"x" * len(MAGIC))
@@ -194,6 +196,19 @@ def main():
                     assert run(binary, path, EA_SAME_PROCESS="1") == 0, (
                         "same-process: live lease was stolen"
                     )
+                elif case in ("stale-before", "stale-after-create"):
+                    variable = (
+                        "EA_STALE"
+                        if case == "stale-before"
+                        else "EA_STALE_AFTER_CREATE"
+                    )
+                    assert run(binary, path, **{variable: "1"}) == 1, (
+                        "stale generation was accepted"
+                    )
+                    assert path.read_bytes() == b"old snapshot", (
+                        "stale generation replaced snapshot"
+                    )
+                    assert not slot.exists(), "stale generation stranded temp"
                 elif case in ("marker-fsync", "data-fsync"):
                     failure = "1" if case == "marker-fsync" else "2"
                     assert run(binary, path, EA_FSYNC_FAIL=failure) == 1, (
@@ -297,6 +312,9 @@ def main():
                     "shutdown-busy",
                     "shutdown-invalid",
                     "shutdown-error",
+                    "shutdown-stale",
+                    "stale-before",
+                    "stale-after-create",
                 ):
                     assert path.read_bytes() == b"new snapshot", "new snapshot missing"
                 print(f"OK: {case}", flush=True)
@@ -307,6 +325,8 @@ def main():
             "marker-short-error",
             "initial-race",
             "same-process",
+            "stale-before",
+            "stale-after-create",
             "interrupted",
             "concurrent",
             "shutdown-immediate",
@@ -315,6 +335,7 @@ def main():
             "shutdown-busy",
             "shutdown-invalid",
             "shutdown-error",
+            "shutdown-stale",
             "owned-stale",
             "invalid",
             "partial",
@@ -492,7 +513,12 @@ def main():
                     "shutdown-release",
                 ),
                 ("final-bound", "attempt == 10", "attempt == 9", "shutdown-last-retry"),
-                ("final-no-error", "if (rc != NGX_OK)", "if (0)", "shutdown-busy"),
+                (
+                    "final-no-error",
+                    "if (rc != NGX_OK && rc != NGX_DECLINED)",
+                    "if (0)",
+                    "shutdown-busy",
+                ),
             ):
                 assert old in final, label + ": mutation site changed"
                 mutant = compile_body(helpers, label, final.replace(old, new))
@@ -505,6 +531,23 @@ def main():
                     print(f"OBSERVED RED: {label}: {error}", flush=True)
                 else:
                     raise AssertionError(label + ": mutation survived")
+            stale_guard = (
+                "if (*(ngx_atomic_t *) ngx_http_error_abuse_persist_epoch_pool->data\n"
+                "        != ngx_http_error_abuse_persist_generation)"
+            )
+            assert writer.count(stale_guard) == 1
+            mutant = compile_body(
+                helpers,
+                "stale-publication",
+                writer_body=writer.replace(stale_guard, "if (0)", 1),
+            )
+            try:
+                check(mutant, "stale-after-create")
+            except AssertionError as error:
+                assert str(error) == "stale generation was accepted", str(error)
+                print(f"OBSERVED RED: stale-after-create: {error}", flush=True)
+            else:
+                raise AssertionError("stale-publication: mutation survived")
             restored = compile_body(helpers, "restored")
             for case in cases:
                 check(restored, case)

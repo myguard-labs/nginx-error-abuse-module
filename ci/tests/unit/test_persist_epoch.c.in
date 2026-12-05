@@ -1,0 +1,233 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef unsigned char u_char;
+typedef unsigned long ngx_atomic_uint_t;
+typedef volatile unsigned long ngx_atomic_t;
+typedef int ngx_int_t;
+typedef unsigned int ngx_uint_t;
+typedef struct { size_t len; u_char *data; } ngx_str_t;
+typedef struct { int held; } ngx_shmtx_t;
+typedef struct { void *data; ngx_shmtx_t mutex; } ngx_slab_pool_t;
+typedef struct { unsigned nelts; } ngx_array_t;
+typedef struct {
+    ngx_array_t zones;
+    ngx_slab_pool_t *persist_epoch_pool;
+    ngx_atomic_uint_t persist_generation;
+} ngx_http_error_abuse_main_conf_t;
+typedef struct ngx_cycle_s ngx_cycle_t;
+struct ngx_cycle_s {
+    ngx_http_error_abuse_main_conf_t *mcf;
+    ngx_cycle_t *old_cycle;
+    void *conf_ctx;
+    void **modules;
+};
+typedef struct { int unused; } ngx_conf_t;
+typedef struct ngx_shm_zone_s ngx_shm_zone_t;
+struct ngx_shm_zone_s {
+    struct { void *addr; int exists; } shm;
+    void *data;
+    ngx_int_t (*init)(ngx_shm_zone_t *, void *);
+};
+
+#define NGX_OK 0
+#define NGX_ERROR -1
+#define NGX_PROCESS_SINGLE 1
+#define NGX_PROCESS_MASTER 2
+#define ngx_string(s) { sizeof(s) - 1, (u_char *) s }
+#define ngx_http_cycle_get_module_main_conf(cycle, module) ((cycle)->mcf)
+#define ngx_atomic_fetch_add(p, n) __sync_fetch_and_add((p), (n))
+#define ngx_slab_alloc(pool, size) malloc(size)
+
+static int ngx_pagesize = 4096;
+static char ngx_http_error_abuse_persist_epoch_tag;
+static char ngx_http_error_abuse_module;
+static ngx_shm_zone_t *next_zone;
+static ngx_slab_pool_t *ngx_http_error_abuse_persist_epoch_pool;
+static ngx_atomic_uint_t ngx_http_error_abuse_persist_generation;
+static int ngx_process = NGX_PROCESS_MASTER;
+static void ngx_http_error_abuse_adopt_persist_epoch(
+    ngx_http_error_abuse_main_conf_t *mcf);
+
+static ngx_shm_zone_t *
+ngx_shared_memory_add(ngx_conf_t *cf, ngx_str_t *name, size_t size, void *tag)
+{
+    (void) cf;
+    if (strcmp((char *) name->data, "{__error_abuse_persist_epoch}") != 0
+        || size != 8192 || tag != &ngx_http_error_abuse_persist_epoch_tag)
+    {
+        return NULL;
+    }
+    return next_zone;
+}
+
+/* PRODUCTION_FUNCTIONS */
+
+static void check(int condition, const char *message)
+{
+    if (!condition) {
+        fprintf(stderr, "FAIL: %s\n", message);
+        exit(1);
+    }
+}
+
+static void prepare(ngx_conf_t *cf, ngx_shm_zone_t *zone,
+    ngx_http_error_abuse_main_conf_t *mcf, ngx_slab_pool_t *pool,
+    ngx_http_error_abuse_main_conf_t *previous)
+{
+    memset(zone, 0, sizeof(*zone));
+    zone->shm.addr = pool;
+    next_zone = zone;
+    check(ngx_http_error_abuse_register_persist_epoch(cf, mcf) == NGX_OK,
+          "epoch zone registration");
+    check(zone->init(zone, previous) == NGX_OK, "epoch zone initialization");
+}
+
+static void accept(ngx_http_error_abuse_main_conf_t *mcf)
+{
+    ngx_cycle_t cycle = {.mcf = mcf};
+    check(ngx_http_error_abuse_init_module(&cycle) == NGX_OK,
+          "accepted cycle initialization");
+}
+
+static int valid(ngx_atomic_uint_t generation)
+{
+    return *(ngx_atomic_t *) ngx_http_error_abuse_persist_epoch_pool->data
+           == generation;
+}
+
+int main(void)
+{
+    ngx_conf_t cf = {0};
+    ngx_slab_pool_t pool = {0};
+    ngx_shm_zone_t za, zbad, zb, zc;
+    ngx_http_error_abuse_main_conf_t a = {{1}, NULL, 0};
+    ngx_http_error_abuse_main_conf_t bad = {{1}, NULL, 0};
+    ngx_http_error_abuse_main_conf_t b = {{1}, NULL, 0};
+    ngx_http_error_abuse_main_conf_t c = {{1}, NULL, 0};
+    ngx_http_error_abuse_main_conf_t a_no_http = {{1}, NULL, 0};
+    ngx_http_error_abuse_main_conf_t c_after_no_http = {{1}, NULL, 0};
+    ngx_http_error_abuse_main_conf_t toggle_a = {{1}, NULL, 0};
+    ngx_http_error_abuse_main_conf_t toggle_b = {{0}, NULL, 0};
+    ngx_http_error_abuse_main_conf_t toggle_c = {{1}, NULL, 0};
+    ngx_http_error_abuse_main_conf_t single_a = {{1}, NULL, 0};
+    ngx_http_error_abuse_main_conf_t single_b = {{1}, NULL, 0};
+    ngx_slab_pool_t old_pool = {0}, new_pool = {0};
+    ngx_slab_pool_t toggle_old_pool = {0};
+    ngx_slab_pool_t single_pool = {0};
+    ngx_shm_zone_t z_old, z_new, ztoggle_a, ztoggle_b, ztoggle_c;
+    ngx_shm_zone_t zsingle_a, zsingle_b;
+    ngx_cycle_t old_cycle, no_http_cycle, toggle_b_cycle;
+    void *old_modules[] = {&ngx_http_error_abuse_module, NULL};
+    void *absent_modules[] = {NULL};
+    ngx_atomic_uint_t a_worker, b_worker, c_worker;
+
+    prepare(&cf, &za, &a, &pool, NULL);
+    accept(&a);
+    ngx_http_error_abuse_adopt_persist_epoch(&a);
+    a_worker = ngx_http_error_abuse_persist_generation;
+    check(a_worker == 1 && valid(a_worker), "A generation 1");
+
+    prepare(&cf, &zbad, &bad, &pool, &a);
+    check(valid(a_worker), "failed reload invalidated A");
+
+    prepare(&cf, &zb, &b, &pool, &a);
+    pool.mutex.held = 1;
+    accept(&b);
+    pool.mutex.held = 0;
+    check(b.persist_epoch_pool == &pool, "persisted B lost shared zone");
+    check(!valid(a_worker), "A remained live after B reload");
+
+    prepare(&cf, &zc, &c, &pool, &b);
+    accept(&c);
+    ngx_http_error_abuse_adopt_persist_epoch(&c);
+    c_worker = ngx_http_error_abuse_persist_generation;
+    check(c_worker == 3 && valid(c_worker), "C generation 3");
+
+    ngx_http_error_abuse_adopt_persist_epoch(&b);
+    b_worker = ngx_http_error_abuse_persist_generation;
+    check(b_worker == 2 && !valid(b_worker),
+          "delayed B worker start superseded C");
+    check(!valid(a_worker), "A survived A-B-C persisted reload");
+
+    ngx_http_error_abuse_adopt_persist_epoch(&c);
+    check(ngx_http_error_abuse_persist_generation == c_worker
+          && valid(c_worker) && *(ngx_atomic_t *) pool.data == 3,
+          "C respawn changed generation");
+    check(!pool.mutex.held,
+          "accepted cycle waited on worker publication lock");
+    free(pool.data);
+
+    prepare(&cf, &z_old, &a_no_http, &old_pool, NULL);
+    accept(&a_no_http);
+    ngx_http_error_abuse_adopt_persist_epoch(&a_no_http);
+    a_worker = ngx_http_error_abuse_persist_generation;
+    old_cycle = (ngx_cycle_t) {
+        .mcf = &a_no_http, .conf_ctx = &cf, .modules = old_modules
+    };
+    no_http_cycle = (ngx_cycle_t) {.old_cycle = &old_cycle};
+    old_pool.mutex.held = 1;
+    check(ngx_http_error_abuse_init_module(&no_http_cycle) == NGX_OK,
+          "module-loaded B without http block failed");
+    old_pool.mutex.held = 0;
+    check(!valid(a_worker), "A survived module-loaded B without http block");
+    old_cycle.modules = absent_modules;
+    check(ngx_http_error_abuse_init_module(&no_http_cycle) == NGX_OK
+          && *(ngx_atomic_t *) old_pool.data == 2,
+          "old cycle without module changed epoch");
+
+    prepare(&cf, &z_new, &c_after_no_http, &new_pool, NULL);
+    accept(&c_after_no_http);
+    ngx_http_error_abuse_adopt_persist_epoch(&c_after_no_http);
+    check(valid(ngx_http_error_abuse_persist_generation),
+          "C after no-http B could not publish");
+    ngx_http_error_abuse_adopt_persist_epoch(&a_no_http);
+    check(!valid(a_worker), "A revived after no-http B and C");
+    check(!old_pool.mutex.held && !new_pool.mutex.held,
+          "no-http callback waited on worker publication lock");
+    free(old_pool.data);
+    free(new_pool.data);
+
+    prepare(&cf, &ztoggle_a, &toggle_a, &toggle_old_pool, NULL);
+    accept(&toggle_a);
+    ngx_http_error_abuse_adopt_persist_epoch(&toggle_a);
+    a_worker = ngx_http_error_abuse_persist_generation;
+    old_cycle = (ngx_cycle_t) {
+        .mcf = &toggle_a, .conf_ctx = &cf, .modules = old_modules
+    };
+    toggle_b_cycle = (ngx_cycle_t) {
+        .mcf = &toggle_b, .old_cycle = &old_cycle
+    };
+    prepare(&cf, &ztoggle_b, &toggle_b, &toggle_old_pool, &toggle_a);
+    toggle_old_pool.mutex.held = 1;
+    check(ngx_http_error_abuse_init_module(&toggle_b_cycle) == NGX_OK,
+          "nonpersistent B did not retire A");
+    toggle_old_pool.mutex.held = 0;
+    check(toggle_b.persist_epoch_pool == &toggle_old_pool && !valid(a_worker),
+          "A survived nonpersistent B");
+    prepare(&cf, &ztoggle_c, &toggle_c, &toggle_old_pool, &toggle_b);
+    accept(&toggle_c);
+    ngx_http_error_abuse_adopt_persist_epoch(&toggle_c);
+    check(valid(toggle_c.persist_generation),
+          "C after nonpersistent B could not publish");
+    ngx_http_error_abuse_adopt_persist_epoch(&toggle_a);
+    check(!valid(a_worker), "A revived after persistence toggle");
+    free(toggle_old_pool.data);
+
+    ngx_process = NGX_PROCESS_SINGLE;
+    prepare(&cf, &zsingle_a, &single_a, &single_pool, NULL);
+    accept(&single_a);
+    ngx_http_error_abuse_adopt_persist_epoch(&single_a);
+    check(valid(single_a.persist_generation),
+          "single-process start did not adopt epoch");
+    prepare(&cf, &zsingle_b, &single_b, &single_pool, &single_a);
+    accept(&single_b);
+    check(valid(single_a.persist_generation)
+          && *(ngx_atomic_t *) single_pool.data == 0,
+          "single-process reload invalidated active writer");
+    ngx_process = NGX_PROCESS_MASTER;
+    free(single_pool.data);
+    puts("OK: accepted order, failed reload, zero-persist and no-http toggles, delayed start, respawn");
+    return 0;
+}
