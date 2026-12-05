@@ -4868,12 +4868,27 @@ def test_persist_paths(
             zones(first, second),
             "use the same persistence file",
         )
+    sidecar = pathlib.Path(f"{missing}.eab-publish")
+    for name, first, second in (
+        ("sidecar-forward", missing, sidecar),
+        ("sidecar-reverse", sidecar, missing),
+    ):
+        expect_invalid_config(
+            binary,
+            module,
+            root,
+            runner,
+            "persist-" + name,
+            zones(first, second),
+            "overlaps a publication lease",
+        )
     for name, filenames in (
         ("missing", (missing,)),
         ("existing", (existing,)),
         ("relative-valid", ("../persist-paths/new.state",)),
         ("parent-symlink-valid", (alias / "new.state",)),
         ("distinct-leaves", (missing, paths / "second.state")),
+        ("sidecar-near-miss", (missing, f"{missing}.eab-publish2")),
         ("distinct-parents", (missing, paths / "other" / "new.state")),
         ("hardlinks", (existing, hardlink)),
     ):
@@ -4909,6 +4924,12 @@ def test_persist_paths(
         ("dangling-symlink", dangling, "must be regular and not a symlink"),
         ("directory", paths / "child", "must be regular and not a symlink"),
         ("fifo", fifo, "must be regular and not a symlink"),
+        ("sidecar-reserved", sidecar, "overlaps a publication lease"),
+        (
+            "sidecar-case-variant",
+            f"{missing}.EAB-PUBLISH",
+            "overlaps a publication lease",
+        ),
     ):
         expect_invalid_config(
             binary,
@@ -4919,7 +4940,9 @@ def test_persist_paths(
             zones(filename),
             expected,
         )
-    print("OK: persistence path identity (7 aliases, 7 valid, 12 invalid)")
+    print(
+        "OK: persistence path identity (7 aliases, 2 sidecar collisions, 8 valid, 14 invalid)"
+    )
 
 
 def test_secret_lifetime(

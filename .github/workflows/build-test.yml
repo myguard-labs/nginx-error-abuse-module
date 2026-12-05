@@ -1,4 +1,4 @@
-# sync-sha: ad0ced4229d0edf8b32968e88944efac259e22699b76c484e1533364b7ca2481
+# sync-sha: 322fe74ccd9e10e9ce821e645df75f77b93340a5dca286e9c948dd39f49ec43d
 name: Build and Test
 
 env:
@@ -88,6 +88,7 @@ jobs:
           CC=clang python3 ci/tools/test_snapshot_open.py --negative-controls
           CC=clang python3 ci/tools/test_snapshot_temp.py --negative-controls
           CC=clang python3 ci/tools/test_persist_epoch.py
+          CC=clang python3 ci/tools/test_snapshot_no_flock.py
           python3 -m unittest ci.tools.test_fuzz_namespace
           bash ci/tools/test-ci-build-source.sh
           # The runtime driver's path is assembled from two variables rather

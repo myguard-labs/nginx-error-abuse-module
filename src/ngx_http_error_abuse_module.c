@@ -12,6 +12,7 @@
 #include <openssl/hmac.h>
 #include <openssl/crypto.h>
 #if !(NGX_WIN32)
+#include <fcntl.h>
 #include <poll.h>
 #if (NGX_HTTP_ERROR_ABUSE_HAVE_FLOCK)
 #include <sys/file.h>
@@ -2534,6 +2535,19 @@ ngx_http_error_abuse_persist_path(ngx_conf_t *cf, ngx_str_t *path)
     {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "invalid error_abuse persistence filename");
+        return NGX_ERROR;
+    }
+
+    /* A prior cycle may still hold this inode.  Reserving the suffix for all
+     * persistence paths also covers reloads where the other zone is gone. */
+    if (leaf_len >= sizeof(".eab-publish") - 1
+        && ngx_strncasecmp(leaf + leaf_len - (sizeof(".eab-publish") - 1),
+                           (u_char *) ".eab-publish",
+                           sizeof(".eab-publish") - 1) == 0)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "error_abuse persistence filename overlaps a "
+                           "publication lease");
         return NGX_ERROR;
     }
 
@@ -6398,14 +6412,97 @@ ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
 
 /* Preserve snapshot writing on Unix targets without description-scoped locks.
  * Their legacy unique temps cannot be reclaimed safely. */
-/* PERF-1: write a prepared snapshot off the event loop.  The shared lock
- * covers only the final epoch check and rename. Does not free `buffer`. */
+/* A no-http reload drops the shared epoch zone.  Its old writer and a later
+ * writer then have different shared mutexes.  A stable record lock closes that
+ * gap without making the master wait for a worker.  The sidecar is never
+ * removed: unlinking it would let two generations lock different inodes. */
+static ngx_fd_t
+ngx_http_error_abuse_publication_lease(ngx_str_t *persist, ngx_log_t *log,
+    ngx_int_t *status)
+{
+    u_char           *path;
+    ngx_fd_t          fd;
+    ngx_file_info_t   fi;
+    ngx_uint_t        fresh;
+    struct flock      lock;
+
+    *status = NGX_ERROR;
+    path = ngx_alloc(persist->len + sizeof(".eab-publish"), log);
+    if (path == NULL) {
+        return NGX_INVALID_FILE;
+    }
+    ngx_sprintf(path, "%V.eab-publish%Z", persist);
+    fd = ngx_open_file(path, NGX_FILE_RDWR,
+                       O_CREAT|O_EXCL|O_NOFOLLOW, 0600);
+    fresh = fd != NGX_INVALID_FILE;
+    if (!fresh && ngx_errno == NGX_EEXIST) {
+        fd = ngx_open_file(path, NGX_FILE_RDWR, O_NOFOLLOW, 0600);
+    }
+    if (fd == NGX_INVALID_FILE) {
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                      "cannot open error_abuse publication lease \"%s\"", path);
+        ngx_free(path);
+        return fd;
+    }
+    /* A restrictive inherited umask may remove owner write permission.  Set
+     * the mode only on our new inode; never repair an existing sidecar. */
+    if (fresh && fchmod(fd, 0600) == -1) {
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                      "cannot set error_abuse publication lease mode \"%s\"",
+                      path);
+        (void) ngx_close_file(fd);
+        ngx_free(path);
+        return NGX_INVALID_FILE;
+    }
+    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                      "cannot inspect error_abuse publication lease \"%s\"",
+                      path);
+        (void) ngx_close_file(fd);
+        ngx_free(path);
+        return NGX_INVALID_FILE;
+    }
+    if (!ngx_is_file(&fi) || fi.st_uid != geteuid()
+        || (fi.st_mode & 0777) != 0600
+        || fi.st_nlink != 1)
+    {
+        ngx_log_error(NGX_LOG_ERR, log, 0,
+                      "error_abuse publication lease \"%s\" must be a "
+                      "single-link regular mode-0600 file owned by the worker",
+                      path);
+        (void) ngx_close_file(fd);
+        ngx_free(path);
+        return NGX_INVALID_FILE;
+    }
+    ngx_memzero(&lock, sizeof(lock));
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &lock) == -1) {
+        if (ngx_errno == NGX_EACCES || ngx_errno == NGX_EAGAIN) {
+            *status = NGX_AGAIN;
+        } else {
+            ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
+                          "cannot lock error_abuse publication lease \"%s\"",
+                          path);
+        }
+        (void) ngx_close_file(fd);
+        ngx_free(path);
+        return NGX_INVALID_FILE;
+    }
+    ngx_free(path);
+    *status = NGX_OK;
+    return fd;
+}
+
+/* PERF-1: write a prepared snapshot off the event loop.  The shared and
+ * per-snapshot locks cover only the final epoch check and rename. */
 static ngx_int_t
 ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
     ngx_str_t *persist, ngx_log_t *log)
 {
     u_char     *tmp;
-    ngx_fd_t    fd;
+    ngx_fd_t    fd, lease;
+    ngx_int_t   status;
     ngx_uint_t  i;
 
     tmp = ngx_alloc(persist->len + 64, log);
@@ -6466,8 +6563,8 @@ ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
         return NGX_ERROR;
     }
 
-    /* No flock lease exists on this Unix target. Serialize only publication
-     * with the stable control zone's lock; never hold it across data I/O. */
+    /* No flock lease exists on this Unix target. Serialize publication with
+     * the cycle's shared lock and the stable per-snapshot record lock. */
     if (ngx_http_error_abuse_persist_epoch_pool == NULL
         || !ngx_shmtx_trylock(&ngx_http_error_abuse_persist_epoch_pool->mutex))
     {
@@ -6475,15 +6572,24 @@ ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
         ngx_free(tmp);
         return NGX_AGAIN;
     }
+    lease = ngx_http_error_abuse_publication_lease(persist, log, &status);
+    if (lease == NGX_INVALID_FILE) {
+        ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
+        (void) ngx_delete_file(tmp);
+        ngx_free(tmp);
+        return status;
+    }
     if (*(ngx_atomic_t *) ngx_http_error_abuse_persist_epoch_pool->data
         != ngx_http_error_abuse_persist_generation)
     {
+        (void) ngx_close_file(lease);
         ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
         (void) ngx_delete_file(tmp);
         ngx_free(tmp);
         return NGX_DECLINED;
     }
     if (ngx_http_error_abuse_platform_replace(tmp, persist, log) != NGX_OK) {
+        (void) ngx_close_file(lease);
         ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
         ngx_log_error(NGX_LOG_ERR, log, ngx_errno,
                       ngx_rename_file_n " \"%s\" to \"%V\" failed",
@@ -6492,6 +6598,7 @@ ngx_http_error_abuse_write_file(u_char *buffer, size_t len,
         ngx_free(tmp);
         return NGX_ERROR;
     }
+    (void) ngx_close_file(lease);
     ngx_shmtx_unlock(&ngx_http_error_abuse_persist_epoch_pool->mutex);
 
     /* STAB-2: fsync the parent directory so the rename itself is durable. */
