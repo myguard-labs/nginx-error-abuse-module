@@ -5629,10 +5629,15 @@ def main() -> int:
 
             expect(args.port, "/persist-error", 404)
             expect(args.port, "/persist-error", 404)
-            time.sleep(0.3)
 
+            # Written by a thread and synced to disk: that takes longer on a busy host.
             state = nginx.root / "persisted.state"
-            if not state.exists() or state.stat().st_size <= 24:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if state.exists() and state.stat().st_size > 24:
+                    break
+                time.sleep(0.05)
+            else:
                 raise AssertionError(
                     "periodic persistence did not write a populated snapshot"
                 )
