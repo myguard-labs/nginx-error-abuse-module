@@ -298,6 +298,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import concurrent.futures
+import errno
 import hashlib
 import hmac
 import http.client
@@ -1172,6 +1173,11 @@ class Nginx:
 
     def start(self) -> None:
         self.write_config()
+        # wait_port() below accepts any server, also one of another control.
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            if probe.connect_ex(("127.0.0.1", self.port)) != errno.ECONNREFUSED:
+                raise RuntimeError(f"port {self.port} is in use by another server")
         output = self.output_path.open("a", encoding="utf-8")
         self.process = _track(
             subprocess.Popen(

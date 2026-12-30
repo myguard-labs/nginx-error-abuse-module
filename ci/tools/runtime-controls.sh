@@ -13,7 +13,9 @@
 # run as another user. Those controls accept only the nginx version and the module
 # source that they were written for.
 #
-# Binds BASE_PORT up to +63; each command has its own part of that range.
+# Binds BASE_PORT up to +63. The controls run at the same time, so each has ports
+# that no other uses: the HUP controls +33 to +40 (one for each case), the Redis
+# backoff control +25 to +27 and +45, the prober +48 and up.
 # Exit: 0 all passed, 1 one or more failed, 2 usage.
 set -euo pipefail
 
@@ -64,7 +66,7 @@ export -f trace suite so prober
 
 echo "== controls"
 bash ci/tools/parallel.sh 6 <<'EOC'
-$SUDO env -C "$PWD" python3 ci/tools/test_runtime_hup.py --port "$((P + 10))" --root "$WORK/hup" --nginx-binary "$B-debug-get-trace/objs/nginx" --module "$(so debug-get-trace)"
+$SUDO env -C "$PWD" python3 ci/tools/test_runtime_hup.py --port "$((P + 33))" --root "$WORK/hup" --nginx-binary "$B-debug-get-trace/objs/nginx" --module "$(so debug-get-trace)"
 trace test_runtime_protocol 0 coalesced-whole --family coalesced --case whole
 trace test_runtime_protocol 1 coalesced-drain --family coalesced --case drain
 trace test_runtime_protocol 2 coalesced-splits --family coalesced --case splits
