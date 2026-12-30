@@ -91,6 +91,19 @@ def certificates(root: pathlib.Path) -> None:
         )
 
 
+def hiredis_flags() -> list[str]:
+    """Return the flags for hiredis with the OpenSSL that it was linked to.
+
+    The client passes its SSL to hiredis, so both must use the same library. The
+    MyGuard package uses its own OpenSSL, where -lssl is the one of the system.
+    """
+    return shlex.split(
+        subprocess.check_output(
+            ["pkg-config", "--static", "--cflags", "--libs", "hiredis_ssl"], text=True
+        )
+    )
+
+
 def ca_directory(root: pathlib.Path) -> None:
     trusted = root / "trusted"
     trusted.mkdir()
@@ -333,10 +346,7 @@ def main() -> None:
                 "-O2",
                 f"-I{repo / 'src'}",
                 str(repo / "ci/tests/unit/test_tls.c"),
-                "-lhiredis_ssl",
-                "-lhiredis",
-                "-lssl",
-                "-lcrypto",
+                *hiredis_flags(),
                 "-o",
                 str(root / "client"),
             )

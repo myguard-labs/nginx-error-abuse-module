@@ -1,4 +1,4 @@
-# sync-sha: aa9c9a6f0a5ba869614128e59ed53840fafdad97fbb058f81184689d4e8a667d
+# sync-sha: 564a3962e1fc4581090dd06cc276b4b9789d4378bdd15f26a6944de7c79d7315
 name: Build&Test
 
 # Build one server with the module and run every test on it. CI calls this for
@@ -62,7 +62,7 @@ jobs:
           sudo apt-get -o DPkg::Lock::Timeout=120 update
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y \
             build-essential clang libclang-rt-dev curl openssl python3 redis-server \
-            libhiredis-dev libpcre2-dev libssl-dev zlib1g-dev \
+            pkg-config libhiredis-dev libpcre2-dev libssl-dev zlib1g-dev \
             cpanminus libio-socket-ssl-perl
           sudo cpanm --notest --quiet Test::Nginx
 
