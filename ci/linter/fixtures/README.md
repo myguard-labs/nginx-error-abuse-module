@@ -2,17 +2,17 @@
 
 **Nothing here is a workflow this repo runs. Do not "fix" these files.**
 
-Every file under `policy/` is deliberately wrong in one specific way. They are
-the negative controls for `ci/linter/workflow_policy.py`, driven by
-`ci/linter/selftest.sh`, which points a check at one of these trees with
-`WORKFLOW_POLICY_ROOT=<dir>` and asserts the exit status.
+Every tree under `policy/` is deliberately wrong in one specific way, except
+`clean/` and the `-ok` ones. They are the negative controls for
+`ci/linter/workflow_policy.py`, driven by `ci/linter/selftest.sh`, which points a check
+at one of these trees with `WORKFLOW_POLICY_ROOT=<dir>` and asserts the exit status.
 
 `policy/clean/` is the positive control and must stay clean. Every sibling
 encodes a bypass that valid YAML used to walk straight through:
 
 | Fixture | Encodes |
 |---|---|
-| `clean/` | a plain, correct workflow — all three checks green |
+| `clean/` | a plain, correct workflow — every check green |
 | `bypass-yaml-extension/` | `.yaml`, invisible while `workflows()` globbed `*.yml` |
 | `bypass-inline-events/` | `on: [pull_request]`, `on: pull_request`, inline `pull_request_target` |
 | `bypass-commented-job-key/` | `runtime:  # comment`, which emptied the job list |

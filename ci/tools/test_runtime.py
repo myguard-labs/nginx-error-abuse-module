@@ -298,6 +298,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import concurrent.futures
+import errno
 import hashlib
 import hmac
 import http.client
@@ -1172,6 +1173,11 @@ class Nginx:
 
     def start(self) -> None:
         self.write_config()
+        # wait_port() below accepts any server, also one of another control.
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            if probe.connect_ex(("127.0.0.1", self.port)) != errno.ECONNREFUSED:
+                raise RuntimeError(f"port {self.port} is in use by another server")
         output = self.output_path.open("a", encoding="utf-8")
         self.process = _track(
             subprocess.Popen(
@@ -1233,9 +1239,9 @@ class Nginx:
             for path in paths
             if path.exists()
         )
+        # One clean process under Valgrind must not excuse another with errors.
+        combined = combined.replace("ERROR SUMMARY: 0 errors", "")
         for marker in SANITIZER_MARKERS:
-            if marker == "ERROR SUMMARY:" and "ERROR SUMMARY: 0 errors" in combined:
-                continue
             if marker in combined:
                 raise AssertionError(f"runtime checker marker found: {marker}")
         fatal_lines = [
@@ -5629,10 +5635,15 @@ def main() -> int:
 
             expect(args.port, "/persist-error", 404)
             expect(args.port, "/persist-error", 404)
-            time.sleep(0.3)
 
+            # Written by a thread and synced to disk: that takes longer on a busy host.
             state = nginx.root / "persisted.state"
-            if not state.exists() or state.stat().st_size <= 24:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if state.exists() and state.stat().st_size > 24:
+                    break
+                time.sleep(0.05)
+            else:
                 raise AssertionError(
                     "periodic persistence did not write a populated snapshot"
                 )

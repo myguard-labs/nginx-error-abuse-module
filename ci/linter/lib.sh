@@ -3,8 +3,11 @@
 #
 # Sourced, never executed. Provides:
 #   repo_root            absolute path of the checkout
-#   lint_files <regex>   emit the file list to lint, one per line, NUL-safe
-#                        callers use `mapfile -t`. Honours LINT_MODE:
+#   lint_files_into <array> <regex> [files...]
+#                        what every wrapper calls: fill <array> with the files to
+#                        lint, or exit 2 if they could not be listed
+#   lint_files <regex>   the lister behind it, one path per line. Honours
+#                        LINT_MODE:
 #                          staged (default in the git hook) -- staged files only
 #                          all                              -- every tracked file
 #                        and an explicit file list passed in "$@" by run-all.sh.
@@ -29,7 +32,7 @@ need() {
 }
 
 # Paths never linted: byte-exact fuzz inputs, vendored trees, build output.
-LINT_EXCLUDE_RE='^ci/fuzz/corpus/|^ci/fuzz/regressions/|^ci/vendor/|(^|/)objs/|(^|/)\.build/|(^|/)node_modules/|(^|/)\.venv/'
+LINT_EXCLUDE_RE='^ci/fuzz/corpus_|^ci/fuzz/regressions/|^ci/vendor/|(^|/)objs/|(^|/)\.build/|(^|/)node_modules/|(^|/)\.venv/'
 
 # lint_files <match-regex> [explicit files...]
 lint_files() {
@@ -47,4 +50,20 @@ lint_files() {
         | grep -E "$match_re" \
         | while read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done \
         || true
+}
+
+# lint_files_into <array-name> <match-regex> [explicit files...]
+#
+# Wrappers must use this and not `mapfile -t FILES < <(lint_files ...)`. A
+# process substitution discards its producer's exit status, so a git that could
+# not list anything left FILES empty, and an empty FILES is the "nothing to
+# check" path: exit 0, reported as clean. The die in lint_files was reached and
+# only ended the subshell.
+lint_files_into() {
+    # shellcheck disable=SC2178  # a nameref to the caller's array, not a string
+    local -n _lint_out="$1"; shift
+    local list
+    list="$(lint_files "$@")" || die "file discovery failed"
+    _lint_out=()
+    [ -z "$list" ] || mapfile -t _lint_out <<<"$list"
 }

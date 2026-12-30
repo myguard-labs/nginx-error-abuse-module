@@ -1,90 +1,101 @@
-# Continuous integration
+# CI
 
-The CI pipeline is intentionally split by failure class:
+Two workflows start on their own. Everything else is a `workflow_call` file that
+both of them use, so no job exists twice.
 
-Pull-request gate:
+- **`ci.yml`, on a pull request:** quick checks of what the change touches, on nginx
+  mainline. A documentation change runs only the linters.
+- **`ci-deep.yml`, monthly and by hand:** everything slow, on every supported server.
+  Run it on a branch before a release or a risky merge:
+  `gh workflow run ci-deep.yml --ref BRANCH`, with `-f part=windows` for one part.
 
-| Workflow | Check | Coverage |
+| Workflow | Pull request | CI Deep |
 |---|---|---|
-| `ci.yml` | Orchestrator | The only `pull_request` entry point; calls the seven reusable PR members below. |
-| `build-test.yml` | `Validation` | workflow lint, shellcheck, Python syntax, cppcheck |
-| `build-test.yml` | `Build` | pinned nginx mainline, strict compile |
-| `build-test.yml` | `Runtime` | multi-worker behavior, two-host Redis aggregation, snapshots and restart restore |
-| `build-test.yml` | `Coverage report` | bounded runtime and parser coverage for both module translation units; report artifact only, no percentage threshold |
-| `asan.yml` | `ASan and UBSan` | static module build plus single-process and multi-worker request-storm/reload lanes |
-| `valgrind.yml` | `Memcheck lite (60s soak)` | uninitialized reads, invalid memory access, and definite/indirect leaks (`--errors-for-leak-kinds=definite,indirect`) |
-| `security-scanners.yml` | `Security scanners` | flawfinder (high-severity gate), clang-tidy (`cert-*`, `bugprone-*`, `clang-analyzer-security.*`), Semgrep (`p/c`, `p/security-audit`) |
-| `codeql.yml` | `CodeQL` | CodeQL analysis over the module translation unit |
-| `lint.yml` | `Lint` | shell, Python, Perl, YAML/workflow, spelling, runner, port, cadence, secret, sync-stamp and docs-drift checks |
-| `windows.yml` | `MinGW-w64 static module` | fast native Windows compiler check |
+| `ci.yml` | starts the checks below | |
+| `ci-deep.yml` | | starts the checks below; also a coverage report (never a gate) |
+| `lint.yml` | always: the `ci/linter/` checks except the C one, whitespace errors, and the tests of the CI tooling and the Grafana dashboard | |
+| `build-test.yml` | nginx mainline: build, the module loads, bad config is refused, strict `-Werror` compile, unit tests, Test::Nginx, runtime suite (workers, Redis, reload, snapshots), the same with injected faults, prober | also nginx stable and Angie, and 32-bit unit tests; the fault and reload controls stay on mainline |
+| `security-scanners.yml` | cppcheck, flawfinder (4 and up), clang-tidy (`cert-*`, `clang-analyzer-security.*`), semgrep (WARNING and up); all block | the same, with newer rules |
+| `asan.yml` | source changes: the runtime suite as one process and with several workers, and the prober, under ASan and UBSan | |
+| `fuzzing.yml` | source changes: replay past crashes and the corpus on every target, seconds | and an hour of fuzzing per target |
+| `valgrind.yml` | | 600s request storms under Memcheck and Helgrind |
+| `codeql.yml` | | CodeQL, the module's own sources only |
+| `windows.yml` | | MSVC build with a live server (directives, persistence, restart, two workers) and a MinGW-w64 build |
 
-The seven PR members enter through `ci.yml` once. Lint and build-test start
-immediately. Lint → CodeQL → scanners forms the static chain. Build-test
-retains validation, strict build → runtime, and Test::Nginx → coverage;
-after build-test, ASan → reload, Memcheck lite and MinGW run independently.
-The conservative expanded dependency graph has width four, counting all
-reusable children and matrix entries, including failure diagnostic paths.
-Members retain manual dispatch for diagnostics.
+`ci/tools/ci-changes.sh` decides what a change touches; a path it does not know runs
+everything. Require only the check `gate` in branch protection: it is red when a
+selected job did not pass or did not run, and its name stays when jobs change.
 
-Deep pass (`ci-deep.yml`, monthly cron on the 4th + `workflow_dispatch`, not a
-PR-lane member):
+A failure is a red run, with an artifact where that helps. A failed monthly run is
+also reported on Discord.
 
-| Job | Coverage |
-|---|---|
-| A: `Fuzz (all targets, long)` | replay every regression, 120s/target then 3600s/target discovery, one compatible sanitizer build; all corpora and dictionaries |
-| B: `windows-msvc.yml` → `Valgrind Memcheck soak` | unchanged complete MSVC build/native controls, then 600s @ 4 concurrency Memcheck |
-| C: `Valgrind Helgrind soak` | 600s @ 4 concurrency thread-error soak |
-| D: `Security scanners` → `codeql.yml` | deep scanner commands and reports, then the unchanged CodeQL analysis |
+## Traps
 
-The sole scheduled entry is `ci-deep.yml` at `30 3 4 * *` UTC. CodeQL retains
-its PR gate and manual diagnostics; its former separate monthly cron is removed.
-`fuzzing.yml` remains a manual/reusable 120s diagnostic and is unreachable from
-PRs; CI Deep uses the same runner command before discovery without rebuilding.
-`windows-msvc.yml` is monthly/manual only. Fuzz and MSVC failures therefore have
-the explicitly selected monthly/manual detection cadence.
+**Windows is off pull requests on purpose.** It takes too long there. Run
+`-f part=windows` before a merge that touches `config` or the Windows adapter.
 
-Coverage mapping: build-test validation/build/runtime/Test::Nginx/coverage,
-ASan/UBSan/reload, Memcheck lite, linters, MinGW, PR scanners and PR CodeQL
-retain their original commands, assertions and artifact contracts. The complete
-MSVC job moves unchanged from `windows.yml` to `windows-msvc.yml`. Both 600s
-soaks, deep scanners, Discord scheduled-failure notifications, error exits and
-14-day scanner reports stay in CI Deep. Fuzz discovery retains sanitizer flags,
-replays all fixtures, runs every target for 120s then the full selected duration,
-merges each corpus into `ci/fuzz/minimized/<corpus-name>/`, and keeps fast
-crash (14 days), deep crash and minimized
-corpus (30 days) artifacts. New `fuzz_*.c` targets are automatically built and
-run; a missing corpus/binary or unroutable regression fails visibly. Manual
-`fuzz_seconds` remains strictly bounded to 1..86400; scheduled runs use 3600.
+**The ASan server is a static build.** A sanitizer runtime has to be in the
+executable: a `.so` in a plain nginx passes every test and checks nothing.
+`asan.yml` checks with `nm` that both runtimes are linked in.
 
-## Required-check migration before delivery
+**The verdict of a soak comes from the Valgrind report of every process.** The exit
+status is the master's alone, so an error in a worker shows only in its report.
 
-Current protection requires `fuzzing / Fuzz regression (120s/target)`. Before
-pushing the cadence change, remove that context and retain the other ten real
-PR contexts: `build-test / Validation`, `build-test / Runtime`,
-`build-test / Test::Nginx`, `build-test / Build (nginx / gcc)`,
-`security-scanners / Security scanners`, `valgrind / Memcheck lite (60s soak)`,
-`codeql / Analyze C`, `asan / ASan and UBSan`,
-`asan / ASan multi-worker + reload`, and `lint / Linters`.
-No replacement check is fabricated: parser/runtime/sanitizer checks continue
-to gate PRs; fuzzing and MSVC are required monthly operational coverage.
-Ordering: inspect live protection and rulesets; update only the retired fuzz
-context while old PR checks still exist; read back and verify the ten-context
-contract; push this workflow candidate; verify all ten contexts run on the
-current PR head and the monthly/manual graph passes before merge. Repository
-settings are a delivery action, not performed by local workflow preparation.
+**Helgrind does not know nginx's thread-pool spinlock as a lock.** The snapshot
+writer runs in that pool. `build-soak.sh` annotates the lock in the soak build; a race
+in the module itself is still reported.
 
-All third-party actions are pinned to immutable commit SHAs. Workflows use
-read-only contents permissions, with CodeQL alone granted security-events write
-for its analysis upload. Every job loads `.github/versions.env` via
-`.github/scripts/load-versions.sh` before using a toolchain or source pin.
+**Never suppress a Valgrind stack through the module.** `ci/tools/valgrind.supp` is
+for nginx's own allocations and thread pool.
+
+**Memcheck sees a pool allocation only with `NGX_DEBUG_PALLOC`,** which the soak build
+sets. ASan does not see a small overrun inside a pool or a slab either.
+
+**CodeQL builds in `module` mode without ccache.** It analyses what the build compiles,
+so a full build reports on nginx itself, and a ccache hit compiles nothing.
+
+**The runtime suite wants an unprivileged user.** As root, the workers become `nobody`
+and cannot enter its private directories: a 404 case then answers 403.
+
+**Every job that binds ports has its own 64 ports** (`TEST_BASE_PORT`): runners may
+share a host. `ci/linter/lint-ci-ports.sh` checks that a job declares it.
+
+## Caching
+
+Every build except the soak build goes through `ci/tools/ci-build.sh`, so no
+workflow has cache logic of its own. Layers, cheapest first: package presence checks, compiler objects through ccache
+(`CCACHE_COMPILERCHECK=content`), mold (skipped under `asan`), eatmydata
+(wraps `./configure` only), and digest-verified source tarballs. Tarballs are
+verified against `.github/versions.env` after every restore or download.
+
+Executable trees are reused only after a fresh exact Actions cache restore on
+`main` for a push, schedule or manual run. The action removes old disk state
+before restoring and uses a full build identity with no fallback key. The
+identity includes source and patches, build scripts/configuration, compiler,
+flags, platform and installed Debian packages. PRs rebuild from pinned source
+and neither restore nor save compiler objects; other refs cannot reuse executable
+trees.
+
+Set compiler/header/library search overrides, including `LD_LIBRARY_PATH`,
+`PKG_CONFIG_PATH`, `CFLAGS`, `CPPFLAGS` and `LDFLAGS`, disable executable-tree
+reuse even when empty: paths in these variables can name mutable contents.
+These overrides remain usable for fresh builds. `NO_CACHE=1` also forces a
+fresh build; source verification remains required.
+
+nginx's `configure` ignores a bare `CC=`, so ccache is wired through
+`--with-cc="ccache $BASE_CC"`. Local builds default to
+`CCACHE_DIR=$HOME/.cache/ccache`; Actions uses an empty ref/variant-specific
+directory under `.build` before restoring eligible compiler objects. Export the
+actual `CCACHE_DIR` when inspecting statistics. The cache action documents each
+layer's key and trust boundary.
 
 ## Default versions
 
 `.github/versions.env` is the single source of truth. `NGINX_VERSION` is the
-default for every single-version PR job and currently tracks mainline
-(`NGINX_MAINLINE`); `NGINX_STABLE` and `ANGIE_VERSION` are used only by the
-deep-pass matrix. Each version has an adjacent SHA-256 pin, and
-`load-versions.sh` validates and exports the file into `$GITHUB_ENV`.
+default for every job and currently tracks mainline (`NGINX_MAINLINE`);
+`NGINX_STABLE` and `ANGIE_VERSION` are the other two servers in CI Deep. Each
+version has an adjacent SHA-256 pin, and `load-versions.sh` validates and exports
+the file into `$GITHUB_ENV`.
 There is no automatic bump workflow: update the file with
 `compute-versions.sh`, review the versions and authenticated digests, and run
 changed-file lint. The resolver requires `gpg`, `curl`, `jq`, and `sha256sum`.
@@ -94,11 +105,12 @@ resolver metadata, archives and signatures require HTTPS, including redirects.
 Any download, key or verification failure leaves `versions.env` unchanged.
 Pinned-hash downloads and warm caches still verify their existing SHA-256 pins.
 
-The real-HUP Runtime fixture is admitted for nginx 1.31.3 and the recorded
-module and nginx core source digests. A change to `NGINX_VERSION` or those
+The reload controls (`ci/tools/test_redis_hup_controls.py` and its siblings) are
+admitted for nginx 1.31.3 and the recorded module and nginx core source digests. A change to `NGINX_VERSION` or those
 sources must update the fixture's admission constants and rerun its live and
 negative controls in the same change; the fixture deliberately fails before
-running when its build no longer matches that admission.
+running when its build no longer matches that admission. `runtime-controls.sh`
+runs them on nginx mainline only for this reason.
 
 Release trust anchors are checked in under `.github/scripts/release-keys/`:
 
@@ -120,10 +132,9 @@ revocation updates deliberately; an offline pinned key cannot discover a newly
 published revocation. A new signer fails closed until a reviewed change updates
 both the pinned key and fingerprint. Do not substitute a package-repository
 signing key or fetch a key during resolution. The other nginx release authors
-are not
-implicitly trusted.
+are not implicitly trusted.
 
-Run `python3 ci/tools/test_release_provenance.py` for isolated signature,
+Run `python3 ci/tests/tools/test_release_provenance.py` for isolated signature,
 transport, hash/cache integrity and unchanged-pin controls. It generates
 throwaway fixture keys and certificates; it never uses real release secrets.
 
@@ -133,8 +144,7 @@ Local `ci/tools/ci-build.sh` runs require Debian dpkg tooling with `dpkg-query`
 on `PATH` and a readable package database. The installed package fingerprint is
 required for every local build, including `CI_BUILD_IDENTITY_ONLY=1` and
 `NO_CACHE=1`; these modes fail before fetching or building if the probe is
-unavailable or fails. Importing a verified producer artifact with
-`ci/tools/ci-build-artifact.sh import` does not probe the consumer's packages.
+unavailable or fails.
 
 ```bash
 # Build nginx mainline and the dynamic module.
@@ -160,18 +170,20 @@ python3 ci/tools/test_runtime.py --single-process \
   --redis-server /usr/bin/redis-server \
   --nginx-binary ".build/nginx-${NGINX_VERSION}-asan/objs/nginx"
 
-# Valgrind.
+# Valgrind: the runtime suite under Memcheck, and the soaks of CI Deep.
 python3 ci/tools/test_runtime.py --single-process \
   --runner "valgrind --tool=memcheck --track-origins=yes --error-exitcode=99" \
   --redis-server /usr/bin/redis-server \
   --nginx-binary "$build/nginx" \
   --module "$build/ngx_http_error_abuse_module.so"
-```
+bash ci/tools/build-soak.sh "$NGINX_VERSION"
+USE_HELGRIND=1 bash ci/tools/soak.sh ".build/nginx-${NGINX_VERSION}-soak/objs/nginx" 60 4
 
-The PR orchestrator starts lint and build-test immediately. Later phases retain
-all existing checks and run after predecessors finish, including on failure.
-`ci/tools/check_ci_graph.py` conservatively bounds the expanded PR graph to four
-runner jobs, including reusable workflows and matrix entries. It rejects graph
-features it cannot bound. `ci/tools/check_ci_cadence.py` also bounds the monthly/manual graph and
-rejects PR-reachable fuzz/MSVC and lost coverage. Independent workflow runs
-are outside this per-run limit.
+# The injected faults, the reload controls and the prober (needs sudo, and the
+# submodule ci/t/harness).
+ci/tools/runtime-controls.sh "$NGINX_VERSION" 18880
+
+# Replay the fuzz corpus; a number fuzzes each target for that many seconds.
+bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" module
+CC=clang bash ci/fuzz/build.sh && ci/fuzz/run.sh 60
+```

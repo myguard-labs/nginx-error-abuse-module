@@ -26,7 +26,7 @@ cd "$ROOT" || exit 2
 
 rc=0
 
-# case <expected-exit> <description> [--expect <output-substring>] -- command...
+# case <expected-exit> <description> [--expect <pattern>] -- command...
 case_() {
     local want="$1" desc="$2" expected=""; shift 2
     if [ "${1:-}" = --expect ]; then
@@ -35,11 +35,11 @@ case_() {
     [ "${1:-}" = -- ] && shift
     local out got
     out="$("$@" 2>&1)"; got=$?
-    if [ "$got" -eq "$want" ] && { [ -z "$expected" ] || [[ "$out" == *"$expected"* ]]; }; then
+    if [ "$got" -eq "$want" ] && { [ -z "$expected" ] || [[ "$out" =~ $expected ]]; }; then
         echo "ok   $desc (exit $got)"
     else
         echo "FAIL $desc: expected exit $want" >&2
-        [ -z "$expected" ] || echo "     and output containing: $expected" >&2
+        [ -z "$expected" ] || echo "     and output matching: $expected" >&2
         echo "     got exit $got" >&2
         echo "$out" | sed 's/^/       | /' >&2
         rc=1
@@ -100,6 +100,13 @@ policy_() {  # policy_ <expected-exit> <fixture> <subcommand>
         python3 ci/linter/workflow_policy.py "$cmd"
 }
 
+# policy_msg_ <fixture> <subcommand> <regex>: a finding, not a crash.
+policy_msg_() {
+    case_ 1 "policy $2: $1 (finding, not a crash)" --expect "$3" -- \
+        env "WORKFLOW_POLICY_ROOT=ci/linter/fixtures/policy/$1" \
+        python3 ci/linter/workflow_policy.py "$2"
+}
+
 # THE control that makes the rest mean anything: a fixture tree that is simply
 # a valid workflow must be GREEN on all three. Without it, a red on any bypass
 # fixture could be the fixture shape rather than the bypass.
@@ -107,54 +114,38 @@ policy_ 0 clean runners
 policy_ 0 clean ports
 policy_ 0 clean docs
 
-# CI.md is a second, workflow-shaped contract. Re-introducing the old
-# checkpoint prose must fail even though the filename still appears elsewhere;
-# restoring the claim must return the control to green.
-docs_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lint-docs.XXXXXX")"
-cp -r .github README.md ci "$docs_tmp/"
-sed -i 's/`asan\.yml` |/`asan.yml` — ABSENT |/' "$docs_tmp/.github/CI.md"
-case_ 1 "policy docs: existing workflow cannot be ABSENT" \
-    env "WORKFLOW_POLICY_ROOT=$docs_tmp" \
-    python3 ci/linter/workflow_policy.py docs
+# The table with the workflows is in .github/CI.md, and a README below the root
+# links to them as well. Each check must be able to go red on a copy of this tree.
+docs_top="$(mktemp -d "${TMPDIR:-/tmp}/lint-docs.XXXXXX")"
+docs_tmp="$docs_top/harness" # a directory above the tree must not exclude a page
+mkdir -p "$docs_tmp/ci"
+cp -r .github README.md "$docs_tmp/"
+cp -r ci/fuzz "$docs_tmp/ci/"
+docs_case() {
+    case_ "$1" "policy docs: $2" --expect "$3" -- \
+        env "WORKFLOW_POLICY_ROOT=$docs_tmp" python3 ci/linter/workflow_policy.py docs
+}
+docs_case 0 "a copy of this tree is green" 'all documented'
+sed -i 's/valgrind\.yml/other/g' "$docs_tmp/.github/CI.md"
+docs_case 1 "a workflow without a row" 'valgrind.yml exists .* not mentioned'
 cp .github/CI.md "$docs_tmp/.github/CI.md"
-case_ 0 "policy docs: restored CI.md is green" \
-    env "WORKFLOW_POLICY_ROOT=$docs_tmp" \
-    python3 ci/linter/workflow_policy.py docs
-sed -i 's/monthly cron on the 4th/monthly cron on the 1st/' \
-    "$docs_tmp/.github/CI.md"
-case_ 1 "policy docs: cadence prose matches deep schedule" \
-    env "WORKFLOW_POLICY_ROOT=$docs_tmp" \
-    python3 ci/linter/workflow_policy.py docs
-cp .github/CI.md "$docs_tmp/.github/CI.md"
+echo '.github/workflows/gone.yml' >> "$docs_tmp/README.md"
+docs_case 1 "a row without a workflow" 'references .github/workflows/gone.yml'
+cp README.md "$docs_tmp/README.md"
 sed -i 's#../../\.github/workflows/fuzzing\.yml#../.github/workflows/fuzzing.yml#' \
     "$docs_tmp/ci/fuzz/README.md"
-case_ 1 "policy docs: nested fuzz README rejects dead workflow link" \
-    env "WORKFLOW_POLICY_ROOT=$docs_tmp" \
-    python3 ci/linter/workflow_policy.py docs
-cp ci/fuzz/README.md "$docs_tmp/ci/fuzz/README.md"
-cat >> "$docs_tmp/.github/workflows/ci.yml" <<'YAML'
-  renamed_campaign:
-    uses: ./.github/workflows/fuzzing.yml
-YAML
-case_ 1 "policy docs: PR gate rejects renamed monthly fuzz workflow" \
-    --expect "ci.yml must not call monthly/manual fuzzing on PRs" -- \
-    env "WORKFLOW_POLICY_ROOT=$docs_tmp" \
-    python3 ci/linter/workflow_policy.py docs
-cp .github/workflows/ci.yml "$docs_tmp/.github/workflows/ci.yml"
-cat >> "$docs_tmp/.github/workflows/ci.yml" <<'YAML'
-  fuzzing:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo unrelated
-  fuzz:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo unrelated
-YAML
-case_ 0 "policy docs: unrelated fuzz-named jobs are accepted" \
-    env "WORKFLOW_POLICY_ROOT=$docs_tmp" \
-    python3 ci/linter/workflow_policy.py docs
-rm -rf "$docs_tmp"
+docs_case 1 "a dead link in a nested README" 'ci/fuzz/README.md links to'
+rm -rf "$docs_top"
+
+# A key that is there twice: PyYAML takes the last one, so the check would judge
+# another job than the reader sees.
+dup_tmp="$(mktemp -d "${TMPDIR:-/tmp}/lint-dup.XXXXXX")"
+mkdir -p "$dup_tmp/.github/workflows"
+printf 'on: push\njobs:\n  a: {runs-on: x}\n  a: {runs-on: ubuntu-latest}\n' \
+    >"$dup_tmp/.github/workflows/dup.yml"
+case_ 2 "policy runners: a duplicate job is exit 2, not clean" \
+    env "WORKFLOW_POLICY_ROOT=$dup_tmp" python3 ci/linter/workflow_policy.py runners
+rm -rf "$dup_tmp"
 
 # A `.yaml` workflow was invisible to every check: unchecked runner, unchecked
 # ports, undocumented gate.
@@ -250,16 +241,25 @@ policy_ 0 member-with-push-ok cadence
 policy_ 1 member-with-repository-dispatch cadence
 policy_ 0 member-with-repository-dispatch-ok cadence
 
-# A caller reaching a member with `secrets: inherit` instead of naming what the
-# member needs. `inherit` works -- the pipeline stays green and the member gets
-# its token -- so the only symptom is a blast radius that silently grows every
-# time an unrelated secret is added to the repo. Neither actionlint nor zizmor's
-# default posture objects to it on a repo with no secrets configured, which is
-# exactly this repo's live state until this PR. These run as a PAIR: the -ok
-# fixture is the same topology with the secret named explicitly at the call
-# site, and without it the red above is equally consistent with "any workflow
-# mentioning a secret is flagged", which is not the rule.
+# A manual run passes numbers as text, and the called workflow then never starts.
+policy_msg_ inputs-number-as-text inputs '2 finding'
+policy_ 0 inputs-number-ok inputs
+
+# The three ways a secret goes missing between a caller and a member, none of
+# which fails anything on the day it is introduced: `inherit` gives the member
+# everything, an untyped or optional one arrives empty, an undeclared one is
+# dropped. The green fixture has a secret, so red is not "any secret is wrong".
 policy_ 1 secrets-inherit secrets
+# The same call to another repository, where `inherit` is worst.
+policy_ 1 secrets-inherit-external secrets
+# `secrets: false`: GitHub refuses the call, so the check did not run: exit 2.
+policy_ 2 secrets-malformed-external secrets
+# The message matters: a crash on an empty declaration is exit 1 as well.
+policy_msg_ secrets-untyped secrets 'declares secret .* untyped'
+policy_ 1 secrets-optional secrets
+policy_ 1 secrets-no-required-key secrets
+policy_ 1 secrets-undeclared secrets
+policy_ 1 secrets-required-not-wired secrets
 policy_ 0 secrets-typed-ok secrets
 
 # Every glob-discovered checker is named in lint.yml's LINT_ONLY.
@@ -287,6 +287,23 @@ else
     rc=1
 fi
 
+# DISCOVERY CONTROLS. A git that cannot list files must be "could not run" (2) in
+# every wrapper. `mapfile -t FILES < <(lint_files ...)` threw that status away:
+# FILES came back empty, and empty means "nothing to check", exit 0. The stub
+# still answers rev-parse, which the wrappers need to find lib.sh.
+nogit="$(mktemp -d "${TMPDIR:-/tmp}/lint-nogit.XXXXXX")" || exit 2
+cat > "$nogit/git" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = rev-parse ] && { echo "$LINT_SELFTEST_ROOT"; exit 0; }
+exit 128
+STUB
+chmod +x "$nogit/git"
+for s in ci/linter/lint-*.sh; do
+    case_ 2 "$(basename "$s"): failed file discovery is exit 2, not clean" \
+        env "PATH=$nogit:$PATH" "LINT_SELFTEST_ROOT=$ROOT" LINT_MODE=all "$s"
+done
+rm -rf "${nogit:?}"
+
 # WIRING CONTROLS. These assert that a checker is reachable at all, which is a
 # weaker claim than "it goes red on a defect" -- the red-direction probes need
 # real tools and live in each checker's header instead, so this file keeps its
@@ -312,9 +329,9 @@ gitignore_backup="$(mktemp "${TMPDIR:-/tmp}/gitignore.XXXXXX")"
 cp .gitignore "$gitignore_backup"
 trap 'cp "$gitignore_backup" .gitignore; rm -f "$gitignore_backup"' EXIT
 case_ 1 "curated snapshot seed is addable" \
-    git check-ignore -q -- ci/fuzz/corpus/representative.bin
+    git check-ignore -q -- ci/fuzz/corpus_snapshot/representative.bin
 case_ 0 "generated snapshot hash remains ignored" \
-    git check-ignore -q -- ci/fuzz/corpus/0123456789abcdef0123456789abcdef01234567
+    git check-ignore -q -- ci/fuzz/corpus_snapshot/0123456789abcdef0123456789abcdef01234567
 
 sed -i '/^!ci\/fuzz\/corpus_statuses\/\*\[!0-9a-f\]\*$/d' .gitignore
 case_ 0 "curated statuses seed is ignored without exception" \

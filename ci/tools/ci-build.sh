@@ -56,7 +56,6 @@
 # uses an exact ref/input key without fallback, and forwards its hit and identity
 # only to the matching build step. A colocated identity alone grants no trust.
 # Other runs extract pinned source anew; ccache reuses compatible compilation.
-# Same-run consumers use producer-bound ci-build-artifact.sh artifacts.
 #
 # Compilation caches are opt-out via NO_CACHE=1, so a job can force a
 # from-scratch build without editing this script. Source verification is never

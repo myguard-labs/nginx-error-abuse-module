@@ -1,9 +1,12 @@
-# sync-sha: ae2217ab2158a1dc8162f93846b38cc1191ed7ffc3d7fcaac4d4dd648af2928c
+# sync-sha: 0932db07a5cf3561a00c5b980dd027d28d32c87ac01c1b4469d342a80fe8255f
 name: Windows
+
+# The module linked into nginx for Windows, with MSVC and with MinGW-w64. Only in
+# CI Deep. Before a merge that touches `config` or the Windows adapter:
+#   gh workflow run ci-deep.yml --ref BRANCH -f part=windows
 
 on:
   workflow_call: {}
-  workflow_dispatch: {}
 
 concurrency:
   group: windows-${{ github.workflow }}-${{ github.ref }}
@@ -12,10 +15,143 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
+  msvc:
+    name: MSVC static module and runtime
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Load version pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-Content .github/versions.env |
+            Where-Object { $_ -match '^(NGINX_VERSION|NGINX_VERSION_SHA256)=' } |
+            ForEach-Object { $_ >> $env:GITHUB_ENV }
+
+      - name: Fetch and verify nginx
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = "nginx-$env:NGINX_VERSION.tar.gz"
+          Invoke-WebRequest -Uri "https://nginx.org/download/$archive" `
+            -OutFile $archive -ConnectionTimeoutSeconds 30 `
+            -OperationTimeoutSeconds 60
+          $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $env:NGINX_VERSION_SHA256.ToLower()) {
+            throw "sha256 mismatch for ${archive}: got $actual"
+          }
+          tar -xzf $archive
+          if ($LASTEXITCODE -ne 0) { throw "tar failed with $LASTEXITCODE" }
+
+      - name: Cache static dependencies
+        id: vcpkg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-hiredis-ssl-x64-windows-static-${{ runner.os }}-v1
+
+      - name: Install static hiredis and OpenSSL
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install `
+            'hiredis[ssl]:x64-windows-static'
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg failed with $LASTEXITCODE" }
+
+      - name: Save static dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-hiredis-ssl-x64-windows-static-${{ runner.os }}-v1
+
+      - name: Locate static dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static"
+          foreach ($file in 'include\hiredis\async.h', 'lib\hiredis.lib',
+                               'lib\hiredis_ssl.lib', 'lib\libssl.lib',
+                               'lib\libcrypto.lib') {
+            if (-not (Test-Path "$root\$file")) { throw "missing $root\$file" }
+          }
+          "DEPS_ROOT=$root" >> $env:GITHUB_ENV
+
+      - name: Load MSVC environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $root = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if (-not $root) { throw 'VC++ toolchain not found' }
+          $vcvars = "$root\VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path $vcvars)) { throw "missing $vcvars" }
+          $lines = & cmd.exe /d /s /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw 'vcvars64.bat failed' }
+          foreach ($name in 'PATH', 'INCLUDE', 'LIB', 'LIBPATH') {
+            $prefix = "$name="
+            $line = $lines | Where-Object {
+              $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+            } | Select-Object -First 1
+            if (-not $line) { throw "vcvars64.bat omitted $name" }
+            "$name=$($line.Substring($prefix.Length))" >> $env:GITHUB_ENV
+          }
+          "VCVARS=$vcvars" >> $env:GITHUB_ENV
+
+      - name: Configure
+        shell: bash
+        working-directory: nginx-${{ env.NGINX_VERSION }}
+        run: |
+          set -euo pipefail
+          module_dir=$(cygpath -w "$GITHUB_WORKSPACE")
+          module_dir=${module_dir//\\//}
+          deps=${DEPS_ROOT//\\//}
+          # Static hiredis imports the SDK's WSAPoll symbol. Rename nginx's
+          # private XP-compatibility function pointer to keep both link names
+          # distinct without raising nginx's forced _WIN32_WINNT floor.
+          sed -i '/extern ngx_wsapoll_pt.*WSAPoll;/i #define WSAPoll ngx_wsapoll' \
+            src/os/win32/ngx_socket.h
+          export NGX_ERROR_ABUSE_INCS="$deps/include"
+          export NGX_ERROR_ABUSE_LIBS="$deps/lib/hiredis.lib \
+            $deps/lib/hiredis_ssl.lib $deps/lib/libssl.lib \
+            $deps/lib/libcrypto.lib crypt32.lib \
+            advapi32.lib ws2_32.lib"
+          ./configure \
+            --crossbuild=win32 \
+            --with-cc=cl \
+            --prefix= \
+            --sbin-path=nginx.exe \
+            --conf-path=conf/nginx.conf \
+            --pid-path=logs/nginx.pid \
+            --error-log-path=logs/error.log \
+            --http-log-path=logs/access.log \
+            --without-http_rewrite_module \
+            --without-http_gzip_module \
+            --with-cc-opt="-DFD_SETSIZE=1024 -MT -WX /utf-8 \
+              /Zc:preprocessor" \
+            --add-module="$module_dir"
+
+      - name: Build
+        shell: cmd  # zizmor: ignore[misfeature]
+        working-directory: nginx-${{ env.NGINX_VERSION }}
+        run: |
+          call "%VCVARS%" || exit /b 1
+          nmake -f objs/Makefile || exit /b 1
+
+      - name: Verify the module, its configuration and its persistence
+        shell: pwsh
+        working-directory: nginx-${{ env.NGINX_VERSION }}
+        run: ../ci/tools/verify-windows-msvc.ps1
+
   mingw:
     name: MinGW-w64 static module
     runs-on: windows-latest

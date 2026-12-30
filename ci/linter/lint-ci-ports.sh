@@ -10,13 +10,9 @@
 # `ports`); this wrapper exists so run-all.sh picks the check up by glob and
 # LINT_ONLY=ci-ports selects it.
 #
-# The failure it prevents does not look like a port bug. build-test.yml and
-# asan.yml pin the SAME self-hosted runner and have DISJOINT concurrency groups,
-# so nothing serialises them: two jobs run ci/tools/test_runtime.py at once, on
-# the same default port, and the second one's listener collides with the first
-# one's server. What CI reports is an "Address already in use" in one job and a
-# missing-response assertion in the other -- two unrelated-looking reds, one
-# cause, and a rerun usually hides it.
+# The failure it prevents does not look like a port bug. Two jobs on one host with
+# the same default port give an "Address already in use" in one and a missing response
+# in the other: two unrelated-looking reds, and a rerun usually hides it.
 #
 # Usage: ci/linter/lint-ci-ports.sh [files...]   Env: LINT_MODE=staged|all
 # Extend: the band width and the driver's default live in
@@ -25,7 +21,8 @@
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
-mapfile -t FILES < <(lint_files '^\.github/workflows/.*\.ya?ml$' "$@")
+FILES=()
+lint_files_into FILES '^\.github/workflows/.*\.ya?ml$' "$@"
 [ "${#FILES[@]}" -gt 0 ] || { echo "lint-ci-ports: no workflow files to check"; exit 0; }
 
 need python3 "apt-get install python3"

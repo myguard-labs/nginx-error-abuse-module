@@ -1,60 +1,9 @@
 # nginx-error-abuse-module
 
-[![Build&Test](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/build-test.yml/badge.svg)](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/build-test.yml)
-[![Security Scanners](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/security-scanners.yml/badge.svg)](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/security-scanners.yml)
-[![Fuzzing](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/fuzzing.yml/badge.svg)](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/fuzzing.yml)
-[![Valgrind](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/valgrind.yml/badge.svg)](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/valgrind.yml)
-[![CodeQL](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/codeql.yml/badge.svg)](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/codeql.yml)
-[![A/UBSan](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/asan.yml/badge.svg)](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/asan.yml)
-[![Lint](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/lint.yml/badge.svg)](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/lint.yml)
-[![Windows](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/windows.yml/badge.svg)](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/windows.yml)
+[![CI](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/ci.yml)
 [![CI Deep](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/ci-deep.yml/badge.svg)](https://github.com/myguard-labs/nginx-error-abuse-module/actions/workflows/ci-deep.yml)
 
-## CI
-
-| Workflow | What it gates |
-|---|---|
-| `ci.yml` | orchestrator; the only `pull_request` entry point, calls the seven PR members below |
-| `build-test.yml` | build, `.so` dlopen, bad-config rejection, `-Werror`, Test::Nginx runtime suite |
-| `security-scanners.yml` | flawfinder, clang-tidy, Semgrep |
-| `fuzzing.yml` | manual regression diagnostic; replay all recorded regressions then fuzz all discovered targets for 120s |
-| `valgrind.yml` | memcheck soak |
-| `codeql.yml` | CodeQL over the module TU |
-| `asan.yml` | ASan+UBSan request-storm soak (static `--add-module` build), single-process + multi-worker/reload lanes |
-| `lint.yml` | `ci/linter/` — shellcheck, ruff, perlcritic, yamllint/actionlint/zizmor, nginx-convention and repo-policy checks; same entry point as `.githooks/pre-commit` |
-| `windows.yml` | MinGW-w64 static build on PRs |
-| `windows-msvc.yml` | monthly/manual MSVC build, directive, persistence, restart and two-worker ownership controls |
-| `ci-deep.yml` | monthly/manual four-slot sweep: fuzz regression + long campaign, MSVC, Memcheck, Helgrind, deep scanners and CodeQL |
-
-### CI caching
-
-`ci/tools/ci-build.sh` is the single chokepoint every build-test/asan/codeql/
-fuzzing/ci-deep(fuzz) job goes through — no workflow duplicates cache logic.
-Layers, cheapest first: package presence checks, compiler objects through ccache
-(`CCACHE_COMPILERCHECK=content`), mold (skipped under `asan`), eatmydata
-(wraps `./configure` only), and digest-verified source tarballs. Tarballs are
-verified against `.github/versions.env` after every restore or download.
-
-Executable trees are reused only after a fresh exact Actions cache restore on
-`main` for a push, schedule or manual run. The action removes old disk state
-before restoring and uses a full build identity with no fallback key. The
-identity includes source and patches, build scripts/configuration, compiler,
-flags, platform and installed Debian packages. PRs rebuild from pinned source
-and neither restore nor save compiler objects; other refs cannot reuse executable
-trees. Same-run ASan reload uses a separately verified producer-bound artifact.
-
-Set compiler/header/library search overrides, including `LD_LIBRARY_PATH`,
-`PKG_CONFIG_PATH`, `CFLAGS`, `CPPFLAGS` and `LDFLAGS`, disable executable-tree
-reuse even when empty: paths in these variables can name mutable contents.
-These overrides remain usable for fresh builds. `NO_CACHE=1` also forces a
-fresh build; source verification remains required.
-
-nginx's `configure` ignores a bare `CC=`, so ccache is wired through
-`--with-cc="ccache $BASE_CC"`. Local builds default to
-`CCACHE_DIR=$HOME/.cache/ccache`; Actions uses an empty ref/variant-specific
-runner-temp directory before restoring eligible compiler objects. Export the
-actual `CCACHE_DIR` when inspecting statistics. The cache action documents each
-layer's key and trust boundary.
+What the tests and scanners check, and how to run them: [`.github/CI.md`](.github/CI.md).
 
 ## What is this?
 
@@ -564,8 +513,7 @@ make modules
 ```
 
 Copy `objs/ngx_http_error_abuse_module.so` into your NGINX module directory and
-`load_module` it. The full CI/sanitizer matrix lives in
-[`.github/CI.md`](.github/CI.md).
+`load_module` it.
 
 For MSVC, set `NGX_ERROR_ABUSE_INCS` to the vcpkg include directory and
 `NGX_ERROR_ABUSE_LIBS` to absolute paths for the hiredis and OpenSSL static

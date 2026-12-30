@@ -1,34 +1,21 @@
 # Regression corpus
 
-One file per past crash or proven-real bug shape in
-[`ngx_http_error_abuse_validate_snapshot()`](../../../src/ngx_http_error_abuse_scan.c),
-replayed against both fuzz targets **before** the fresh time-boxed run in
-[`fuzzing.yml`](../../../.github/workflows/fuzzing.yml). A crash that returns
-must fail in seconds, not after the fresh-run budget.
+One file per past crash or proven-real bug shape. [`run.sh`](../run.sh) gives
+every file to every target before any new fuzzing, so a crash that returns fails
+a pull request in seconds.
 
 ## Naming
 
-`<target>-<bug-slug>.bin`, prefixed with the fuzz target it should run against:
-- `snapshot-*` for fixtures replayed through `fuzz_snapshot`
-- `statuses-*` for fixtures replayed through `fuzz_statuses`
-
-The `<bug-slug>` portion names the defect it reproduces — not the date or a hash.
-A fixture matching no known prefix (`snapshot-`, `statuses-`) must FAIL the replay
-step loudly, never be silently skipped.
+`<target>-<bug-slug>.bin`, for example `snapshot-*` for a fixture made for
+`fuzz_snapshot`. The slug names the defect, not the date or a hash. `run.sh` refuses
+a file here that is not a `.bin`, because it would never be replayed.
 
 ## Contract
 
 - Every file here must be **clean** (no crash, no ASan/UBSan report) against
-  the current, unmutated target function it is destined for. A file that crashes
-  production code belongs in `ci/fuzz/corpus/` as a seed for discovery, not here
-  — this directory is a negative-control replay set.
+  the current, unmutated code: this directory is a negative-control replay set.
 - Adding a file here after a real crash requires the minimized reproducer
   (`libFuzzer -minimize_crash=1`), not the raw fuzzer-generated blob.
-- `fuzzing.yml`'s replay step dispatches each file to its declared target binary
-  based on the filename prefix (e.g., `snapshot-*.bin` runs through `fuzz_snapshot`,
-  `statuses-*.bin` through `fuzz_statuses`). A fixture with no matching prefix
-  causes the replay step to exit non-zero and fail the gate. A regression that
-  starts crashing again fails the PR gate in seconds.
 
 ## Provenance of the current set
 

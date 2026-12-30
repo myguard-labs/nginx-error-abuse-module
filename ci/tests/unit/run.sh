@@ -158,6 +158,7 @@ echo "Using nginx source: $NGX_SRC"
 CC="${CC:-cc}"
 
 NGX_INCS=(
+  -I"$DIR/abi"      # before objs/: right type sizes for CC="gcc -m32"
   -I"$NGX_SRC/src/core"
   -I"$NGX_SRC/src/event"
   -I"$NGX_SRC/src/event/modules"
@@ -186,6 +187,9 @@ fi
 # the scan core's no-allocate contract.
 echo "==> Building $SCAN_BIN with ${CC}"
 # shellcheck disable=SC2086  # $CC may legitimately carry flags (e.g. "gcc -m32")
+$CC "${OWN_CFLAGS[@]}" "${NGX_INCS[@]}" -c "$DIR/abi/check.c" \
+  -o "$DIR/abi-check.o"
+# shellcheck disable=SC2086
 $CC "${OWN_CFLAGS[@]}" "${NGX_INCS[@]}" -I"$ROOT/src" -c "$DIR/test_scan.c" \
   -o "$DIR/test_scan.o"
 # shellcheck disable=SC2086

@@ -1,32 +1,28 @@
 #!/usr/bin/env bash
 # ci/linter/lint-c.sh -- C static analysis for src/*.[ch].
 #
-# Mirrors .github/workflows/security-scanners.yml exactly:
+# security-scanners.yml runs this same script, so CI and the hook agree:
 #   flawfinder  gate at >=4   (below 4 is risky-API grep noise; gating on it
 #                              trains everyone to --no-verify)
+#   cppcheck    warning, performance, portability
 #   semgrep     gate at >=WARNING with p/c + p/security-audit
-# Local-only additions: cppcheck (CI does not run it) and the HUP source pin.
+#   the HUP source pin (ci/tools/test_redis_hup_controls.py)
 #
-# If a threshold moves in that workflow, move it here in the SAME commit --
-# otherwise local-green stops predicting remote-green, which is the only
-# reason this script exists.
-#
-# NOT here, deliberately:
-#   clang-tidy -- needs ngx_auto_config.h, i.e. a configured nginx tree. A
-#                 local hook cannot assume one, and a check that skips itself
-#                 when the tree is missing is a vacuous gate. CI-only.
+# clang-tidy is not here: it needs a configured nginx tree, which a hook cannot
+# assume, and a check that skips itself checks nothing. CI runs it with
+# ci/tools/clang-tidy.sh.
 #
 # Usage: ci/linter/lint-c.sh [files...]     (no args => LINT_MODE, default all)
 # Env:   LINT_MODE=staged|all
 #        LINT_SKIP_SEMGREP=1   explicit, loud opt-out for slow machines
 #
-# Extend: add a scanner as one more block below; keep the CI mirror comment
-# accurate or the header above becomes a lie.
+# Extend: add a scanner as one more block below.
 
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
-mapfile -t FILES < <(lint_files '^src/.*\.[ch]$' "$@")
+FILES=()
+lint_files_into FILES '^src/.*\.[ch]$' "$@"
 [ "${#FILES[@]}" -gt 0 ] || { echo "lint-c: no C files to check"; exit 0; }
 
 echo "lint-c: ${#FILES[@]} file(s)"
@@ -49,14 +45,14 @@ flawfinder --minlevel=4 --error-level=4 --quiet "${FILES[@]}" || rc=1
 
 need cppcheck "apt-get install cppcheck"
 say "cppcheck (error,warning)"
-# --error-exitcode=1 makes any reported id fail. missingInclude/unusedFunction
-# are suppressed: this is a module compiled INTO nginx, so its headers and its
-# ngx_http_* callbacks are never resolvable or called from this tree alone.
+# --error-exitcode=1 makes any reported id fail. missingIncludeSystem and
+# unusedFunction are suppressed: nginx's headers and the callers of the
+# ngx_http_* callbacks are not in this tree. unknownMacro is not: it means that
+# cppcheck gave up on the file.
 cppcheck --quiet --error-exitcode=1 \
     --enable=warning,performance,portability \
     --inline-suppr \
-    --suppress=missingInclude --suppress=missingIncludeSystem \
-    --suppress=unusedFunction --suppress=unknownMacro \
+    --suppress=missingIncludeSystem --suppress=unusedFunction \
     --suppress=normalCheckLevelMaxBranches \
     "${FILES[@]}" || rc=1
 

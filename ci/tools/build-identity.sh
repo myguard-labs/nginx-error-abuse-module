@@ -10,23 +10,6 @@ hash_harness() {
     fi
 }
 
-if [[ "${1:-}" == --portable-asan ]]; then
-    # Same-run consumers verify source inputs without inheriting the producer's
-    # workspace, compiler, installed packages or optional build accelerators.
-    # The full producer identity and binary digest are bound separately.
-    {
-        printf 'asan-artifact-inputs-v1\0%s\0%s\0' "${2:?nginx version}" "${TEST_HARNESS:-0}"
-        sha256sum .github/versions.env ci/tools/ci-build.sh \
-            ci/tools/build-identity.sh ci/tools/ci-build-artifact.sh config
-        find -L src -type f -print0 | sort -z | xargs -0 -r sha256sum
-        hash_harness
-        if [[ -d patches ]]; then
-            find -L patches -type f -print0 | sort -z | xargs -0 -r sha256sum
-        fi
-    } | sha256sum | cut -d' ' -f1
-    exit 0
-fi
-
 # GCC and module overrides can select tools, headers and libraries from mutable
 # directories. Hashing path text does not fingerprint their contents, so these
 # overrides are unsupported for cross-run executable reuse, even when empty.
@@ -49,7 +32,7 @@ fi
 compiler="${1:?compiler}"
 shift
 # Local identities always fingerprint installed Debian packages, including
-# identity-only and NO_CACHE builds. Portable artifact consumers exit above.
+# identity-only and NO_CACHE builds.
 if ! command -v dpkg-query >/dev/null 2>&1; then
     echo 'build-identity: dpkg-query is required; install Debian dpkg tooling and ensure dpkg-query is on PATH' >&2
     exit 2

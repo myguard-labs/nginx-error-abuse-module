@@ -13,20 +13,22 @@ same convention, checker set adapted to this module's tree.
 |---|---|---|
 | `lint-c.sh` | `src/*.[ch]` | flawfinder ≥4, cppcheck (warning/performance/portability), semgrep ≥WARNING (`p/c`, `p/security-audit`) |
 | `lint-nginx.sh` | `src/*.[ch]` | nginx conventions: libc alloc/str/num/io instead of `ngx_*`, hard tabs, >80 columns, trailing whitespace, `ngx_config.h` include order |
-| `lint-sh.sh` | `*.sh`, `*.bash`, `.githooks/*` | shellcheck `-S warning` |
+| `lint-sh.sh` | `*.sh`, `*.bash`, `.githooks/*` | shellcheck `-S warning`; the build scripts and their tests at full severity |
 | `lint-python.sh` | `*.py` (`ci/tools/test_runtime.py`, `ci/linter/workflow_policy.py`) | `ruff check` + `ruff format --check` |
 | `lint-perl.sh` | `ci/t/*.t` | `perl -c` + perlcritic severity ≥4 |
 | `lint-yaml.sh` | `*.yml`, `*.yaml` | yamllint (errors block, warnings visible), actionlint + zizmor (`--persona=pedantic`) on `.github/workflows/` |
-| `lint-ci-runners.sh` | `.github/workflows/` | fork PRs never select the self-hosted pool; `pull_request_target` forbidden; every `runs-on` names labels that exist, including on workflows no pull request can reach |
+| `lint-ci-runners.sh` | `.github/workflows/` | every `runs-on` is a GitHub-hosted label or the approved `vars.POOL` selector, including on workflows no pull request can reach; `pull_request_target` forbidden |
 | `lint-ci-ports.sh` | `.github/workflows/` | every job that BINDS (the runtime driver, `prove`, or `coverage.sh`) declares a distinct `TEST_BASE_PORT` band, binds it, and verifies it above the FIRST binding step |
 | `lint-ci-cadence.sh` | `.github/workflows/` | a `workflow_call` member carries no `push:`/`pull_request:` of its own, so it cannot run twice per change (`schedule:` is allowed) |
+| `lint-ci-secrets.sh` | `.github/workflows/` | a called workflow declares the secrets it needs with `required: true`, and no caller uses `secrets: inherit` |
+| `lint-ci-inputs.sh` | `.github/workflows/` | a number typed into a manual run goes through `fromJSON()` before it reaches a called workflow, or that workflow never starts |
 | `lint-sync-stamp.sh` | `.github/workflows/`, `.github/scripts/`, `.github/actions/` | every stamped file's `# sync-sha:` matches its own content, so a `--list` diff against the skeleton names real drift |
-| `lint-docs-drift.sh` | `.github/workflows/`, `README.md` | every workflow documented, every documented workflow exists |
+| `lint-docs-drift.sh` | `.github/workflows/`, `README.md`, `.github/CI.md`, `ci/**/README.md` | every workflow documented, every documented workflow exists |
 | `lint-spelling.sh` | all tracked files | codespell over prose, comments and log strings; vendored/fuzz-corpus paths excluded via `lib.sh` |
 | `run-all.sh` | all of the above | runs every check, reports once |
 | `install-linters.sh` | — | apt-get → pipx → cpan → upstream binary |
 | `lib.sh` | — | sourced helpers (file selection, missing-tool failure) |
-| `workflow_policy.py` | — | the four repo-policy checks the `ci-*`/`docs-drift` wrappers call |
+| `workflow_policy.py` | — | the repo-policy checks the `ci-*`/`docs-drift` wrappers call |
 | `selftest.sh` | — | negative controls for the gate itself; run before the linters in `lint.yml` |
 | `fixtures/policy/` | — | trees the policy checks must go RED on — the known bypasses, plus the runner-label and step-ordering cases; `clean/` and the `-ok` trees must stay GREEN |
 
@@ -35,22 +37,19 @@ Rule config lives at the repo root: `.yamllint` (workflow-shaped YAML),
 `ci/t/basic.t`). Both carry the reason for every relaxation; read them before
 adding another.
 
-Thresholds deliberately match `.github/workflows/security-scanners.yml`
-(flawfinder gate `--minlevel=4`, semgrep `--config p/c --config
-p/security-audit`, `--jobs=1 --metrics=off` on both). Move one there and move
-it here **in the same commit**, or local-green stops predicting remote-green —
-the only reason this directory exists.
+`security-scanners.yml` runs `lint-c.sh` itself, so the C thresholds are in one
+place.
 
-The four `ci-*`/`docs-drift` checks are **repo-policy** checks, not general
+The `ci-*`/`docs-drift` checks are **repo-policy** checks, not general
 linters — see
 `labs/nginx-skeleton-module/ci/linter/README.md` for the full rationale. Each
 one goes red when a NEW workflow is added without a property every existing
 workflow happens to have.
 
 `clang-tidy` is **CI-only**: it needs `ngx_auto_config.h`, which exists only in
-a configured nginx tree (`security-scanners.yml` builds one). A hook cannot
-assume one, and a check that skips itself when the tree is missing is a
-vacuous gate.
+a configured nginx tree. A hook cannot assume one, and a check that skips itself
+when the tree is missing is a vacuous gate. `security-scanners.yml` builds one and
+runs `ci/tools/clang-tidy.sh` on it.
 
 ## 1. Install the linters
 
@@ -94,22 +93,19 @@ Exit codes: `0` clean, `1` findings, `2` a linter is missing.
 
 ### Port bands (`lint-ci-ports.sh`)
 
-Four jobs bind a port band. Three call `ci/tools/test_runtime.py`:
-`build-test.yml:runtime` (18880-18911), `asan.yml:asan` (18912-18943),
-`asan.yml:asan-reload` (18944-18975). The fourth,
-`build-test.yml:test-nginx` (18976-19007), binds via `prove` — Test::Nginx
-binds `TEST_NGINX_PORT`, so it is a binder even though it never starts the
-driver. Each declares `TEST_BASE_PORT`, verifies the band with
-`ci/tools/max-port.sh` before the first bind, and passes the band through to
-whatever binds it (`--port "$TEST_BASE_PORT"` for the driver,
-`TEST_NGINX_PORT` for `prove`).
+A job that starts a server owns 64 ports from its `TEST_BASE_PORT`:
 
-This closes the pre-existing gap where all three drivers shared the 18880
-default on the same self-hosted runner with disjoint concurrency groups — see
-`memory/.../issues.md` "cp6 CodeRabbit finding" for the original report and
-`memory/.../history.md` for this fix. `test-nginx` was missed by that pass
-because the checker keyed on the driver rather than on BINDERS, so it took
-Test::Nginx's 1984 default while `lint-ci-ports` reported all bands distinct.
+| Job | Ports |
+|---|---|
+| `build-test.yml:test` | 18880-18943 |
+| `asan.yml:asan` | 18944-19007 |
+| `ci-deep.yml:coverage` | 19008-19071 |
+
+It proves the band free with `ci/tools/max-port.sh` before the first bind and passes
+it on to whatever binds: `--port` for the runtime driver, `TEST_NGINX_PORT` for
+`prove`, `PROBER_PORT` (base + 48) for the prober, the second argument of
+`runtime-controls.sh`. The soaks of `valgrind.yml` listen on 18244 and 18245, below
+every band.
 
 ## Verify before trusting
 
@@ -120,21 +116,14 @@ for the exact commands.
 
 ## In CI
 
-`.github/workflows/lint.yml` runs `install-linters.sh` then
-`LINT_ONLY="nginx sh python perl yaml spelling ci-runners ci-ports ci-cadence sync-stamp docs-drift" run-all.sh`
-— the same entry point as the hook, so a clone that never enabled
-`core.hooksPath` still cannot land a regression. `selftest.sh` now cross-checks
-that string against the `lint-*.sh` scripts on disk, with `c` the one
-deliberate exclusion: a checker added to `ci/linter/` without being named in
-`lint.yml` runs locally and in the hook while being absent from every PR, which
-is the one path where it is load-bearing.
+`.github/workflows/lint.yml` runs `install-linters.sh`, `selftest.sh`, and then
+`run-all.sh` with every checker except `c`, the same entry point as the hook, so a
+clone that never enabled `core.hooksPath` still cannot land a regression.
+`selftest.sh` compares the `LINT_ONLY` line of that workflow with the `lint-*.sh`
+scripts on disk, so a new checker cannot be left out by accident. The `c` checker runs
+in `security-scanners.yml`.
 
-The `c` checker is left out there because `security-scanners.yml` already runs
-flawfinder/clang-tidy/semgrep over `src/` at the same thresholds. That is also
-why `lint-c.sh` must be edited in the same commit as that workflow.
-
-`lint.yml` is wired into the `ci.yml` orchestrator and runs on `ubuntu-latest`,
-taking no self-hosted slot.
+It runs on `ubuntu-latest` and takes no self-hosted slot.
 
 ## Extending
 

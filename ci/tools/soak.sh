@@ -1,31 +1,25 @@
 #!/usr/bin/env bash
 #
-# Sustained error-traffic soak for the error-abuse module. LOCAL ONLY —
-# not wired into CI (CI's single-shot suite never churns the rbtree).
-# Drives a real nginx (ideally an ASAN/UBSAN build, optionally under
-# valgrind) with a mix of 403/404/5xx storms across many distinct client
-# keys, so the memory-heavy paths actually run for minutes:
-#   - rbtree insert + LRU/inactive eviction (small zone, many keys)
-#   - the per-node event ring wrapping (% threshold)
-#   - block -> 429 -> unblock transitions (low threshold, short block)
-#   - periodic snapshot save/load (short persist_interval)
-# Then asserts the worker survived cleanly: no sanitizer report, no
-# valgrind error, no crash, no error-log [alert]/[emerg] — AND that the
-# block path actually fired (saw a 429), so a clean run is meaningful.
+# ci/tools/soak.sh -- a storm of 403, 404 and 502 answers for many client keys, on
+# a server built by build-soak.sh. It runs for minutes what a test does once:
+#   - rbtree insert and LRU/inactive eviction (small zone, many keys)
+#   - the per-node event ring wrapping (threshold)
+#   - block -> 429 -> unblock (low threshold, short block)
+#   - snapshot save and load (short persist_interval)
+# Clean means: no sanitizer or Valgrind error in any process, no [alert] or [emerg],
+# a clean exit, and at least one 429, so that the module was really used.
 #
-# Usage:
-#   tools/soak.sh <nginx-binary> [duration_seconds] [concurrency]
-#   USE_VALGRIND=1 tools/soak.sh <nginx-binary> 600 8
+#   USE_VALGRIND=1 ci/tools/soak.sh NGINX_BINARY [SECONDS] [CONCURRENCY]
+#   USE_HELGRIND=1 ci/tools/soak.sh NGINX_BINARY 600 4
 #
-# Build the nginx binary with the module + -fsanitize=address,undefined
-# for the ASAN path, or a plain debug build for the valgrind path.
+# Env: SOAK_PORT (default 18244). Exit: 0 clean, 1 not clean.
 
 set -euo pipefail
 
 NGINX="${1:?usage: soak.sh <nginx-binary> [duration] [concurrency]}"
 DURATION="${2:-120}"
 CONC="${3:-8}"
-PORT=18244
+PORT="${SOAK_PORT:-18244}"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -59,8 +53,8 @@ http {
         root $WORK/html;
         default_type text/plain;
 
-        # The ci-build nginx is configured --without-http_rewrite_module,
-        # so the return directive is unavailable; produce each counted
+        # build-soak.sh configures --without-http_rewrite_module, so the
+        # return directive is unavailable; produce each counted
         # status the natural way instead.
         location / { error_abuse zone=soak; }                 # 404 (no such file)
         location = /ok   { error_abuse zone=soak; }           # 200 (serves html/ok)
@@ -79,7 +73,7 @@ export ASAN_OPTIONS
 export UBSAN_OPTIONS="${UBSAN_OPTIONS:-}:print_stacktrace=1:halt_on_error=1"
 
 RUN=("$NGINX" -p "$WORK" -c "$WORK/conf/nginx.conf")
-# Suppression file lives at tools/valgrind.supp (nginx core pool/ssl leaks that
+# Suppression file: ci/tools/valgrind.supp (nginx core pool/ssl leaks that
 # are never freed at exit). Passed to BOTH memcheck and helgrind so a real
 # module leak/race (which always carries an error_abuse_* frame) is never hidden.
 SUPP="$(cd "$(dirname "$0")" && pwd)/valgrind.supp"
@@ -112,7 +106,8 @@ saw_429="$WORK/logs/saw_429"
 
 worker() {
     local paths=(/missing /e403 /e502 /ok)
-    while [ "$(date +%s)" -lt "$END" ]; do
+    # At least one request: END is in whole seconds, so a short run may start at it.
+    while :; do
         # 70% of traffic: a small key set, to trip threshold -> 429.
         # 30%: a huge key space, to grow + evict the rbtree.
         if [ $((RANDOM % 10)) -lt 7 ]; then
@@ -124,6 +119,7 @@ worker() {
         code=$(curl -s -o /dev/null -w '%{http_code}' \
                "http://127.0.0.1:$PORT$p?id=$id" 2>/dev/null || echo 000)
         [ "$code" = "429" ] && : > "$saw_429"
+        [ "$(date +%s)" -lt "$END" ] || break
     done
 }
 
@@ -133,31 +129,29 @@ for pid in "${pids[@]}"; do wait "$pid" || true; done
 
 # Clean shutdown so persist-on-exit + all pool cleanups run.
 kill -QUIT "$NGINX_PID" 2>/dev/null || true
-wait "$NGINX_PID" 2>/dev/null; rc=$?
+rc=0
+wait "$NGINX_PID" 2>/dev/null || rc=$?
 
 problems=0
 if ls "$WORK"/logs/asan* >/dev/null 2>&1; then
     echo "FAIL: ASAN/UBSAN report:"; cat "$WORK"/logs/asan*; problems=1
 fi
-if ls "$WORK"/logs/valgrind.* "$WORK"/logs/helgrind.* >/dev/null 2>&1; then
-    if grep -qE 'ERROR SUMMARY: [1-9]|definitely lost: [1-9]' \
-            "$WORK"/logs/valgrind.* "$WORK"/logs/helgrind.* 2>/dev/null; then
-        echo "FAIL: valgrind/helgrind errors:"
-        grep -E 'ERROR SUMMARY|definitely lost' \
-            "$WORK"/logs/valgrind.* "$WORK"/logs/helgrind.* 2>/dev/null
-        # Dump every log holding errors in full: the WORK dir is wiped on
-        # exit, so this is the only place the stacks (and the exact
-        # suppression blocks from --gen-suppressions=all) survive, e.g.
-        # in a CI job log.
-        for _vglog in "$WORK"/logs/valgrind.* "$WORK"/logs/helgrind.*; do
-            [ -f "$_vglog" ] || continue
-            grep -qE 'ERROR SUMMARY: [1-9]|definitely lost: [1-9]' "$_vglog" || continue
-            echo "---- $_vglog ----"
-            cat "$_vglog"
-        done
-        problems=1
-    fi
+# One report per process. The exit status is the master's alone, so an error in a
+# worker shows only here.
+shopt -s nullglob
+reports=("$WORK"/logs/valgrind.* "$WORK"/logs/helgrind.*)
+shopt -u nullglob
+if [ "${USE_VALGRIND:-0}${USE_HELGRIND:-0}" != 00 ] && [ "${#reports[@]}" -lt 3 ]; then
+    echo "FAIL: ${#reports[@]} Valgrind reports, want the master and two workers"; problems=1
 fi
+for report in "${reports[@]}"; do
+    # Without a summary the process was killed, and its errors are unknown.
+    if ! grep -q 'ERROR SUMMARY: ' "$report" \
+            || grep -qE 'ERROR SUMMARY: [1-9]|definitely lost: [1-9]' "$report"; then
+        # In full: the directory is gone after this, stacks and suppressions too.
+        echo "FAIL: ---- ${report##*/} ----"; cat "$report"; problems=1
+    fi
+done
 # Any alert/emerg fails — EXCEPT the intermittent shm-teardown line nginx
 # logs when a worker still holds a zone mutex at QUIT ("shared memory zone
 # ... was locked by <pid>"). That is a shutdown race, not a runtime memory

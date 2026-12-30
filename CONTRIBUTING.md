@@ -52,54 +52,37 @@ in seconds instead of minutes.
 
 ## How CI works here
 
-Every PR runs through a single entry point, `ci.yml`, which calls seven member
-workflows. The members carry no `push:` trigger of their own: `workflow_call`
-does not suppress a member's own triggers, so one that also listened on `push:`
-ran a second time on the merge commit, over a tree identical to the PR head that
-had just passed. Both runs were green, which is why the duplication was only
-visible in the runner bill. `ci/linter/lint-ci-cadence.sh` now gates that shape.
+A pull request runs `ci.yml`: quick checks of what you changed, on nginx mainline.
+The slow checks run monthly in `ci-deep.yml`; a maintainer can start them on your
+branch. The [table in .github/CI.md](.github/CI.md) says what runs where. In short:
 
-They exist to catch the classes of bugs that C code in a web server cannot
-afford:
+- **Lint** — the same `ci/linter/` checkers as your hook.
+- **Build & Test** — builds the module, checks that it loads and refuses a bad
+  config, then runs the unit tests (`ci/tests/unit/`), Test::Nginx (`ci/t/`) and the
+  runtime suite (`ci/tools/test_runtime.py`: several workers, Redis, reload,
+  snapshots). Many tests also run with a defect put back, and must then fail.
+- **Security scanners** — static analysis of `src/`: it reads the code without
+  running it and flags dangerous patterns.
+- **A/UBSan** — the runtime suite on a server built with AddressSanitizer and
+  UndefinedBehaviorSanitizer. They make memory bugs (use-after-free, buffer
+  overflows, signed overflow) crash loudly at the exact line instead of corrupting
+  memory silently. If ASan complains, the bug is real — fix it, don't suppress it.
+  One thing to know rather than learn the hard way: ASan does **not** see small
+  overruns of nginx pool (`ngx_pnalloc`) or shm slab allocations, because those are
+  carved out of a larger block and land in slack rather than a redzone. A green ASan
+  run is not proof your pool arithmetic is in bounds — write the unit assertion.
+- **Fuzz replay** — feeds every past crash and the committed corpus to the parsers.
 
-- **Build & Test** — builds the module against current nginx (and, where
-  applicable, Angie) and runs the unit tests under **ASan/UBSan**.
-  AddressSanitizer and UndefinedBehaviorSanitizer are compiler
-  instrumentation that make memory bugs (use-after-free, buffer overflows,
-  signed overflow) crash loudly at the exact line instead of corrupting
-  memory silently. If ASan complains, the bug is real — fix it, don't
-  suppress it.
-- **Security scanners** (`security-scanners.yml`) — flawfinder, clang-tidy
-  (`cert-*`, `clang-analyzer-security.*`) and semgrep over the module
-  sources. Static analysis: it reads the code without running it and
-  flags dangerous patterns.
-- **Fuzzing** (`fuzzing.yml`) — a ~120-second libFuzzer regression run over
-  the module's input parsers. Fuzzing feeds a parser millions of mutated
-  inputs and watches for crashes. Short on PRs so feedback stays fast.
-- **Valgrind** (`valgrind.yml`) — a short Memcheck soak. Valgrind executes
-  the code in an emulated CPU and reports every invalid read/write and
-  every leaked byte.
-- **ASan/UBSan** (`asan.yml`) — the sanitizer soak, including a multi-worker
-  reload cycle. One thing to know rather than learn the hard way: ASan does
-  **not** see small overruns of nginx pool (`ngx_pnalloc`) or shm slab
-  allocations, because those are carved out of a larger block and land in
-  slack rather than a redzone. A green ASan run is not proof your pool
-  arithmetic is in bounds — write the unit assertion.
-- **CodeQL** (`codeql.yml`) — semantic analysis over a traced build.
-- **Lint** (`lint.yml`) — the same `ci/linter/` checkers as your hook.
-
-The expensive versions of these — hours-long fuzzing per target, full
-Memcheck **and** Helgrind (thread-race detection) soaks — run monthly and
-on manual dispatch in `ci-deep.yml`, not on your PR. The README's `## CI`
-table lists the full set and stays in sync with `.github/workflows/`; a
-linter check fails the build if it drifts.
+CI Deep adds nginx stable and Angie, 32-bit unit tests, an hour of fuzzing per
+target, Memcheck and Helgrind, CodeQL, the two Windows builds and a coverage report.
 
 Your PR merges when **all** checks are green. If a gate fails and you
 believe the gate is wrong, say so in the PR — with evidence, not vibes.
 
 Before pushing a parser or fuzz-harness change, fuzz locally first:
 `ci/fuzz/build.sh` compiles every `ci/fuzz/fuzz_*.c` with `-Werror`, so a
-stale harness signature fails right there instead of in CI.
+stale harness signature fails right there instead of in CI, and
+`ci/fuzz/run.sh 60` replays the corpus and fuzzes each target for a minute.
 
 ## Coding conventions
 

@@ -140,10 +140,8 @@ python3 ci/tools/test_runtime.py \
 echo "==> Test::Nginx suite against the instrumented server"
 # Static build (--add-module): the module is compiled INTO objs/nginx, so
 # there is no TEST_NGINX_LOAD_MODULES .so to point at here, unlike the
-# dynamic-module debug build build-test.yml drives.
-# TEST_NGINX_PORT pinned to this job's band for the same reason
-# build-test.yml pins one: Test::Nginx::Socket falls back to a hardcoded 1984
-# (Test/Nginx/Util.pm), and the build host runs several CI slots at once.
+# dynamic-module debug build build-test.yml drives. Without TEST_NGINX_PORT
+# Test::Nginx binds 1984, whatever else runs on the host.
 TEST_NGINX_BINARY="$BUILD/objs/nginx" \
 TEST_NGINX_TIMEOUT="${TEST_NGINX_TIMEOUT:-20}" \
 TEST_NGINX_PORT="${TEST_BASE_PORT:-18890}" \
@@ -162,7 +160,7 @@ if [ "${TEST_HARNESS:-0}" = "1" ]; then
     bash ci/t/harness/ci/prober/build.sh
     for scenario in allow reject; do
         PROBER_SCENARIO="$scenario" PROBER_BUILD="$BUILD" \
-            PROBER_PORT="${PROBER_PORT:-19072}" \
+            PROBER_PORT="${PROBER_PORT:-$((${TEST_BASE_PORT:-18890} + 48))}" \
             bash ci/t/prober/run.sh nginx "$VERSION"
     done
 fi
@@ -179,12 +177,10 @@ GCOVR_ARGS=(
     --html-details "$OUT/index.html"
     --txt "$OUT/summary.txt"
     --json-summary "$OUT/summary.json"
-    # Work from the nginx build root, where gcov can resolve nginx's relative
-    # headers. The module's source path is absolute, so gcovr still reports it
-    # relative to --root. GCC can emit a few negative branch deltas for a
-    # multi-worker process; gcovr records that warning and keeps the remaining
-    # counters rather than silently dropping module.c from the report.
-    --gcov-ignore-errors=no_working_dir_found
+    # No --gcov-ignore-errors=no_working_dir_found: it drops the lines of every
+    # object that gcov cannot resolve, and the percentage goes up.
+    # GCC can emit a few negative branch deltas for a multi-worker process;
+    # gcovr warns and keeps the other counters, instead of dropping module.c.
     --gcov-ignore-parse-errors=negative_hits.warn
 )
 if [ -n "${COVERAGE_FAIL_UNDER:-}" ]; then

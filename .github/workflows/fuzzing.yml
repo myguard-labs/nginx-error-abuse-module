@@ -1,25 +1,16 @@
-# sync-sha: c21d1b1a03f97c34c4ab031864969322bc6b44303f016526ad004b64f4c3eb8f
+# sync-sha: c285c8e932c4df5a8a188e6d2cf43e2070765728947c7ef20247ed9b61b55fdc
 name: Fuzzing
 
-# Manual/reusable regression diagnostic. CI Deep also runs this same regression
-# command before discovery, sharing one compatible sanitizer build there.
-# This workflow is never called by the PR orchestrator.
-#
-# Action pins (keep in sync with build-test.yml header):
-# actions/checkout@v7.0.1        -> 3d3c42e5aac5ba805825da76410c181273ba90b1
-# actions/upload-artifact@v7.0.1 -> 043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  # NGINX_VERSION is deliberately NOT set here. It comes from
-  # .github/versions.env via the "Load version pins" step in each job below.
-  # A workflow-level env of the same name would WIN over the $GITHUB_ENV write
-  # that step makes, silently pinning the build to this literal while the file
-  # that claims to be the single source of truth was ignored.
+# CI calls this for source changes: replay the known crashes and the corpus.
+# CI Deep also fuzzes every target for an hour (`fuzz_seconds`).
 
 on:
-  workflow_dispatch: {}
-  workflow_call: {}
+  workflow_call:
+    inputs:
+      fuzz_seconds:
+        description: 0 only replays; at most 14400 fits in the time limit
+        type: number
+        default: 0
 
 concurrency:
   group: fuzzing-${{ github.workflow }}-${{ github.ref }}
@@ -29,49 +20,63 @@ permissions:
   contents: read
 
 jobs:
-  fuzz-regression:
-    name: Fuzz regression (120s/target)
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 360
+  fuzz:
+    name: ${{ inputs.fuzz_seconds > 0 && 'Fuzz' || 'Replay' }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 330
     steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Load version pins
         run: bash .github/scripts/load-versions.sh
 
-      - name: Install clang + libFuzzer
+      - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            clang build-essential curl libhiredis-dev libpcre2-dev zlib1g-dev python3
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y \
+            build-essential clang curl libhiredis-dev libpcre2-dev zlib1g-dev
 
-      # cp7a: mostly the tarball + configure-skip stamp for mode=module.
       - name: Restore build caches
-        uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- actionlint lacks $/ syntax
+        id: build-cache
+        uses: ./.github/actions/build-cache # zizmor: ignore[self-repository] -- actionlint rejects $/
         with:
           mode: module
           nginx-version: ${{ env.NGINX_VERSION }}
 
-      # The fuzz targets link the module's real scan TU and nginx's real
-      # src/core/ngx_string.c, so they need a CONFIGURED nginx tree for
-      # objs/ngx_auto_config.h. Configure-only (mode=module) is enough --
-      # ci/fuzz/build.sh compiles the sources it needs itself.
-      - name: Configure nginx tree
-        run: bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" module
+      # The targets need a configured nginx tree for its headers.
+      - name: Build
+        env:
+          CI_BUILD_CACHE_HIT: ${{ steps.build-cache.outputs.exact-hit }}
+          CI_BUILD_CACHE_IDENTITY: ${{ steps.build-cache.outputs.identity }}
+        run: |
+          bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" module
+          CC=clang bash ci/fuzz/build.sh
 
-      - name: Build fuzz targets
-        run: bash ci/fuzz/build.sh "$GITHUB_WORKSPACE/ci/fuzz"
+      - name: Replay and fuzz
+        timeout-minutes: ${{ inputs.fuzz_seconds > 0 && 300 || 10 }}
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds }}
+        run: |
+          # More does not fit in the time limit of this step.
+          [ "$FUZZ_SECONDS" -le 14400 ]
+          ci/fuzz/run.sh "$FUZZ_SECONDS"
 
-      - name: Replay regressions and run each target 120s
-        run: python3 ci/fuzz/run.py 120
-
-      - name: Upload crash artifacts
+      # The input that crashed is the only way to reproduce it.
+      - name: Upload crashes
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fuzz-fast-crashes
-          path: ${{ github.workspace }}/ci/fuzz/crash-*
-          retention-days: 14
+          name: fuzz-crashes
+          path: ci/fuzz/crash-*
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload the minimized corpus
+        if: ${{ inputs.fuzz_seconds > 0 }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fuzz-corpus
+          path: ci/fuzz/minimized
+          retention-days: 30
