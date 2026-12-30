@@ -1233,9 +1233,9 @@ class Nginx:
             for path in paths
             if path.exists()
         )
+        # One clean process under Valgrind must not excuse another with errors.
+        combined = combined.replace("ERROR SUMMARY: 0 errors", "")
         for marker in SANITIZER_MARKERS:
-            if marker == "ERROR SUMMARY:" and "ERROR SUMMARY: 0 errors" in combined:
-                continue
             if marker in combined:
                 raise AssertionError(f"runtime checker marker found: {marker}")
         fatal_lines = [

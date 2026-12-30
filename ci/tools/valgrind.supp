@@ -1,8 +1,8 @@
-# Valgrind leak suppressions for nginx CORE allocations that are intentionally
-# never freed when nginx runs to exit (especially in --single-process mode used
-# by the Memcheck CI job). These are nginx's own arenas, not this module — each
-# suppression is pinned to the specific nginx core frame so a real leak in the
-# module (which always carries an error_abuse_* frame) is never hidden.
+# What Valgrind reports about nginx itself in ci/tools/soak.sh. Every entry names the
+# nginx function in which the allocation or the access happens, so it cannot match a
+# leak or a race in the module. Never add one with an error_abuse frame.
+#
+# nginx's process-lifetime allocations, which it does not free at exit.
 
 {
    nginx-set-environment-not-freed-at-exit
@@ -20,4 +20,39 @@
    fun:malloc
    fun:ngx_alloc
    fun:ngx_event_process_init
+}
+
+# Helgrind: every thread that posts writes the same handler address into the notify
+# event, and the event loop reads it.
+{
+   nginx-epoll-notify-same-handler-write
+   Helgrind:Race
+   fun:ngx_epoll_notify
+}
+
+{
+   nginx-epoll-notify-same-handler-read
+   Helgrind:Race
+   fun:ngx_epoll_notify_handler
+}
+
+# Helgrind: the exit of a thread pool is a wait on a volatile flag.
+{
+   nginx-thread-pool-exit-flag-write
+   Helgrind:Race
+   fun:ngx_thread_pool_exit_handler
+}
+
+{
+   nginx-thread-pool-exit-flag-read
+   Helgrind:Race
+   fun:ngx_thread_pool_destroy
+}
+
+# Helgrind sees one process. The semaphore of a shared zone is posted by another.
+{
+   nginx-shmtx-semaphore-of-another-process
+   Helgrind:Misc
+   fun:sem_wait_WRK
+   fun:ngx_shmtx_lock
 }

@@ -13,17 +13,15 @@ ci/fuzz/fuzz_*
 !ci/fuzz/fuzz_*.dict
 ci/fuzz/crash-*
 ci/fuzz/minimized/
+ci/fuzz/work/
 # Test::Nginx runtime tree (regenerated per run)
 ci/t/servroot/
 # ci/tests/unit/run.sh's build output (source and run.sh stay tracked)
 ci/tests/unit/test_scan
 ci/tests/unit/test_time
 # fuzzer-discovered corpus entries are regenerated locally; the curated seed
-# inputs (descriptively named, e.g. ci/fuzz/corpus/one_record.bin) stay tracked,
+# inputs (descriptively named, e.g. corpus_snapshot/one_record.bin) stay tracked,
 # while these wildcards keep newly discovered hash-named inputs out of git.
-ci/fuzz/corpus/**
-!ci/fuzz/corpus/**/
-!ci/fuzz/corpus/**/*.bin
 ci/fuzz/corpus_*/**
 !ci/fuzz/corpus_*/**/
 !ci/fuzz/corpus_*/**/*.bin

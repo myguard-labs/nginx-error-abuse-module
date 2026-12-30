@@ -1,26 +1,10 @@
-# sync-sha: 1dadb3ce3eaf66648ace8102cc6885768ffce0adcc3149a6d06509f59d17125c
+# sync-sha: e210178b549e19216b7e9818507c579b70449cf87d8dadcfb1791788c01ea5e4
 name: Lint
 
-# The same ci/linter/ scripts a developer runs locally, run again on the PR --
-# so a clone that never enabled the hook (`git config core.hooksPath .githooks`)
-# cannot land nginx-convention, shell, Perl, Python or workflow-syntax
-# regressions. Local and remote run the SAME entry point on purpose: a CI-only
-# reimplementation drifts from the hook and the two stop agreeing.
-#
-# LINT_ONLY leaves out the "c" checker: flawfinder/cppcheck/semgrep over src/
-# are already the job of security-scanners.yml, at the same thresholds
-# (ci/linter/lint-c.sh mirrors that workflow).
-#
-# Keep the same portable POOL selector as every job; an unset variable falls
-# back to hosted runners in standalone clones.
-# build.
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+# The ci/linter/ scripts that a developer runs locally, and the tests of the CI
+# tooling. Always runs on a pull request; a hosted runner, no nginx build.
 
 on:
-  # Triggered by ci.yml, like every other member of the suite. No
-  # push/pull_request trigger here: two entry points would run it twice per PR.
   workflow_call: {}
 
 concurrency:
@@ -33,37 +17,39 @@ permissions:
 jobs:
   lint:
     name: Linters
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # the merge commit and its base
+
+      - name: No conflict markers or whitespace errors
+        if: github.event_name == 'pull_request'
+        run: git diff --check HEAD^1 HEAD -- . ':!ci/fuzz'
 
       - name: Install linters
-        # One installer for CI and for a fresh clone; a second apt list here
-        # would be the thing that goes stale.
         run: ci/linter/install-linters.sh
 
       - name: Verify the toolchain is complete
         run: ci/linter/install-linters.sh --check
 
+      # The gate must still be able to say no.
       - name: Selftest the gate
-        # Before trusting the next step's verdict, prove the gate can still say
-        # no: a selector that matches nothing must exit 2, not report clean.
         run: ci/linter/selftest.sh
 
-      # The sync-stamp gate used to live here as its own step, calling
-      # ci/tools/sync-stamp.sh --check directly. It now runs as `sync-stamp`
-      # inside run-all.sh below, via ci/linter/lint-sync-stamp.sh, so the same
-      # check fires locally and in .githooks/pre-commit instead of only on a
-      # PR. A CI-only gate is one you discover you tripped after pushing:
-      # editing seven workflows here without re-stamping passed a clean
-      # run-all.sh and a clean hook, then went red remotely.
       - name: Run linters
         env:
-          # Every checker except "c" -- adding a lint-*.sh without adding its
-          # name here leaves it running locally and never in CI.
-          LINT_ONLY: nginx sh python perl yaml spelling ci-runners ci-ports ci-cadence ci-monthly ci-secrets sync-stamp docs-drift
+          # Every checker except "c", which security-scanners.yml covers. One long
+          # line: selftest.sh reads it with sed and fails on a folded scalar.
+          LINT_ONLY: nginx sh python perl yaml spelling ci-runners ci-ports ci-cadence ci-secrets ci-inputs sync-stamp docs-drift
         run: ci/linter/run-all.sh
+
+      - name: Test the CI tooling
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y clang gnupg jq openssl
+          PROMTOOL="$(ci/tools/fetch-promtool.sh "$RUNNER_TEMP/promtool")"
+          export PROMTOOL
+          bash ci/tests/tools/run.sh

@@ -1,392 +1,183 @@
-# sync-sha: d4500c4148e3b024499a3a40e63ee7205f451d070dc9f010be06adc7eafee04e
+# sync-sha: f61f467002a849c475dd52710605036b031959481d87cc99bf20b651efc95edb
 name: CI Deep
 
-# Monthly/manual orchestrator: fuzz regression + discovery; MSVC then Memcheck;
-# Helgrind; deep scanners then CodeQL. Expanded runner width is at most four.
-# PR gates remain in ci.yml; fuzzing and MSVC run only here or manually.
-# Both Valgrind soaks retain suppressions and --error-exitcode=99 in soak.sh.
+# Everything that is too slow for a pull request: nginx stable and Angie, 32-bit
+# unit tests, an hour of fuzzing per target, soaks under Memcheck and Helgrind,
+# CodeQL, Windows, coverage. Monthly, and by hand on a branch before a release or a
+# risky merge:
 #
-# Action pins (keep in sync with build-test.yml header):
-# actions/checkout@v7.0.1        -> 3d3c42e5aac5ba805825da76410c181273ba90b1
-# actions/upload-artifact@v7.0.1 -> 043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+#   gh workflow run ci-deep.yml --ref BRANCH -f part=fuzz -f fuzz_seconds=600
+#
+# The jobs call the same files as CI, with larger settings. The order keeps about
+# four self-hosted runners busy, because other repositories share them. A run of
+# every part ends with a green "Complete run".
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+run-name: "CI Deep (${{ inputs.part || 'all' }})"
 
 on:
   schedule:
-    # Monthly, day 4 @ 03:30 UTC — staggered per repo so ci-deep runs
-    # don't pile up on the shared self-hosted runners.
     - cron: "30 3 4 * *"
   workflow_dispatch:
     inputs:
+      part:
+        description: Run only one part; such a run is not a complete one
+        type: choice
+        default: all
+        options:
+          - all
+          - build-test
+          - valgrind
+          - fuzz
+          - codeql
+          - security-scanners
+          - coverage
+          - windows
       fuzz_seconds:
-        description: "Per-target fuzz duration (seconds)"
-        required: false
-        default: "3600"
+        description: How long to fuzz each target
+        type: number
+        default: 3600
+      soak_seconds:
+        description: How long each request storm lasts
+        type: number
+        default: 600
 
 concurrency:
-  group: ci-deep-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer run must not cancel hours of work.
+  group: ci-deep-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
+  build-test:
+    name: Build&Test
+    if: ${{ !inputs.part || inputs.part == 'all' || inputs.part == 'build-test' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1 # the servers share one range of ports
+      matrix:
+        server: [NGINX_VERSION, NGINX_STABLE, ANGIE_VERSION]
+    uses: ./.github/workflows/build-test.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
+    with:
+      server: ${{ matrix.server }}
+      full: true
+
   fuzz:
-    name: Fuzz (all targets, long)
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 600
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+    name: Fuzzing
+    if: ${{ !inputs.part || inputs.part == 'all' || inputs.part == 'fuzz' }}
+    uses: ./.github/workflows/fuzzing.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
+    with:
+      # A schedule has no inputs, and a manual run passes a number as text.
+      fuzz_seconds: ${{ fromJSON(github.event_name == 'schedule' && '3600' || inputs.fuzz_seconds) }}
 
-      - name: Install clang + libFuzzer
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            clang build-essential curl libhiredis-dev libpcre2-dev zlib1g-dev python3
-
-      # The fuzz targets link the module's real scan TU and nginx's real
-      # src/core/ngx_string.c, so this job needs a CONFIGURED nginx tree for
-      # objs/ngx_auto_config.h. Same mainline resolution the deep soak jobs
-      # below use, so the long fuzz runs against the same nginx they do.
-      # Was: scrape nginx.org for the highest version and build whatever came
-      # back -- unreproducible (same commit, different nginx on different days)
-      # and unverifiable (a run-time version has no digest to check against).
-      - name: Load version pins
-        run: bash .github/scripts/load-versions.sh
-
-      # cp7a: version is resolved dynamically above, so the cache key changes
-      # with it -- correct, since a new mainline release IS a new build tree.
-      - name: Restore build caches
-        id: build-cache
-        uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- actionlint lacks $/ syntax
-        with:
-          mode: module
-          nginx-version: ${{ env.NGINX_VERSION }}
-
-      - name: Configure nginx tree
-        env:
-          CI_BUILD_CACHE_HIT: ${{ steps.build-cache.outputs.exact-hit }}
-          CI_BUILD_CACHE_IDENTITY: ${{ steps.build-cache.outputs.identity }}
-        run: bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" module
-
-      - name: Select fuzz duration
-        # The input is passed through env, not interpolated directly into the
-        # run: block -- zizmor's template-injection audit flags the latter
-        # because ${{ }} expands BEFORE the shell runs, so an attacker-supplied
-        # value becomes shell syntax rather than a string. env: assignment goes
-        # through the shell as a normal variable instead.
-        #
-        # env: alone is not sufficient: the value is still written UNVALIDATED
-        # into $GITHUB_ENV below. A value containing a newline injects
-        # arbitrary further environment variables into every later step on
-        # this self-hosted runner (e.g. LD_PRELOAD=, PATH=); non-numeric junk
-        # silently corrupts the fuzz duration. So validate strictly BEFORE
-        # writing: require the WHOLE value to match ^[0-9]+$ (grep -z anchors
-        # against the full buffer, not per-line -- a plain `grep -qE
-        # '^[0-9]+$'` treats an embedded newline as a line boundary and lets
-        # the injected payload through), then range-check, then fail the job
-        # loudly on any rejection -- never silently fall back to the default,
-        # that would hide an attack. printf, not echo, avoids any further
-        # escape-sequence surprises.
-        env:
-          FUZZ_SECONDS_INPUT: ${{ github.event.inputs.fuzz_seconds }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            # The LENGTH bound is load-bearing. `[ "$v" -lt 1 ]` does not return
-            # false on a value too large for the shell's integer type -- it
-            # ERRORS, and `if !` / `||` consume that error, so with a bare
-            # `^[0-9]+$` a 26-digit input passed the digit test, made both
-            # comparisons fail rather than compare, and was written to
-            # $GITHUB_ENV unbounded. Five digits covers the 86400 ceiling.
-            # (Caught by CodeRabbit on nginx-skeleton-module PR #18.)
-            if ! printf '%s' "${FUZZ_SECONDS_INPUT}" | grep -qzE '^[0-9]{1,5}$'; then
-              echo "::error::fuzz_seconds must be 1-5 decimal digits (got invalid/empty/oversized input)"
-              exit 1
-            fi
-            if [ "${FUZZ_SECONDS_INPUT}" -lt 1 ] || [ "${FUZZ_SECONDS_INPUT}" -gt 86400 ]; then
-              echo "::error::fuzz_seconds out of range 1..86400 (got ${FUZZ_SECONDS_INPUT})"
-              exit 1
-            fi
-            printf 'FUZZ_SECS=%s\n' "${FUZZ_SECONDS_INPUT}" >> "$GITHUB_ENV"
-          else
-            printf 'FUZZ_SECS=3600\n' >> "$GITHUB_ENV"
-          fi
-
-      # Includes both passes, targets, replay, minimization and setup/upload
-      # within the actual runner class limit.
-      - name: Check total fuzz job budget
-        run: python3 ci/fuzz/run.py "$FUZZ_SECS" --runner-class "$RUNNER_ENVIRONMENT" --check-budget
-
-      - name: Build fuzz targets
-        run: bash ci/fuzz/build.sh "$GITHUB_WORKSPACE/ci/fuzz"
-
-      - name: Fuzz regression (120s/target)
-        run: python3 ci/fuzz/run.py 120 --runner-class "$RUNNER_ENVIRONMENT"
-
-      - name: Fuzz each target
-        run: python3 ci/fuzz/run.py "$FUZZ_SECS" --merge --runner-class "$RUNNER_ENVIRONMENT"
-
-      - name: Upload regression crash artifacts
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: fuzz-fast-crashes
-          path: ${{ github.workspace }}/ci/fuzz/crash-*
-          retention-days: 14
-
-      - name: Upload crash artifacts
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: fuzz-deep-crashes
-          path: ${{ github.workspace }}/ci/fuzz/crash-*
-          retention-days: 30
-
-      - name: Upload minimized corpus
-        if: success()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: fuzz-corpus
-          path: ${{ github.workspace }}/ci/fuzz/minimized/
-          retention-days: 30
-
-      - name: Notify Discord on failure
-        if: failure() && github.event_name == 'schedule'
-        env:
-          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
-          DISCORD_CHANNEL_BUILDS: ${{ secrets.DISCORD_CHANNEL_BUILDS }}
-          REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          [ -n "$DISCORD_BOT_TOKEN" ] || exit 0
-          curl -fsS -X POST -H "Authorization: Bot $DISCORD_BOT_TOKEN" \
-            -H "Content-Type: application/json" \
-            "https://discord.com/api/v10/channels/$DISCORD_CHANNEL_BUILDS/messages" \
-            -d "{\"content\":\"🔴 ${REPO} — CI Deep / fuzz FAILED. ${RUN_URL}\"}" || true
-
-  msvc:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/windows-msvc.yml  # zizmor: ignore[self-repository] -- actionlint lacks $/ syntax
-
-  memcheck:
-    needs: msvc
-    if: ${{ !cancelled() }}
-    name: Valgrind Memcheck soak
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 240
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # Was: scrape nginx.org for the highest version and build whatever came
-      # back -- unreproducible (same commit, different nginx on different days)
-      # and unverifiable (a run-time version has no digest to check against).
-      - name: Load version pins
-        run: bash .github/scripts/load-versions.sh
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential curl libhiredis-dev libpcre2-dev libssl-dev \
-            pkg-config valgrind wget zlib1g-dev
-      - name: Build debug nginx + error-abuse module
-        run: |
-          set -euo pipefail
-          # Digest-verified; the bare wget this replaces compiled whatever
-          # bytes the network returned.
-          bash .github/scripts/fetch-verify.sh \
-            "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" \
-            "$NGINX_VERSION_SHA256" \
-            "nginx-${NGINX_VERSION}.tar.gz"
-          tar -xzf "nginx-${NGINX_VERSION}.tar.gz"; cd "nginx-${NGINX_VERSION}"
-          ./configure \
-            --with-compat --with-debug --with-threads --with-file-aio \
-            --with-http_ssl_module --with-http_v2_module \
-            --with-http_realip_module --without-http_rewrite_module \
-            --with-cc-opt="-DNGX_DEBUG_PALLOC=1 -g3 -O0 -fno-omit-frame-pointer -funwind-tables" \
-            --add-module="$GITHUB_WORKSPACE"
-          make -j"$(nproc)"
-      - name: Memcheck soak (600s @ 4 conc, WITH suppressions)
-        env:
-          USE_VALGRIND: "1"
-        run: |
-          bash ci/tools/soak.sh \
-            "$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}/objs/nginx" 600 4
-      - name: Notify Discord on failure
-        if: failure() && github.event_name == 'schedule'
-        env:
-          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
-          DISCORD_CHANNEL_BUILDS: ${{ secrets.DISCORD_CHANNEL_BUILDS }}
-          REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          [ -n "$DISCORD_BOT_TOKEN" ] || exit 0
-          curl -fsS -X POST -H "Authorization: Bot $DISCORD_BOT_TOKEN" \
-            -H "Content-Type: application/json" \
-            "https://discord.com/api/v10/channels/$DISCORD_CHANNEL_BUILDS/messages" \
-            -d "{\"content\":\"🔴 ${REPO} — CI Deep / memcheck FAILED. ${RUN_URL}\"}" || true
-
-  helgrind:
-    name: Valgrind Helgrind soak
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 240
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # Was: scrape nginx.org for the highest version and build whatever came
-      # back -- unreproducible (same commit, different nginx on different days)
-      # and unverifiable (a run-time version has no digest to check against).
-      - name: Load version pins
-        run: bash .github/scripts/load-versions.sh
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential curl libhiredis-dev libpcre2-dev libssl-dev \
-            pkg-config valgrind wget zlib1g-dev
-      - name: Build debug nginx + error-abuse module
-        run: |
-          set -euo pipefail
-          # Digest-verified; the bare wget this replaces compiled whatever
-          # bytes the network returned.
-          bash .github/scripts/fetch-verify.sh \
-            "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" \
-            "$NGINX_VERSION_SHA256" \
-            "nginx-${NGINX_VERSION}.tar.gz"
-          tar -xzf "nginx-${NGINX_VERSION}.tar.gz"; cd "nginx-${NGINX_VERSION}"
-          ./configure \
-            --with-compat --with-debug --with-threads --with-file-aio \
-            --with-http_ssl_module --with-http_v2_module \
-            --with-http_realip_module --without-http_rewrite_module \
-            --with-cc-opt="-DNGX_DEBUG_PALLOC=1 -g3 -O0 -fno-omit-frame-pointer -funwind-tables" \
-            --add-module="$GITHUB_WORKSPACE"
-          make -j"$(nproc)"
-      - name: Helgrind soak (600s @ 4 conc, --error-exitcode=99, WITH suppressions)
-        env:
-          USE_HELGRIND: "1"
-        run: |
-          bash ci/tools/soak.sh \
-            "$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}/objs/nginx" 600 4
-      - name: Notify Discord on failure
-        if: failure() && github.event_name == 'schedule'
-        env:
-          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
-          DISCORD_CHANNEL_BUILDS: ${{ secrets.DISCORD_CHANNEL_BUILDS }}
-          REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          [ -n "$DISCORD_BOT_TOKEN" ] || exit 0
-          curl -fsS -X POST -H "Authorization: Bot $DISCORD_BOT_TOKEN" \
-            -H "Content-Type: application/json" \
-            "https://discord.com/api/v10/channels/$DISCORD_CHANNEL_BUILDS/messages" \
-            -d "{\"content\":\"🔴 ${REPO} — CI Deep / helgrind FAILED. ${RUN_URL}\"}" || true
-
-  scanners:
-    name: Security scanners
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 20
-    steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Load version pins
-        run: bash .github/scripts/load-versions.sh
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y flawfinder clang-tidy python3 python3-pip pipx nginx-dev libhiredis-dev
-          # semgrep: isolate via pipx (PEP 668 blocks a bare pip3 install into the
-          # system Python on the Ubuntu 24.04 self-hosted runner). Fall back to a
-          # user pip install with --break-system-packages if pipx is unavailable.
-          if command -v pipx >/dev/null; then
-            pipx install --quiet semgrep
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          else
-            pip3 install --quiet --user --break-system-packages semgrep
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
-      - name: Configure nginx src tree (clang-tidy headers)
-        run: |
-          set -euo pipefail
-          # Pinned and digest-verified, like every other nginx fetch in this
-          # file. This one also scraped for "latest" and wget'd it unverified,
-          # so the headers clang-tidy read could drift from the tree the rest
-          # of CI builds against.
-          bash .github/scripts/fetch-verify.sh \
-            "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" \
-            "$NGINX_VERSION_SHA256" \
-            "nginx-${NGINX_VERSION}.tar.gz"
-          tar -xzf "nginx-${NGINX_VERSION}.tar.gz"; cd "nginx-${NGINX_VERSION}"
-          CC=gcc ./configure --with-compat --add-dynamic-module="$GITHUB_WORKSPACE" >/dev/null
-          echo "NGINX_SRC_TREE=$PWD" >> "$GITHUB_ENV"
-      - name: flawfinder
-        run: |
-          flawfinder --minlevel=1 \
-            "$GITHUB_WORKSPACE"/src/ngx_http_error_abuse_*.c 2>&1 | tee flawfinder.log
-          # Gate on any high-severity (level >= 4) finding.
-          if flawfinder --minlevel=4 --quiet \
-               "$GITHUB_WORKSPACE"/src/ngx_http_error_abuse_*.c \
-               2>/dev/null | grep -Eq 'Hits = [1-9]'; then
-            echo "✗ flawfinder: high-severity (>=4) findings present" >&2
-            exit 1
-          fi
-          echo "✓ flawfinder: clean at level >= 4"
-      - name: clang-tidy (cert-*, security.*)
-        run: |
-          set -euo pipefail
-          N="$NGINX_SRC_TREE"
-          INCLUDES="-I$N/src/core -I$N/src/event -I$N/src/event/modules -I$N/src/event/quic \
-            -I$N/src/os/unix -I$N/objs -I$N/src/http -I$N/src/http/modules -I$N/src/http/v2 -I/usr/include"
-          # shellcheck disable=SC2086,SC2046
-          clang-tidy "$GITHUB_WORKSPACE"/src/ngx_http_error_abuse_*.c \
-            --checks='-*,cert-*,clang-analyzer-security.*,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling' \
-            --warnings-as-errors='*' \
-            -- $INCLUDES $(pkg-config --cflags hiredis 2>/dev/null) \
-            2>&1 | tee clang-tidy.log
-      - name: semgrep
-        # --jobs=1 --metrics=off: a correctness fix, not a speed one. semgrep-core
-        # opens one io_uring ring per OCaml domain against this host's 8 MB
-        # RLIMIT_MEMLOCK, shared with every other job on builder02; a busy box
-        # aborts with `Unix_error: Cannot allocate memory io_uring_queue_init`,
-        # exit 2 -- a red gate caused by a neighbouring job, not this diff. See
-        # ci/linter/lint-c.sh and security-scanners.yml, which carry the same two
-        # flags for the identical reason and must stay in sync with this step.
-        #
-        # Kept as `|| true` deliberately: this step is a REPORT, not a gate --
-        # unlike flawfinder and clang-tidy above, nothing here fails the job on
-        # a semgrep finding. Promoting it to a gate needs a red-then-green proof
-        # first (worker-contract "protect gates").
-        run: |
-          semgrep scan --config p/c --config p/security-audit \
-            --jobs=1 --metrics=off \
-            "$GITHUB_WORKSPACE"/src/ngx_http_error_abuse_*.c 2>&1 | tee semgrep.log || true
-      - name: Upload reports
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: security-reports
-          path: |
-            ${{ github.workspace }}/flawfinder.log
-            ${{ github.workspace }}/clang-tidy.log
-            ${{ github.workspace }}/semgrep.log
-          retention-days: 14
+  valgrind:
+    name: Valgrind
+    if: ${{ !inputs.part || inputs.part == 'all' || inputs.part == 'valgrind' }}
+    uses: ./.github/workflows/valgrind.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
+    with:
+      soak_seconds: ${{ fromJSON(github.event_name == 'schedule' && '600' || inputs.soak_seconds) }}
 
   codeql:
-    needs: scanners
-    if: ${{ !cancelled() }}
+    name: CodeQL
+    if: ${{ !inputs.part || inputs.part == 'all' || inputs.part == 'codeql' }}
     permissions:
       contents: read
-      security-events: write # required so the CodeQL upload step can publish results
-    uses: ./.github/workflows/codeql.yml  # zizmor: ignore[self-repository] -- actionlint lacks $/ syntax
+      security-events: write # uploads its SARIF to code scanning
+      actions: read # reads run metadata to attribute the results
+    uses: ./.github/workflows/codeql.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
+
+  windows:
+    name: Windows
+    if: ${{ !inputs.part || inputs.part == 'all' || inputs.part == 'windows' }}
+    uses: ./.github/workflows/windows.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
+
+  # Also on pull requests. Here it finds what a newer rule set says about old code.
+  security-scanners:
+    name: Security scanners
+    needs: build-test
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'security-scanners') }}
+    uses: ./.github/workflows/security-scanners.yml # zizmor: ignore[self-repository] -- actionlint rejects $/
+
+  # A report, never a gate on a percentage: tests that only touch lines raise it.
+  coverage:
+    name: Coverage report
+    needs: security-scanners
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all' || inputs.part == 'coverage') }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
+    env:
+      TEST_BASE_PORT: '19008'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true # the prober, ci/t/harness
+
+      - name: Load version pins
+        run: bash .github/scripts/load-versions.sh
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y \
+            build-essential curl gcovr python3 redis-server \
+            libhiredis-dev libpcre2-dev libssl-dev zlib1g-dev \
+            cpanminus libio-socket-ssl-perl
+          sudo cpanm --notest --quiet Test::Nginx
+
+      - name: Restore build caches
+        id: build-cache
+        uses: ./.github/actions/build-cache # zizmor: ignore[self-repository] -- actionlint rejects $/
+        with:
+          mode: coverage
+          executable-cache: "false" # it would keep a tree without the prober
+          nginx-version: ${{ env.NGINX_VERSION }}
+
+      - name: The ports are free
+        run: bash ci/tools/max-port.sh "$TEST_BASE_PORT"
+
+      - name: Build instrumented, run every suite and the prober, report
+        env:
+          TEST_HARNESS: "1"
+        run: bash ci/tools/coverage.sh "$NGINX_VERSION"
+
+      - name: Upload the report
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: coverage-report
+          path: .build/coverage
+          if-no-files-found: error
+          retention-days: 14
+
+  complete:
+    name: Complete run
+    needs: [build-test, fuzz, valgrind, codeql, windows, security-scanners, coverage]
+    if: ${{ !cancelled() && (!inputs.part || inputs.part == 'all') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every part ran and passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: printf '%s' "$NEEDS" | ci/tools/ci-gate.py
+
+  # Nobody watches a monthly run. A manual run has somebody waiting for it.
+  notify:
+    name: Report the failure on Discord
+    needs: complete
+    if: ${{ failure() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Send the message
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_CHANNEL_BUILDS: ${{ secrets.DISCORD_CHANNEL_BUILDS }}
+        run: ci/tools/notify-discord.sh "CI Deep failed"

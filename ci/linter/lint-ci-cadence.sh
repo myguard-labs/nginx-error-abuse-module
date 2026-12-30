@@ -2,22 +2,14 @@
 # Copyright (C) 2026 Thijs Eilander
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# ci/linter/lint-ci-cadence.sh -- a workflow_call member has ci.yml as its only
-# PR entry point, and does not carry a second `push:`/`pull_request:` of its own.
+# ci/linter/lint-ci-cadence.sh -- a workflow_call member has no trigger of its own
+# that runs it a second time for the same change.
 #
-# The rule and the reasoning live in ci/linter/workflow_policy.py (subcommand
-# `cadence`); this wrapper exists so run-all.sh picks the check up by glob and
-# LINT_ONLY=ci-cadence selects it.
+# The rule lives in ci/linter/workflow_policy.py (subcommand `cadence`); this wrapper
+# exists so run-all.sh picks the check up by glob and LINT_ONLY=ci-cadence selects it.
 #
-# The failure it prevents is invisible in the one place people look. Both runs
-# are GREEN: the member runs once on the PR and once on the merge commit, over a
-# tree identical to the head that just passed. Different concurrency keys, so
-# cancel-in-progress cannot collapse them. Nothing goes red, nothing is slower,
-# and the only evidence is the runner bill plus a README whose description of
-# what runs when has quietly stopped being true.
-#
-# `schedule:` is allowed on a member -- codeql.yml and ci-deep.yml are reached
-# from ci.yml AND on their own cadence, which is the intended shape.
+# With `push:` a member runs once on the pull request and once more on the merge
+# commit, over the same tree. Both are green, so only the runner bill shows it.
 #
 # Usage: ci/linter/lint-ci-cadence.sh [files...]   Env: LINT_MODE=staged|all
 # Extend: the single-orchestrator topology this assumes is ci.yml; a module that
@@ -27,7 +19,8 @@
 # shellcheck source=ci/linter/lib.sh
 . "$(git rev-parse --show-toplevel)/ci/linter/lib.sh"
 
-mapfile -t FILES < <(lint_files '^\.github/workflows/.*\.ya?ml$' "$@")
+FILES=()
+lint_files_into FILES '^\.github/workflows/.*\.ya?ml$' "$@"
 [ "${#FILES[@]}" -gt 0 ] || { echo "lint-ci-cadence: no workflow files to check"; exit 0; }
 
 need python3 "apt-get install python3"

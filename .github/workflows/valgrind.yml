@@ -1,20 +1,15 @@
-# sync-sha: e3ef1d6ae694bfe5477c80693e2e15e67b7a6082248bd984cf9254452037b4c1
+# sync-sha: c58b39f01c39d966c1875c30f9cc224e49297d730cb0f7c38e4972552afc4d72
 name: Valgrind
 
-# Valgrind memcheck lite soak on every PR/push — 60s soak so PR feedback stays
-# quick. The full memcheck + helgrind soak (600s each) lives in ci-deep.yml
-# (monthly cron + workflow_dispatch).
-#
-# Action pins (keep in sync with build-test.yml header):
-# actions/checkout@v7.0.1        -> 3d3c42e5aac5ba805825da76410c181273ba90b1
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  NGINX_VERSION: ""
+# A storm of errors from many clients under Memcheck and one under Helgrind. Only
+# in CI Deep. Memcheck sees uninitialised reads and leaks that ASan does not.
 
 on:
-  workflow_dispatch: {}
-  workflow_call: {}
+  workflow_call:
+    inputs:
+      soak_seconds:
+        type: number
+        default: 600
 
 concurrency:
   group: valgrind-${{ github.workflow }}-${{ github.ref }}
@@ -24,56 +19,43 @@ permissions:
   contents: read
 
 jobs:
-  memcheck-lite:
-    name: Memcheck lite (60s soak)
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 45
+  soak:
+    name: ${{ matrix.tool }}
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tool: Memcheck
+            switch: USE_VALGRIND
+            port: '18244'
+          - tool: Helgrind
+            switch: USE_HELGRIND
+            port: '18245'
     steps:
-      - name: Checkout module
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # Was: scrape nginx.org's download page for the highest version and build
-      # whatever came back. That made the job unreproducible (the same commit
-      # built a different nginx on different days, so a new failure could not
-      # be attributed to the diff) and unverifiable -- a version discovered at
-      # run time has no digest to check the tarball against, which is exactly
-      # what versions.env exists to provide.
       - name: Load version pins
         run: bash .github/scripts/load-versions.sh
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential curl libhiredis-dev libpcre2-dev libssl-dev \
-            pkg-config valgrind wget zlib1g-dev
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y \
+            build-essential curl libhiredis-dev libpcre2-dev libssl-dev zlib1g-dev valgrind
 
-      - name: Build debug nginx + error-abuse module
-        run: |
-          set -euo pipefail
-          # Verified against the digest pinned beside the version in
-          # versions.env. The bare `wget` this replaces built whatever bytes
-          # the network returned, so a compromised or simply changed archive
-          # was compiled and run rather than failing the job.
-          bash .github/scripts/fetch-verify.sh \
-            "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" \
-            "$NGINX_VERSION_SHA256" \
-            "nginx-${NGINX_VERSION}.tar.gz"
-          tar -xzf "nginx-${NGINX_VERSION}.tar.gz"
-          cd "nginx-${NGINX_VERSION}"
-          ./configure \
-            --with-compat --with-debug --with-threads --with-file-aio \
-            --with-http_ssl_module --with-http_v2_module \
-            --with-http_realip_module --without-http_rewrite_module \
-            --with-cc-opt="-DNGX_DEBUG_PALLOC=1 -g3 -O0 -fno-omit-frame-pointer -funwind-tables" \
-            --add-module="$GITHUB_WORKSPACE"
-          make -j"$(nproc)"
+      - name: Build
+        run: bash ci/tools/build-soak.sh "$NGINX_VERSION"
 
-      - name: Memcheck soak (60s @ 4 conc, WITH suppressions)
+      # soak.sh passes the suppressions and --error-exitcode=99.
+      - name: Request storm
         env:
-          USE_VALGRIND: "1"
+          SWITCH: ${{ matrix.switch }}
+          SOAK_PORT: ${{ matrix.port }}
+          SECONDS_TO_SOAK: ${{ inputs.soak_seconds }}
         run: |
-          bash ci/tools/soak.sh \
-            "$GITHUB_WORKSPACE/nginx-${NGINX_VERSION}/objs/nginx" 60 4
+          export "$SWITCH=1"
+          bash ci/tools/soak.sh ".build/nginx-${NGINX_VERSION}-soak/objs/nginx" "$SECONDS_TO_SOAK" 4

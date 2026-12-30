@@ -1,16 +1,11 @@
-# sync-sha: b52c7dc0115967709bf7d8156bddc3e9e1deefbdf889f1aa2e8ddea28b735155
+# sync-sha: 0d4fe8c6af68dec1fc1d9b8ec1b59fd2c36c910358f69fa138f45a157f9e2f7c
 name: CodeQL
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  # NGINX_VERSION is deliberately NOT set here. It comes from
-  # .github/versions.env via the "Load version pins" step in each job below.
-  # A workflow-level env of the same name would WIN over the $GITHUB_ENV write
-  # that step makes, silently pinning the build to this literal while the file
-  # that claims to be the single source of truth was ignored.
+# The module's own sources only. For C, CodeQL analyses whatever the traced build
+# compiles and ignores `paths` filters, so the `module` build mode (`make modules`)
+# is what keeps alerts about nginx itself out. Only in CI Deep, on a hosted runner.
 
 on:
-  workflow_dispatch: {}
   workflow_call: {}
 
 concurrency:
@@ -23,14 +18,13 @@ permissions:
 jobs:
   analyze:
     name: Analyze C
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      security-events: write # required so the CodeQL upload step can publish results
+      security-events: write   # required to upload the SARIF results
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -39,45 +33,20 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y \
             build-essential curl libhiredis-dev libpcre2-dev zlib1g-dev
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@ff2f1c621b7f889edc0d3c761ac2e6a3f8cdb0dd # v4.37.7
         with:
           languages: c-cpp
-          build-mode: manual
           queries: security-extended
-          config: |
-            paths:
-              - src/ngx_http_error_abuse_module.c
-              - src/ngx_http_error_abuse_scan.c
-            paths-ignore:
-              - .build/**
+          build-mode: manual
 
-      # cp8: NO cache restore here, and NO_CACHE=1 on the build below. CodeQL
-      # traces the compiler invocations that happen during "Build traced
-      # source" -- if ccache (or a restored build tree) serves the module's
-      # two TUs instead of a real compiler running under the tracer, the
-      # resulting database has no C/C++ code in it and `codeql analyze` fails
-      # with "CodeQL could not process any code written in C/C++" (seen on
-      # run 30865052783, exit 32 at `database finalize`, with a WARM ccache).
-      # A cold cache happened to hide this at cp7b, which is why it shipped.
-      # NO_CACHE=1 is what keeps ccache out of the traced build: ci-build.sh
-      # only wires `ccache` into $CC when NO_CACHE != 1, so the compiler runs
-      # unwrapped here (ccache's own directory is left untouched -- it is
-      # bypassed, not cleared). The same flag also rm's the source tree and
-      # the tarball. The tarball would have been safe to keep -- downloading
-      # it does not touch the compiler -- but NO_CACHE deletes it along with
-      # the rest, and keeping just that one would mean hand-duplicating the
-      # cache-key logic here. So the whole restore step is dropped instead.
-      # Losing the tarball download is a few seconds; a silently-empty CodeQL
-      # database is not something to trade it for.
-      - name: Build traced source
-        env:
-          NO_CACHE: "1"
-        run: bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" module
+      # NO_CACHE=1: the tracer sees nothing when ccache answers.
+      - name: Build traced source (module only)
+        run: NO_CACHE=1 bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" module
 
       - name: Analyze
         uses: github/codeql-action/analyze@ff2f1c621b7f889edc0d3c761ac2e6a3f8cdb0dd # v4.37.7

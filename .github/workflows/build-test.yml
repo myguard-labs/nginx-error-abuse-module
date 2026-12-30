@@ -1,619 +1,135 @@
-# sync-sha: 322fe74ccd9e10e9ce821e645df75f77b93340a5dca286e9c948dd39f49ec43d
-name: Build and Test
+# sync-sha: aa9c9a6f0a5ba869614128e59ed53840fafdad97fbb058f81184689d4e8a667d
+name: Build&Test
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  # NGINX_VERSION is deliberately NOT set here. It comes from
-  # .github/versions.env via the "Load version pins" step in each job below.
-  # A workflow-level env of the same name would WIN over the $GITHUB_ENV write
-  # that step makes, silently pinning the build to this literal while the file
-  # that claims to be the single source of truth was ignored.
+# Build one server with the module and run every test on it. CI calls this for
+# nginx mainline. CI Deep calls it for each supported server, with `full`.
 
 on:
-  workflow_dispatch: {}
-  workflow_call: {}
+  workflow_call:
+    inputs:
+      server:
+        description: "A key of .github/versions.env: NGINX_VERSION, NGINX_STABLE or ANGIE_VERSION"
+        type: string
+        default: NGINX_VERSION
+      full:
+        description: Also run the unit tests as a 32-bit binary
+        type: boolean
+        default: false
 
 concurrency:
-  group: build-test-${{ github.workflow }}-${{ github.ref }}
+  group: build-test-${{ github.workflow }}-${{ github.ref }}-${{ inputs.server }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  snapshot-controls:
-    name: Windows snapshot controls
-    needs: validation
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Run snapshot controls
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-yaml
-          command -v pwsh
-          python3 ci/tools/test_windows_snapshot.py
-
-  validation:
-    name: Validation
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install validation tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cppcheck libclang-rt-dev libhiredis-dev \
-            python3-yaml shellcheck curl gnupg jq openssl
-
-      - name: Validate scripts and source
-        run: |
-          # Extract the distro tool without installing or starting a service.
-          tool_dir="$(mktemp -d)"
-          trap 'rm -rf -- "$tool_dir"' EXIT
-          tool_package=prometheus
-          if apt-cache show promtool >/dev/null 2>&1; then tool_package=promtool; fi
-          (cd "$tool_dir" && apt-get download "$tool_package" && dpkg-deb -x ./*.deb extracted)
-          export PROMTOOL="$tool_dir/extracted/usr/bin/promtool"
-          bash -n ci/tools/ci-build.sh
-          bash -n ci/tools/test-ci-build-source.sh
-          bash -n ci/tools/test-ci-build-cache.sh
-          bash -n ci/tools/test-ci-build-cache-containment.sh
-          bash -n ci/tools/test-ci-build-artifact.sh
-          shellcheck ci/tools/ci-build.sh ci/tools/build-identity.sh ci/tools/ci-build-artifact.sh ci/tools/test-ci-build-source.sh ci/tools/test-ci-build-cache.sh ci/tools/test-ci-build-cache-containment.sh ci/tools/test-ci-build-artifact.sh
-          bash ci/tools/test-ci-build-cache-containment.sh
-          bash ci/tools/test-ci-build-artifact.sh
-          python3 ci/tools/test_dashboard.py
-          python3 ci/tools/test_release_provenance.py
-          python3 ci/tools/test_ci_cache_policy.py
-          python3 ci/tools/check_ci_graph.py
-          python3 ci/tools/test_ci_graph.py
-          python3 ci/tools/check_ci_cadence.py
-          python3 ci/tools/test_ci_cadence.py
-          python3 ci/tools/test_pr88_review.py
-          python3 ci/tools/test_pr88_app_review.py
-          python3 ci/tools/test_ci_fuzz.py
-          python3 ci/tools/test_ci_review_policy.py
-          python3 ci/tools/test_runtime_lifecycle.py
-          python3 ci/tools/test_redis_protocol_controls.py
-          CC=clang python3 ci/tools/test_redis_initial.py --negative-controls
-          CC=clang python3 ci/tools/test_snapshot_open.py --negative-controls
-          CC=clang python3 ci/tools/test_snapshot_temp.py --negative-controls
-          CC=clang python3 ci/tools/test_persist_epoch.py
-          CC=clang python3 ci/tools/test_snapshot_no_flock.py
-          python3 -m unittest ci.tools.test_fuzz_namespace
-          bash ci/tools/test-ci-build-source.sh
-          # The runtime driver's path is assembled from two variables rather
-          # than written as one contiguous string anywhere in this step
-          # (command text OR comments): ANY appearance of that path substring
-          # in the step's `run:` text makes ci/linter/lint-ci-ports.sh read this
-          # job as "starts the driver" (workflow_policy.py's RUNTIME_DRIVER
-          # check is a substring match over the whole step by design, so a job
-          # can invoke the driver through a wrapper and still be caught). This
-          # job only compiles the module and never binds a port.
-          runtime_dir="ci/tools" runtime_file="test_runtime.py"
-          python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)' \
-            "${runtime_dir}/${runtime_file}"
-          cppcheck \
-            --enable=warning,performance,portability \
-            --error-exitcode=1 \
-            --suppress=missingIncludeSystem \
-            --suppress=normalCheckLevelMaxBranches \
-            --suppress=unusedFunction \
-            src/ngx_http_error_abuse_module.c \
-            src/ngx_http_error_abuse_scan.c
-          git diff --check
-
-      - name: Lint workflows
-        run: |
-          version=1.7.7
-          base="https://github.com/rhysd/actionlint/releases/download/v${version}"
-          tarball="actionlint_${version}_linux_amd64.tar.gz"
-          # CI-8: use the same trusted digest as the local installer; a checksum
-          # file fetched from the asset's release origin is not independent.
-          . ci/linter/actionlint-archive.sh
-          curl -fsSL -o /tmp/actionlint.tgz "${base}/${tarball}"
-          verify_actionlint_archive /tmp/actionlint.tgz
-          tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
-          /tmp/actionlint -color .github/workflows/*.yml
-
-  build:
-    # NOTE: this name is a REQUIRED STATUS CHECK on main. Changing it strands
-    # the protection rule -- the old context never reports again and the merge
-    # blocks while CI is green. Retarget the rule in the same change if it ever
-    # has to move; do not merge with --admin.
-    name: Build (${{ matrix.flavor }} / ${{ matrix.cc }})
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 30
-    # Latest nginx mainline only, amd64, gcc. The version is NOT a matrix
-    # value: it is resolved from .github/versions.env at run time, because a
-    # literal here and $NGINX_VERSION in the artifact step below were two
-    # independent copies of the same number, and only one of them moved when
-    # the pin was bumped.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - flavor: nginx
-            cc: gcc
-            primary: true
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Load version pins
-        run: bash .github/scripts/load-versions.sh
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential clang curl libhiredis-dev libpcre2-dev libssl-dev \
-            openssl python3 zlib1g-dev
-
-      # ccache/mold/eatmydata presence, verified source archive and compatible
-      # compiler-object cache for this mode (debug). See ci/tools/ci-build.sh's
-      # CACHING block and the action for the executable-cache trust boundary.
-      - name: Restore build caches
-        id: build-cache
-        uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- actionlint lacks $/ syntax
-        env:
-          CC: ${{ matrix.cc }}
-        with:
-          mode: debug
-          flavor: ${{ matrix.flavor }}
-          nginx-version: ${{ env.NGINX_VERSION }}
-
-      - name: Build server and dynamic module
-        env:
-          CI_BUILD_CACHE_HIT: ${{ steps.build-cache.outputs.exact-hit }}
-          CI_BUILD_CACHE_IDENTITY: ${{ steps.build-cache.outputs.identity }}
-          CC: ${{ matrix.cc }}
-          # Passed through env, not interpolated directly with ${{ }}: that
-          # expands BEFORE the shell runs, so zizmor reads it as template
-          # injection even though matrix values here are hardcoded in this
-          # workflow's own strategy.matrix, never attacker input. env: goes
-          # through the shell as an ordinary variable instead.
-          MATRIX_FLAVOR: ${{ matrix.flavor }}
-        run: |
-          bash ci/tools/ci-build.sh "$MATRIX_FLAVOR" "$NGINX_VERSION"
-          build=".build/${MATRIX_FLAVOR}-${NGINX_VERSION}-debug/objs"
-          test -f "$build/ngx_http_error_abuse_module.so"
-          ls "$build"/*nginx "$build"/*angie 2>/dev/null || true
-
-      - name: Check TLS probe guards and certificate identities
-        run: |
-          python3 ci/tools/test_redis_tls_controls.py
-          python3 ci/tools/test_redis_tls.py
-
-      - name: Strict module compile
-        env:
-          MATRIX_FLAVOR: ${{ matrix.flavor }}
-          MATRIX_CC: ${{ matrix.cc }}
-        run: |
-          build=".build/${MATRIX_FLAVOR}-${NGINX_VERSION}-debug"
-          cflags=$(awk '/^CFLAGS[[:space:]]*=/{sub(/^CFLAGS[[:space:]]*=[[:space:]]*/,""); print; exit}' "$build/objs/Makefile")
-          incs=$(awk '/^ALL_INCS[[:space:]]*=/{found=1} found{line=$0; sub(/^ALL_INCS[[:space:]]*=[[:space:]]*/,"",line); continued=(line ~ /\\$/); gsub(/\\$/, "", line); printf "%s ", line; if (!continued) exit}' "$build/objs/Makefile")
-          # cflags and incs are compiler flag lists and must word-split.
-          # Both TUs get the strict pass. The scan TU holds the two parsers that
-          # walk untrusted bytes, so exempting it from -Werror would leave the
-          # highest-risk file in the module as the only one not strictly built.
-          # shellcheck disable=SC2086
-          (
-            cd "$build"
-            for tu in ngx_http_error_abuse_module ngx_http_error_abuse_scan; do
-              "$MATRIX_CC" -c -fPIC $cflags \
-                -Wall -Wextra -Wshadow -Wstrict-prototypes \
-                -Wstrict-aliasing -Wunreachable-code -Werror \
-                -Wno-unused-parameter \
-                $incs "$GITHUB_WORKSPACE/src/${tu}.c" \
-                -o "/tmp/${tu}.o"
-            done
-          )
-
-      - name: Secret buffer cleanup controls
-        env:
-          MATRIX_FLAVOR: ${{ matrix.flavor }}
-          CC: ${{ matrix.cc }}
-        run: |
-          python3 ci/tools/test_secret_cleanup.py --core ".build/${MATRIX_FLAVOR}-${NGINX_VERSION}-debug" --negative-controls
-
-      - name: Snapshot retained-count controls
-        env:
-          MATRIX_FLAVOR: ${{ matrix.flavor }}
-          CC: ${{ matrix.cc }}
-        run: python3 ci/tools/test_snapshot_retained.py --core ".build/${MATRIX_FLAVOR}-${NGINX_VERSION}-debug" --negative-controls
-
-      - name: Build deterministic fault-control modules
-        run: |
-          bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" fault-list-push
-          bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" fault-retry-buffer
-          bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" fault-persist-short-read
-          bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" fault-persist-short-write
-          bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" fault-persist-fsync
-          bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" fault-redis-backoff
-          bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" fault-redis-state
-
-      - name: Stage artifact
-        if: matrix.primary
-        run: |
-          mkdir artifact
-          cp ".build/nginx-${NGINX_VERSION}-debug/objs/nginx" artifact/
-          cp ".build/nginx-${NGINX_VERSION}-debug/objs/ngx_http_error_abuse_module.so" artifact/
-          cp ".build/nginx-${NGINX_VERSION}-fault-list-push/objs/ngx_http_error_abuse_module.so" \
-            artifact/ngx_http_error_abuse_fault_list_push_module.so
-          cp ".build/nginx-${NGINX_VERSION}-fault-retry-buffer/objs/ngx_http_error_abuse_module.so" \
-            artifact/ngx_http_error_abuse_fault_retry_buffer_module.so
-          cp ".build/nginx-${NGINX_VERSION}-fault-persist-short-read/objs/ngx_http_error_abuse_module.so" \
-            artifact/ngx_http_error_abuse_fault_persist_short_read_module.so
-          cp ".build/nginx-${NGINX_VERSION}-fault-persist-short-write/objs/ngx_http_error_abuse_module.so" \
-            artifact/ngx_http_error_abuse_fault_persist_short_write_module.so
-          cp ".build/nginx-${NGINX_VERSION}-fault-persist-fsync/objs/ngx_http_error_abuse_module.so" \
-            artifact/ngx_http_error_abuse_fault_persist_fsync_module.so
-          cp ".build/nginx-${NGINX_VERSION}-fault-redis-backoff/objs/ngx_http_error_abuse_module.so" \
-            artifact/ngx_http_error_abuse_fault_redis_backoff_module.so
-          cp ".build/nginx-${NGINX_VERSION}-fault-redis-state/objs/ngx_http_error_abuse_module.so" \
-            artifact/ngx_http_error_abuse_fault_redis_state_module.so
-
-      - name: Upload nginx artifact
-        if: matrix.primary
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: nginx-mainline
-          path: artifact/
-          retention-days: 1
-
-  runtime:
-    name: Runtime
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 15
-    needs: build
-    env:
-      # Own band, disjoint from asan.yml's asan/asan-reload jobs -- all three
-      # can land on the same self-hosted runner with no concurrency group
-      # serialising them (ci/linter/lint-ci-ports.sh gates on this).
-      # Width declared because max-port.sh defaults to 64 and the bands sit 32
-      # apart -- see the asan job's band for the full reasoning.
-      TEST_BASE_PORT: "18880"
-      TEST_PORT_WIDTH: "32"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          # The prober engine lives in ci/t/harness (nginx-module-testkit).
-          # Without this the prober steps below fail fast with "ci/t/harness
-          # is empty" instead of silently skipping -- see run.sh's own gate.
-          submodules: true
-
-      # Needed for the prober's own harness build below (TEST_HARNESS=1
-      # ci-build.sh call); the downloaded artifact does not need it.
-      - name: Load version pins
-        run: bash .github/scripts/load-versions.sh
-
-      - name: Download nginx artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: nginx-mainline
-          path: nginx-bin
-
-      - name: Install runtime dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential curl libhiredis-dev libpcre2-dev libssl-dev redis-server \
-            zlib1g-dev
-
-      - name: Sweep stale test listeners
-        run: |
-          # Kill leftovers from earlier crashed runs still holding THIS job's
-          # ports (cross-repo collisions on shared runners).
-          #
-          # Scoped to this job's own band, not the whole 18870-18999 range.
-          # The wide sweep was PID-blind TERM: a sibling job mid-run in the
-          # range lost its listeners to another job's cleanup, which surfaces
-          # as a connection-refused flake in a job that did nothing wrong.
-          # Disjoint bands (build-test 18880, asan 18912, asan-reload 18944)
-          # only prevent two jobs from BINDING the same port; they do nothing
-          # about one job killing across all of them.
-          command -v fuser >/dev/null || sudo apt-get install -y psmisc
-          for p in $(seq "$TEST_BASE_PORT" $((TEST_BASE_PORT + TEST_PORT_WIDTH - 1))); do
-            fuser -k -TERM "${p}/tcp" 2>/dev/null || true
-          done
-          sleep 1
-
-      - name: Verify test port band is free
-        run: bash ci/tools/max-port.sh "$TEST_BASE_PORT"
-
-      - name: Run multi-worker runtime suite
-        run: |
-          chmod +x nginx-bin/nginx
-          python3 ci/tools/test_runtime.py \
-            --port "$TEST_BASE_PORT" \
-            --nginx-binary "$GITHUB_WORKSPACE/nginx-bin/nginx" \
-            --module "$GITHUB_WORKSPACE/nginx-bin/ngx_http_error_abuse_module.so" \
-            --redis-server /usr/bin/redis-server
-
-      - name: Build and run coalesced and deadline protocol controls
-        run: |
-          TEST_GET_TRACE=1 bash ci/tools/ci-build.sh nginx "$NGINX_VERSION" debug
-          build="$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}-debug-get-trace/objs"
-          for case in whole drain splits errors; do
-            python3 ci/tools/test_runtime_protocol.py \
-              --nginx-binary "$build/nginx" \
-              --module "$build/ngx_http_error_abuse_module.so" \
-              --root "$RUNNER_TEMP/coalesced-$case" \
-              --port "$TEST_BASE_PORT" --family coalesced --case "$case"
-          done
-          for case in drip-script drip-get drip-record mixed mixed-boundary mixed-error; do
-            python3 ci/tools/test_runtime_protocol.py \
-              --nginx-binary "$build/nginx" \
-              --module "$build/ngx_http_error_abuse_module.so" \
-              --root "$RUNNER_TEMP/deadline-$case" \
-              --port "$TEST_BASE_PORT" --family deadline --case "$case"
-          done
-
-      - name: Run real HUP and old-generation ownership controls
-        run: |
-          build="$GITHUB_WORKSPACE/.build/nginx-${NGINX_VERSION}-debug-get-trace/objs"
-          PYTHONPATH=ci/tools python3 -m unittest -v test_redis_hup_controls
-          # nginx drops worker privileges; root must read /proc/<worker>/fd
-          # while both generations are live to attribute their Redis sockets.
-          hup_root="$(mktemp -d "$RUNNER_TEMP/hup.XXXXXXXX")"
-          trap 'sudo rm -rf -- "$hup_root"' EXIT
-          chmod 755 "$hup_root"
-          sudo python3 ci/tools/test_runtime_hup.py \
-            --nginx-binary "$build/nginx" \
-            --module "$build/ngx_http_error_abuse_module.so" \
-            --root "$hup_root" \
-            --port "$TEST_BASE_PORT"
-          for size in 2m 1m invalid toggle; do
-            python3 ci/tools/test_persist_reload.py \
-              --nginx-binary "$build/nginx" \
-              --module "$build/ngx_http_error_abuse_module.so" \
-              --root "$RUNNER_TEMP/persist-reload-$size" \
-              --port "$TEST_BASE_PORT" \
-              --size "$size"
-          done
-
-      - name: Run secret configuration and reload controls
-        run: |
-          python3 ci/tools/test_runtime.py \
-            --port "$TEST_BASE_PORT" \
-            --nginx-binary "$GITHUB_WORKSPACE/nginx-bin/nginx" \
-            --module "$GITHUB_WORKSPACE/nginx-bin/ngx_http_error_abuse_module.so" \
-            --secret-lifetime-only
-
-      - name: Run rejection-header allocation fault controls
-        run: |
-          python3 ci/tools/test_runtime.py \
-            --port "$((TEST_BASE_PORT + 28))" \
-            --nginx-binary "$GITHUB_WORKSPACE/nginx-bin/nginx" \
-            --module "$GITHUB_WORKSPACE/nginx-bin/ngx_http_error_abuse_fault_list_push_module.so" \
-            --reject-header-fault cache-control
-          python3 ci/tools/test_runtime.py \
-            --port "$((TEST_BASE_PORT + 29))" \
-            --nginx-binary "$GITHUB_WORKSPACE/nginx-bin/nginx" \
-            --module "$GITHUB_WORKSPACE/nginx-bin/ngx_http_error_abuse_fault_retry_buffer_module.so" \
-            --reject-header-fault retry-after
-
-      - name: Run persistence I/O and Redis state controls
-        run: |
-          for fault in short-read short-write fsync; do
-            module_name="${fault//-/_}"
-            python3 ci/tools/test_runtime.py \
-              --port "$((TEST_BASE_PORT + 24))" \
-              --nginx-binary "$GITHUB_WORKSPACE/nginx-bin/nginx" \
-              --module "$GITHUB_WORKSPACE/nginx-bin/ngx_http_error_abuse_module.so" \
-              --fault-module "$GITHUB_WORKSPACE/nginx-bin/ngx_http_error_abuse_fault_persist_${module_name}_module.so" \
-              --persistence-io-fault "$fault"
-          done
-          python3 ci/tools/test_runtime.py \
-            --port "$((TEST_BASE_PORT + 25))" \
-            --nginx-binary "$GITHUB_WORKSPACE/nginx-bin/nginx" \
-            --fault-module "$GITHUB_WORKSPACE/nginx-bin/ngx_http_error_abuse_fault_redis_backoff_module.so" \
-            --redis-backoff-cap
-          python3 ci/tools/test_runtime.py \
-            --port "$((TEST_BASE_PORT + 26))" \
-            --nginx-binary "$GITHUB_WORKSPACE/nginx-bin/nginx" \
-            --module "$GITHUB_WORKSPACE/nginx-bin/ngx_http_error_abuse_fault_redis_state_module.so" \
-            --redis-server /usr/bin/redis-server \
-            --redis-state-controls
-
-      # The prober reaches paths ci/t/ and test_runtime.py structurally
-      # cannot: the slab-exhaustion branches in create_node (via armed
-      # allocation failure). Needs its own build -- the artifact downloaded
-      # above was built WITHOUT TEST_HARNESS=1, so error_abuse_probe does not
-      # exist in it. Its own tree (the -harness suffix in ci-build.sh) so
-      # this never collides with the plain debug tree cached under the same
-      # mode name.
-      - name: Build with the probe harness enabled
-        run: TEST_HARNESS=1 bash ci/tools/ci-build.sh nginx "$NGINX_VERSION"
-
-      - name: Build the prober
-        run: bash ci/t/harness/ci/prober/build.sh
-
-      # Own band, disjoint from every TEST_BASE_PORT band declared across
-      # every workflow (18880/18912/18944/18976/19008, all width 32) -- the
-      # next free band above that contiguous run.
-      - name: Verify prober port band is free
-        run: bash ci/tools/max-port.sh 19040 32
-
-      # Two SEPARATE runs, not one: on_full is a ZONE parameter and the
-      # prober arms/reads state through a single probe URI per run, so one
-      # run cannot exercise both on_full=allow and on_full=reject -- see
-      # ci/t/prober/conf/prober-reject.conf's header. Both steps reuse the
-      # same PROBER_PORT because they are sequential, never overlapping.
-      - name: Run prober rules (allow)
-        env:
-          PROBER_SCENARIO: allow
-          PROBER_BUILD: ${{ github.workspace }}/.build/nginx-${{ env.NGINX_VERSION }}-debug-harness
-          # Own band (19040+), NOT this job's TEST_BASE_PORT band: the
-          # runtime driver above uses this job's whole 18880-18911 span
-          # internally (up to nginx_port+30 in some sub-scenarios in
-          # test_runtime.py), so borrowing an offset from it risks a
-          # same-job collision, not just a cross-job one.
-          PROBER_PORT: "19040"
-        run: bash ci/t/prober/run.sh nginx "$NGINX_VERSION"
-
-      - name: Run prober rules (reject)
-        env:
-          PROBER_SCENARIO: reject
-          PROBER_BUILD: ${{ github.workspace }}/.build/nginx-${{ env.NGINX_VERSION }}-debug-harness
-          PROBER_PORT: "19040"
-        run: bash ci/t/prober/run.sh nginx "$NGINX_VERSION"
-
-  coverage:
-    needs: test-nginx
-    if: ${{ !cancelled() }}
-    name: Coverage report
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
+  test:
+    name: Build and test (${{ inputs.server }})
+    runs-on: ${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '["ubuntu-latest"]') }}
     timeout-minutes: 20
     env:
-      # The runtime driver uses this base plus offsets through +20. Keep its
-      # 32-port band disjoint from runtime (18880), ASan (18912/18944), and
-      # Test::Nginx (18976), which may share a persistent runner.
-      TEST_BASE_PORT: "19008"
-      TEST_PORT_WIDTH: "32"
+      # Each job that binds ports has its own 64 ports, so that no two can meet
+      # where runners share a network.
+      TEST_BASE_PORT: '18880'
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The prober engine lives in ci/t/harness (nginx-module-testkit).
-          submodules: true
+          submodules: true # the prober, ci/t/harness
 
       - name: Load version pins
         run: bash .github/scripts/load-versions.sh
 
-      - name: Install coverage dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential cpanminus gcovr libhiredis-dev libio-socket-ssl-perl \
-            libpcre2-dev redis-server zlib1g-dev
-          # libtest-nginx-perl is unavailable on ubuntu-24.04 runners.
-          sudo cpanm --notest --quiet Test::Nginx
-
-      # coverage.sh builds a distinct TEST_HARNESS=1 tree. Keep compiler and
-      # source caches, but do not transfer the unused plain executable tree.
-      - name: Restore coverage build cache
-        uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- actionlint lacks $/ syntax
-        with:
-          mode: coverage
-          executable-cache: "false"
-          nginx-version: ${{ env.NGINX_VERSION }}
-
-      - name: Verify coverage port band is free
-        run: bash ci/tools/max-port.sh "$TEST_BASE_PORT" "$TEST_PORT_WIDTH"
-
-      # Own band for the prober step INSIDE coverage.sh below, disjoint from
-      # every TEST_BASE_PORT band declared across every workflow (18880,
-      # 18912, 18944, 18976, 19008, all width 32) and from the runtime job's
-      # own prober band (19040) so the two coverage/runtime jobs can run
-      # concurrently on a shared runner without colliding.
-      - name: Verify prober port band is free
-        run: bash ci/tools/max-port.sh 19072 32
-
-      - name: Generate coverage report
-        # No COVERAGE_FAIL_UNDER: this job publishes measured coverage, not a
-        # gamed percentage gate. Build and runtime failures still fail it.
-        # TEST_HARNESS=1 makes coverage.sh build the probe-enabled tree and
-        # run both prober scenarios against it BEFORE gcovr runs, so the
-        # slab-exhaustion branches the prober alone reaches land in the SAME
-        # report as everything else, not a separate one -- see coverage.sh.
+      - name: Select the server
         env:
-          TEST_HARNESS: "1"
-          PROBER_PORT: "19072"
-        run: ci/tools/coverage.sh "$NGINX_VERSION"
-
-      - name: Upload coverage report
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: coverage-report
-          path: .build/coverage/
-          retention-days: 14
-
-  test-nginx:
-    name: Test::Nginx
-    runs-on: ${{ fromJSON(vars.POOL || '["ubuntu-latest"]') }}
-    timeout-minutes: 20
-    env:
-      # `prove` binds too. Test::Nginx::Util binds TEST_NGINX_PORT, default
-      # 1984, and nothing arbitrates it -- so without a band of its own this
-      # job took 1984 on a pool where six ci-ephemeral slots share one network.
-      # Two concurrent runs then die with
-      #   bind() to 127.0.0.1:1984 failed (98: Address already in use)
-      # which reads as a module regression and is not one. Band picked to be
-      # disjoint from the three already claimed: 18880 (Runtime, width 32),
-      # 18912 and 18944 (asan.yml, width 32 each).
-      TEST_BASE_PORT: "18976"
-      # Declared because max-port.sh defaults to 64 and the bands sit 32 apart;
-      # a 64-wide check here would report a false clash with the next band.
-      TEST_PORT_WIDTH: "32"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Load version pins
-        run: bash .github/scripts/load-versions.sh
+          SERVER: ${{ inputs.server }}
+        run: |
+          case "$SERVER" in
+            ANGIE_*) flavor=angie ;;
+            NGINX_*) flavor=nginx ;;
+            *) echo "::error::unknown server $SERVER"; exit 1 ;;
+          esac
+          version="${!SERVER:?not in .github/versions.env}"
+          {
+            echo "FLAVOR=$flavor"
+            echo "VERSION=$version"
+            echo "BUILD=$GITHUB_WORKSPACE/.build/$flavor-$version-debug"
+          } >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential curl libhiredis-dev libpcre2-dev zlib1g-dev \
+          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y \
+            build-essential clang libclang-rt-dev curl openssl python3 redis-server \
+            libhiredis-dev libpcre2-dev libssl-dev zlib1g-dev \
             cpanminus libio-socket-ssl-perl
-          # libtest-nginx-perl is not packaged on ubuntu-24.04 runners; install
-          # Test::Nginx from CPAN instead (cpanminus is available via apt).
           sudo cpanm --notest --quiet Test::Nginx
 
-      # Exact main-ref debug trees may be reused after a fresh service restore.
-      # PR runs rebuild; old persistent-runner trees grant no provenance.
       - name: Restore build caches
         id: build-cache
-        uses: ./.github/actions/build-cache  # zizmor: ignore[self-repository] -- actionlint lacks $/ syntax
+        uses: ./.github/actions/build-cache # zizmor: ignore[self-repository] -- actionlint rejects $/
         with:
           mode: debug
-          nginx-version: ${{ env.NGINX_VERSION }}
+          flavor: ${{ env.FLAVOR }}
+          nginx-version: ${{ env.VERSION }}
 
-      # CI-6: run the Test::Nginx smoke suite against the built dynamic module.
-      - name: Build dynamic module
+      - name: Build
         env:
           CI_BUILD_CACHE_HIT: ${{ steps.build-cache.outputs.exact-hit }}
           CI_BUILD_CACHE_IDENTITY: ${{ steps.build-cache.outputs.identity }}
-        run: bash ci/tools/ci-build.sh nginx "$NGINX_VERSION"
+        run: bash ci/tools/ci-build.sh "$FLAVOR" "$VERSION"
 
-      # Verify BEFORE the bind, never after: max-port.sh proves the band is
-      # below the ephemeral range and not already occupied by a previous run's
-      # surviving listener. Run after the bind and a stale listener has already
-      # answered the suite, which silently tests the OLD binary.
-      - name: Verify test port band is free
-        run: bash ci/tools/max-port.sh "$TEST_BASE_PORT" "$TEST_PORT_WIDTH"
+      - name: Module loads, merges, refuses bad values, compiles strictly
+        run: ci/tools/check-module.sh "$BUILD"
 
-      - name: Run ci/t/basic.t
+      # The unit tests need nginx's own source tree, so not on angie.
+      - name: Unit tests
+        if: env.FLAVOR == 'nginx'
         env:
-          # Test::Nginx reads TEST_NGINX_PORT, not TEST_BASE_PORT -- the band
-          # declaration above is decoration unless it is passed through here.
-          TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
-          TEST_NGINX_BINARY: ${{ github.workspace }}/.build/nginx-${{ env.NGINX_VERSION }}-debug/objs/nginx
-          TEST_NGINX_LOAD_MODULES: ${{ github.workspace }}/.build/nginx-${{ env.NGINX_VERSION }}-debug/objs/ngx_http_error_abuse_module.so
-          # Test::Nginx::Util defaults servroot to "t/servroot" relative to
-          # cwd; since the suite moved to ci/t/, the default would try to
-          # mkdir a nonexistent t/ at repo root. Point it at the real location.
-          TEST_NGINX_SERVROOT: ${{ github.workspace }}/ci/t/servroot
+          NGINX_VERSION: ${{ env.VERSION }}
+        run: bash ci/tests/unit/run.sh
+
+      - name: Unit tests with the defects put back
+        if: env.FLAVOR == 'nginx'
+        run: ci/tools/unit-controls.sh "$BUILD"
+
+      # Catches size_t/int truncation that 64-bit types absorb. `clean` first:
+      # the objects of the unit tests have the wrong ELF class.
+      - name: Unit tests (32-bit)
+        if: inputs.full && env.FLAVOR == 'nginx'
+        env:
+          NGINX_VERSION: ${{ env.VERSION }}
         run: |
-          prove -v ci/t/basic.t
+          sudo apt-get -o DPkg::Lock::Timeout=120 install -y gcc-multilib
+          bash ci/tests/unit/run.sh clean
+          CC="gcc -m32" bash ci/tests/unit/run.sh
+
+      # Keep this above the first step that binds a port.
+      - name: The ports are free
+        run: bash ci/tools/max-port.sh "$TEST_BASE_PORT"
+
+      - name: Test::Nginx
+        env:
+          TEST_NGINX_LOAD_MODULES: ${{ env.BUILD }}/objs/ngx_http_error_abuse_module.so
+          TEST_NGINX_PORT: ${{ env.TEST_BASE_PORT }}
+          TEST_NGINX_SERVROOT: ${{ github.workspace }}/ci/t/servroot
+          # The default of about 2s times out on a busy host.
+          TEST_NGINX_TIMEOUT: "20"
+        run: |
+          # Test::Nginx also wants the server on PATH, to ask for its version.
+          PATH="$BUILD/objs:$PATH" TEST_NGINX_BINARY="$BUILD/objs/$FLAVOR" prove -v ci/t/basic.t
+
+      # What Test::Nginx cannot express: several workers, Redis, reload, snapshots.
+      - name: Runtime suite
+        run: |
+          python3 ci/tools/test_runtime.py \
+            --port "$TEST_BASE_PORT" \
+            --nginx-binary "$BUILD/objs/$FLAVOR" \
+            --module "$BUILD/objs/ngx_http_error_abuse_module.so" \
+            --redis-server /usr/bin/redis-server
+
+      # Mainline only: the reload controls are written for one nginx version.
+      - name: Runtime controls with injected faults, and the prober
+        if: inputs.server == 'NGINX_VERSION'
+        run: ci/tools/runtime-controls.sh "$VERSION" "$TEST_BASE_PORT"

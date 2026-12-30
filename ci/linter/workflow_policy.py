@@ -8,6 +8,7 @@
     ci/linter/workflow_policy.py docs        README <-> workflows drift
     ci/linter/workflow_policy.py cadence     one PR entry point per member
     ci/linter/workflow_policy.py secrets     typed per-member secrets, no inherit
+    ci/linter/workflow_policy.py inputs      numbers of a manual run go through fromJSON
 
 Each subcommand is wrapped by a ci/linter/lint-*.sh so run-all.sh picks it up by
 glob and a human can select it with LINT_ONLY. Exit: 0 clean, 1 findings,
@@ -44,9 +45,6 @@ except ModuleNotFoundError:  # pragma: no cover - exercised by the selftest doc
     )
     raise SystemExit(2) from None
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
-from check_ci_graph import load_workflow
-
 # WORKFLOW_POLICY_ROOT points the checks at a fixture tree instead of the repo.
 # It exists so ci/linter/selftest.sh can assert the FAILING direction of every
 # check against a committed, readable fixture -- rather than by planting a file
@@ -63,11 +61,12 @@ class PolicyError(Exception):
     """Could not run the check (exit 2) -- never confused with "clean"."""
 
 
-# The pool label lives in the repository's POOL variable, with a hosted fallback
-# for clones and forks where the variable is unset. Fork trust is enforced by
-# GitHub's all_external_contributors approval policy; pull_request_target stays
-# forbidden below because it bypasses that approval boundary.
-APPROVED_SELECTOR = "${{ fromJSON(vars.POOL || '[\"ubuntu-latest\"]') }}"
+# The pool label lives in the POOL variable, with a hosted fallback where it is not
+# set. A pull request from a fork gets a hosted runner, as long as it leaves the
+# workflows alone: GitHub runs its copy of them. So the approval setting for fork
+# pull requests must be "all external contributors", and a reviewer reads the
+# workflow changes before approving. `pull_request_target` stays forbidden below.
+APPROVED_SELECTOR = "${{ fromJSON(!github.event.pull_request.head.repo.fork && vars.POOL || '[\"ubuntu-latest\"]') }}"
 SELF_HOSTED_ALLOWED = True
 
 HOSTED = re.compile(r"(?:ubuntu-(?:latest|[0-9]+\.[0-9]+)|windows-(?:latest|[0-9]{4}))")
@@ -92,11 +91,44 @@ BINDERS = (
     re.escape(RUNTIME_DRIVER),
     r"(?<![\w./-])prove(?![\w./-])",
     re.escape("ci/tools/coverage.sh"),
+    re.escape("ci/tools/runtime-controls.sh"),
+    re.escape("ci/t/prober/run.sh"),
 )
 BINDER_RE = re.compile("|".join(BINDERS))
 # `prove` alone, for the pass-through check: it is the one binder whose band
 # arrives through an env var (TEST_NGINX_PORT) rather than an argument.
 PROVE_RE = re.compile(r"(?<![\w./-])prove(?![\w./-])")
+
+
+class WorkflowLoader(yaml.SafeLoader):
+    """Keep every key as written, and refuse a key that is there twice.
+
+    PyYAML reads the job `on` or `yes` as a boolean and silently takes the last
+    of two equal keys, so a check would judge a job that GitHub does not run.
+    """
+
+    def construct_mapping(self, node, deep=False):
+        result = {}
+        for key_node, value_node in node.value:
+            key = self.construct_scalar(key_node)
+            if key in result:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate workflow key: {key}", key_node.start_mark
+                )
+            # Job references are identifiers even when YAML 1.1 tags them as
+            # booleans or null. Other values retain their safe typed constructors.
+            if key == "needs" and isinstance(value_node, yaml.ScalarNode):
+                result[key] = self.construct_scalar(value_node)
+            elif key == "needs" and isinstance(value_node, yaml.SequenceNode):
+                result[key] = [self.construct_scalar(item) for item in value_node.value]
+            else:
+                result[key] = self.construct_object(value_node, deep=deep)
+        return result
+
+
+def load_workflow(path):
+    """Load workflow data safely while retaining every job and event name."""
+    return yaml.load(path.read_text(encoding="utf-8"), Loader=WorkflowLoader)
 
 
 def workflows() -> list[pathlib.Path]:
@@ -401,9 +433,8 @@ def check_ports() -> int:
 
             # Distinct BASES are not disjoint BANDS. The uniqueness check above
             # compares only the first port of each band, so it cannot see a
-            # band that runs into its neighbour: this module's three bands sit
-            # 32 apart while max-port.sh assumes 64, which had the asan job
-            # verifying 18912-18975 straight across asan-reload's 18944.
+            # band that runs into its neighbour: with bases 32 apart, a job
+            # verifies 64 ports straight across the next job's base.
             #
             # The width is therefore only REQUIRED where the default would
             # actually overrun. A layout with room to spare (bands 100 apart)
@@ -488,8 +519,8 @@ def check_docs() -> int:
     """Every workflow is documented, and every documented workflow exists.
 
     The drift this catches is silent in both directions and neither direction
-    fails anything else: a workflow added without a README row is a gate nobody
-    knows exists (so nobody notices when it is later removed), and a README row
+    fails anything else: a workflow added without a row in the text is a gate nobody
+    knows exists (so nobody notices when it is later removed), and a row
     for a deleted workflow is a badge that 404s and a claim of coverage the repo
     does not have. Structural facts only -- deliberately NOT exact job counts or
     durations, which are the brittle claims that get a drift check deleted.
@@ -500,133 +531,17 @@ def check_docs() -> int:
         print("lint-docs-drift: no README.md", file=sys.stderr)
         return 2
     text = readme.read_text(encoding="utf-8")
-    ci_doc = ROOT / ".github" / "CI.md"
-    ci_text = ci_doc.read_text(encoding="utf-8") if ci_doc.is_file() else None
+    # The README is for users of the module; the CI text is in a file of its own.
+    ci_text = ROOT / ".github" / "CI.md"
+    if ci_text.is_file():
+        text += ci_text.read_text(encoding="utf-8")
 
     names = {p.name for p in workflows()}
     for name in sorted(names):
         if name not in text:
             errors.append(
                 f"{name} exists under .github/workflows/ but is not mentioned "
-                "in README.md -- an undocumented gate"
-            )
-        if ci_text is not None and name not in ci_text:
-            errors.append(
-                f"{name} exists under .github/workflows/ but is not mentioned "
-                "in .github/CI.md -- the pipeline topology is undocumented"
-            )
-
-        # A workflow that exists cannot be described as ABSENT. This catches
-        # the old checkpoint prose even when the rest of the document still
-        # happens to mention the filename elsewhere.
-        if ci_text is not None and re.search(
-            rf"`{re.escape(name)}`\s*[—-]\s*ABSENT\b", ci_text, re.IGNORECASE
-        ):
-            errors.append(
-                f".github/CI.md describes existing {name} as ABSENT -- "
-                "refresh the gate/topology documentation"
-            )
-    if ci_text is not None and re.search(
-        r"has not been (?:ported|split|implemented)\b", ci_text, re.IGNORECASE
-    ):
-        errors.append(
-            ".github/CI.md contains an inert adoption claim (has not been "
-            "ported/split/implemented) -- refresh the current topology"
-        )
-    # The fuzz README is nested below the repository root, so a one-dot-up
-    # workflow link resolves to ci/.github (the old, dead link). Keep this
-    # check structural: validate the target and the event/topology contract,
-    # not prose or job counts.
-    fuzz_readme = ROOT / "ci" / "fuzz" / "README.md"
-    fuzz_workflow = ROOT / ".github" / "workflows" / "fuzzing.yml"
-    deep_workflow = ROOT / ".github" / "workflows" / "ci-deep.yml"
-    ci_workflow = ROOT / ".github" / "workflows" / "ci.yml"
-    if fuzz_readme.is_file():
-        fuzz_text = fuzz_readme.read_text(encoding="utf-8")
-        if not deep_workflow.is_file():
-            errors.append("ci/fuzz/README.md references missing ci-deep.yml")
-        timeout = None
-        if deep_workflow.is_file():
-            deep_jobs = load(deep_workflow).get("jobs")
-            if not isinstance(deep_jobs, dict):
-                errors.append("ci-deep.yml jobs must be a mapping")
-            elif not isinstance(deep_jobs.get("fuzz"), dict):
-                errors.append("ci-deep.yml jobs.fuzz must be a mapping")
-            else:
-                timeout = deep_jobs["fuzz"].get("timeout-minutes")
-        if timeout != 600:
-            errors.append("ci-deep.yml jobs.fuzz.timeout-minutes must be 600")
-        if (
-            "600-minute timeout" not in fuzz_text
-            or "GitHub-hosted jobs stop after **360 minutes**" not in fuzz_text
-        ):
-            errors.append(
-                "ci/fuzz/README.md must state the 600-minute workflow and 360-minute hosted cutoff"
-            )
-        fuzz_links = re.findall(r"\]\(([^)]+)\)", fuzz_text)
-        expected_fuzz_link = "../../.github/workflows/fuzzing.yml"
-        if expected_fuzz_link not in fuzz_links:
-            errors.append(
-                "ci/fuzz/README.md must link to ../../.github/workflows/fuzzing.yml"
-            )
-        for link in fuzz_links:
-            if "workflow" not in link or link.startswith(("http:", "https:", "#")):
-                continue
-            target = (fuzz_readme.parent / link).resolve()
-            if not target.is_file():
-                errors.append(
-                    f"ci/fuzz/README.md links to missing workflow target {link}"
-                )
-    if all(path.is_file() for path in (fuzz_workflow, deep_workflow, ci_workflow)):
-        ci_data = load(ci_workflow)
-        fuzz_data = load(fuzz_workflow)
-        deep_data = load(deep_workflow)
-        ci_jobs = ci_data.get("jobs") or {}
-        ci_events = events(ci_data)
-        if "pull_request" not in ci_events:
-            errors.append("ci.yml must retain the pull_request entry point")
-        if isinstance(ci_jobs, dict) and any(
-            isinstance(job, dict)
-            and job.get("uses") == "./.github/workflows/fuzzing.yml"
-            for job in ci_jobs.values()
-        ):
-            errors.append("ci.yml must not call monthly/manual fuzzing on PRs")
-        fuzz_events = events(fuzz_data)
-        if "workflow_call" not in fuzz_events or fuzz_events & {
-            "push",
-            "pull_request",
-            "pull_request_target",
-            "repository_dispatch",
-        }:
-            errors.append(
-                "fuzzing.yml must be a reusable workflow without its own change trigger"
-            )
-        deep_events = events(deep_data)
-        deep_jobs = deep_data.get("jobs") or {}
-        deep_schedule = deep_data.get("on", deep_data.get(True))
-        schedules = (
-            deep_schedule.get("schedule", []) if isinstance(deep_schedule, dict) else []
-        )
-        cron_values = [
-            str(item.get("cron"))
-            for item in schedules
-            if isinstance(item, dict) and "cron" in item
-        ]
-        if "schedule" not in deep_events or not (
-            isinstance(deep_jobs, dict) and "fuzz" in deep_jobs
-        ):
-            errors.append(
-                "ci-deep.yml must own the scheduled long fuzz campaign (fuzz job)"
-            )
-        if not any(re.search(r"\S+\s+\S+\s+4\s+\*\s+\*", cron) for cron in cron_values):
-            errors.append(
-                "ci-deep.yml must schedule the monthly fuzz campaign on day 4"
-            )
-        if ci_text is not None and not re.search(
-            r"monthly cron on the 4th\b", ci_text, re.IGNORECASE
-        ):
-            errors.append(
-                ".github/CI.md must document ci-deep's monthly cron on the 4th"
+                "in README.md or .github/CI.md -- an undocumented gate"
             )
     # Only PATH-QUALIFIED references. A bare "ci.yml" in prose could mean any
     # file; ".github/workflows/ci.yml" is unambiguously a claim that this repo
@@ -634,13 +549,24 @@ def check_docs() -> int:
     for ref in sorted(set(re.findall(r"\.github/workflows/([\w.-]+\.ya?ml)", text))):
         if ref not in names:
             errors.append(
-                f"README.md references .github/workflows/{ref}, which does not "
+                f"the text references .github/workflows/{ref}, which does not "
                 "exist -- a dead link or a stale badge"
             )
+    # A README below the root needs more dots in its link to a workflow.
+    for page in sorted((ROOT / "ci").glob("**/README.md")):
+        if {"fixtures", "harness"} & set(page.relative_to(ROOT).parts):
+            continue
+        for link in re.findall(r"\]\(([^)\s]+)\)", page.read_text(encoding="utf-8")):
+            if "/workflows/" not in link or "://" in link:
+                continue
+            if not (page.parent / link.partition("#")[0]).resolve().is_file():
+                errors.append(
+                    f"{page.relative_to(ROOT)} links to {link}, which does not exist"
+                )
     return report(
         "lint-docs-drift",
         errors,
-        f"{len(names)} workflow(s), all documented in README.md and .github/CI.md",
+        f"{len(names)} workflow(s), all documented",
     )
 
 
@@ -853,12 +779,61 @@ def check_secrets() -> int:
     )
 
 
+def check_inputs() -> int:
+    """A number from `workflow_dispatch` reaches a member through fromJSON().
+
+    GitHub hands the inputs of a manual run over as strings, `type: number`
+    included. A member that declares the input as a number then refuses to
+    start: the run shows no job and no log for that call.
+
+    One shape only, a single fromJSON() around the whole value, also where an
+    input is just a condition: an expression is not worth parsing here.
+    """
+    errors: list[str] = []
+    numbers: dict[str, set[str]] = {}
+
+    for path in workflows():
+        node = (data := load(path)).get("on", data.get(True))
+        call = node.get("workflow_call") if isinstance(node, dict) else None
+        inputs = call.get("inputs") if isinstance(call, dict) else None
+        numbers[path.name] = {
+            name
+            for name, spec in (inputs or {}).items()
+            if isinstance(spec, dict) and spec.get("type") == "number"
+        }
+
+    for path in workflows():
+        data = load(path)
+        if "workflow_dispatch" not in events(data):
+            continue
+        for job, spec in jobs(data):
+            uses = spec.get("uses")
+            if not isinstance(uses, str) or not uses.startswith("./"):
+                continue
+            passed = spec.get("with") or {}
+            for name in sorted(
+                numbers.get(uses.rsplit("/", 1)[1], set()) & set(passed)
+            ):
+                value = str(passed[name])
+                wrapped = re.fullmatch(r"\$\{\{\s*fromJSON\([^()]*\)\s*\}\}", value)
+                if re.search(r"\binputs\b", value) and not wrapped:
+                    errors.append(
+                        f"{path.name} job `{job}` passes `{name}` as text -- "
+                        "wrap the whole expression in fromJSON()"
+                    )
+
+    return report(
+        "lint-ci-inputs", errors, "every number of a manual run goes through fromJSON"
+    )
+
+
 COMMANDS = {
     "runners": check_runners,
     "ports": check_ports,
     "docs": check_docs,
     "cadence": check_cadence,
     "secrets": check_secrets,
+    "inputs": check_inputs,
 }
 
 

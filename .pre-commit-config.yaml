@@ -24,7 +24,7 @@
 # Detected in this repo:
 #   C source dirs : src
 #   Python dirs   : ci
-#   fuzz corpora  : ci/fuzz/corpus, ci/fuzz/corpus_statuses, ci/fuzz/regressions
+#   fuzz corpora  : ci/fuzz/corpus_*, ci/fuzz/regressions
 #
 # What is NOT here, and why:
 #   clang-tidy   -- needs ngx_auto_config.h, which only exists after nginx is
@@ -74,7 +74,7 @@
 # Skipped" as probe.pem and "Private key found" as probe.txt. They are excluded
 # per-hook on the three fixers below instead, which is the only reason they were
 # ever in this list.
-exclude: '^ci/fuzz/corpus/|^ci/fuzz/corpus_statuses/|^ci/fuzz/regressions/|\.traefik-ref/|\.claude/worktrees/|\.build/|(^|/)objs/|(^|/)vendor/|(^|/)node_modules/|(^|/)\.venv/|\.(bin|gz|zip|png|ico|so|o|a)$'
+exclude: '^ci/fuzz/corpus_|^ci/fuzz/regressions/|\.traefik-ref/|\.claude/worktrees/|\.build/|(^|/)objs/|(^|/)vendor/|(^|/)node_modules/|(^|/)\.venv/|\.(bin|gz|zip|png|ico|so|o|a)$'
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -175,9 +175,8 @@ repos:
         pass_filenames: true
         require_serial: true
 
-      # Mirrors the CI "Static analysis" step in build-test.yml: same enable
-      # set, same suppressions, same -I. Any of those diverging makes local
-      # green stop predicting remote green, which is this file's whole job.
+      # The same enable set as ci/linter/lint-c.sh, which security-scanners.yml
+      # runs. Change both, or local green stops predicting remote green.
       #
       # unusedStructMember is suppressed because cppcheck sees one TU at a
       # time here and cannot know a member is read from another file; -I is
